@@ -121,8 +121,9 @@ class AccountTestBase(unittest.TestCase):
         if self.MODE == "clone":
             self.factory = self.chain.deploy(c["QRACFactory"]["bin"], ["address"], [self.verifier], sender=self.deployer)
         if self.MODE == "frame":
-            # Phase 3: locked QRACFrameAccount implementation + QRACFrameFactory (its legacy submit() path must behave
-            # exactly like QRACAccount; the frame-transaction path itself is tested on the devnet: tools/devnet.py)
+            # Legacy (Nov 2026 devnet): locked QRACFrameAccount implementation + QRACFrameFactory. Its submit() path
+            # must behave exactly like QRACAccount; the frame-transaction path was tested on the devnet
+            # (legacy/erc8421-devnet-2026-11/tools/devnet.py).
             impl = self.chain.deploy(c["QRACFrameAccount"]["bin"], ["address", "bytes"], [self.verifier, b""],
                                      sender=self.deployer)
             self.factory = self.chain.deploy(c["QRACFrameFactory"]["bin"], ["address"], [impl], sender=self.deployer)
@@ -535,7 +536,7 @@ class Execution(AccountTestBase):
 # Every behaviour test above, run again against accounts MINTED by QRACFactory (ERC-1167 clones).
 for _cls in (Encoding, Authority, SubmissionPolicy, Lifecycle, Execution):
     globals()[_cls.__name__ + "ViaFactory"] = type(_cls.__name__ + "ViaFactory", (_cls,), {"MODE": "clone"})
-    # ... and against Phase 3 QRACFrameAccount clones (legacy submit() path)
+    # ... and against the legacy QRACFrameAccount clones (submit() path)
     globals()[_cls.__name__ + "FrameAccount"] = type(_cls.__name__ + "FrameAccount", (_cls,), {"MODE": "frame"})
 del _cls
 

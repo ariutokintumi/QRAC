@@ -1,11 +1,11 @@
-// QRAC.me on the EIP-8141 frame-transaction devnet (Phase 3). Separate page; the Sepolia app (app.js) is untouched.
+// Legacy: QRAC.me on the November 2026 EIP-8141 frame-transaction devnet (chain 1337, now offline). Kept for reference.
 // Shares the seed, key derivation, LMS and the signer journal with it.
-import * as E from './eth.js';
-import { mnemonicToSeed, loadWordlist, generateMnemonic, mnemonicToEntropy, normalizeMnemonic } from './bip39.js';
-import { deriveTree } from './derive.js';
-import * as lms from './lms.js';
-import * as enc from './encoding.js';
-import * as J from './journal.js';
+import * as E from '../../js/eth.js';
+import { mnemonicToSeed, loadWordlist, generateMnemonic, mnemonicToEntropy, normalizeMnemonic } from '../../js/bip39.js';
+import { deriveTree } from '../../js/derive.js';
+import * as lms from '../../js/lms.js';
+import * as enc from '../../js/encoding.js';
+import * as J from '../../js/journal.js';
 import * as F from './frametx.js';
 
 const $ = (id) => document.getElementById(id);
@@ -107,7 +107,7 @@ async function nonceKeySeq(sender, key) {
 async function renderSeed() {
   const m = J.loadMnemonic();
   if (!m) {
-    $('seedInfo').innerHTML = '<dt>24-word seed</dt><dd><span class="pill bad">none</span> create or import it in the <a href="index.html">Sepolia page → Setup</a> (same seed for both)</dd>';
+    $('seedInfo').innerHTML = '<dt>24-word seed</dt><dd><span class="pill bad">none</span> create or import it in the <a href="../index.html">Sepolia page → Setup</a> (same seed for both)</dd>';
     return;
   }
   S.seed64 = await mnemonicToSeed(m);
@@ -148,7 +148,7 @@ $('btnFaucet').onclick = () => guard('Faucet', faucet);
 
 function buildInWorker(I, seed, bar) {
   return new Promise((resolve, reject) => {
-    const w = new Worker(new URL('./lms-worker.js', import.meta.url), { type: 'module' });
+    const w = new Worker(new URL('../../js/lms-worker.js', import.meta.url), { type: 'module' });
     w.onmessage = (ev) => {
       if (ev.data.progress !== undefined) { if (bar) bar.style.width = `${(ev.data.progress * 100).toFixed(0)}%`; return; }
       w.terminate();
@@ -408,7 +408,7 @@ function renderActivity() {
 
 (async () => {
   const [known, acc, fac] = await Promise.all([
-    fetch('deployments.json', { cache: 'no-store' }).then((r) => r.json()),
+    fetch('../deployments.json', { cache: 'no-store' }).then((r) => r.json()),
     fetch('artifacts/QRACFrameAccount.json').then((r) => r.json()),
     fetch('artifacts/QRACFrameFactory.json').then((r) => r.json()),
   ]);

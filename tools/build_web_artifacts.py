@@ -15,6 +15,9 @@ sys.path.insert(0, HERE)
 from qrac.evm import EVM_VERSION, SOLC_VERSION, compile_contracts  # noqa: E402
 
 OUT_DIR = os.path.join(HERE, "..", "apps", "web", "artifacts")
+# The November 2026 frame-transaction contracts are served by the legacy page.
+LEGACY_OUT_DIR = os.path.join(HERE, "..", "apps", "web", "legacy", "artifacts")
+LEGACY = ("QRACFrameAccount", "QRACFrameFactory")
 
 
 def main():
@@ -23,6 +26,7 @@ def main():
                                  "QRACFrameFactory.sol", v + "HegotaSupport.sol", v + "Devnet.sol", v + "Opcode.sol",
                                  v + "Params.sol", v + "internal/HelperCalls.sol", v + "generated/HelperCode.sol")
     os.makedirs(OUT_DIR, exist_ok=True)
+    os.makedirs(LEGACY_OUT_DIR, exist_ok=True)
     for name in ("LMSVerifier", "QRACAccount", "QRACFactory", "QRACFrameAccount", "QRACFrameFactory"):
         c = compiled[name]
         out = {
@@ -31,7 +35,7 @@ def main():
             "abi": c["abi"],
             "bytecode": "0x" + c["bin"],
         }
-        path = os.path.join(OUT_DIR, name + ".json")
+        path = os.path.join(LEGACY_OUT_DIR if name in LEGACY else OUT_DIR, name + ".json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=1)
             f.write("\n")

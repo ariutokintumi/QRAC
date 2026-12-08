@@ -111,7 +111,7 @@ async function run() {
   report('Rotation payload identical to Python', rotatePayload(fx.lms_small.publicKey, 3) === a.rotatePayload);
 
   // EIP-8141 frame transaction codec
-  const ftx = await import('./frametx.js');
+  const ftx = await import('../legacy/js/frametx.js');
   const w = fx.frametx.tx;
   const jsTx = {
     chainId: BigInt(w.chainId), sender: w.sender, nonceKeys: w.nonceKeys.map(BigInt), nonceSeq: BigInt(w.nonceSeq),
@@ -121,7 +121,7 @@ async function run() {
     maxFeePerGas: BigInt(w.fees.maxFeePerGas), maxFeePerBlobGas: BigInt(w.fees.maxFeePerBlobGas),
   };
   const nk = fx.frametx.nonceKey;
-  report('Frame transaction (EIP-8141) raw bytes, signature hash, tx hash and JSON identical to Python',
+  report('Legacy frame transaction (EIP-8141, Nov 2026 devnet) raw bytes, signature hash, tx hash and JSON identical to Python',
     ftx.raw(jsTx) === fx.frametx.raw && ftx.sigHash(jsTx) === fx.frametx.sigHash && ftx.txHash(jsTx) === fx.frametx.txHash
       && JSON.stringify(ftx.wire(jsTx)) === JSON.stringify(w)
       && ftx.frameNonceKey(nk.epoch, nk.leaf).toString() === nk.key,

@@ -6,7 +6,7 @@
 //   sig     = [scheme, signer, msg, signature]
 //   sigHash = keccak256(raw with the `signature` of every empty-`msg` entry set to empty)
 
-import { encodeRlp, keccak256, toBeArray, getAddress, concat, hexlify } from './eth.js';
+import { encodeRlp, keccak256, toBeArray, getAddress, concat, hexlify } from '../../js/eth.js';
 
 export const MODE = { DEFAULT: 0, VERIFY: 1, SENDER: 2 };
 export const SCOPE = { NONE: 0, PAYMENT: 1, EXECUTION: 2, EXECUTION_AND_PAYMENT: 3 };

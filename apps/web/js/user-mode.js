@@ -2,7 +2,8 @@
 // page, window.QRACFAPI on the frame-transaction page). Pure frontend: one site, a body class switches the views.
 import * as E from './eth.js';
 
-const PAGE = document.body.dataset.page; // 'sepolia' | 'frame'
+const PAGE = document.body.dataset.page; // 'sepolia' | 'frame' (the legacy page, one folder down)
+const UP = PAGE === 'frame' ? '../' : '';
 const MODE_KEY = 'qrac.v1.uimode';
 const DEFAULT_TO = '0x8943545177806ED17B9F23F0a21ee5948eCaa776';
 let API = null;
@@ -59,15 +60,15 @@ function shell() {
   app.innerHTML = `<div class="ua">
     <div class="ua-card">
       <div class="ua-top">
-        <div class="ua-brand"><img src="assets/brand/logo-192.png" alt=""><span>QRAC<b>.me</b></span></div>
+        <div class="ua-brand"><img src="${UP}assets/brand/logo-192.png" alt=""><span>QRAC<b>.me</b></span></div>
         <div class="ua-net">
-          <a href="index.html" class="${PAGE === 'sepolia' ? 'on' : ''}">Today · Sepolia</a>
-          <a href="frame.html" class="${PAGE === 'frame' ? 'on' : ''}">Future · EIP-8141</a>
+          <a href="${UP}index.html" class="${PAGE === 'sepolia' ? 'on' : ''}">Today · Sepolia</a>
+          <a href="${UP}legacy/" class="${PAGE === 'frame' ? 'on' : ''}">Legacy · Nov 2026</a>
         </div>
       </div>
       <div id="uaView"><p class="ua-empty">Loading…</p></div>
     </div>
-    <p class="ua-foot">Post-quantum accounts for Ethereum · testnets only · <a data-go-dev>Advanced options (Dev mode)</a></p>
+    <p class="ua-foot">Post-quantum accounts for Ethereum · testnets only · <a data-go-dev>Advanced options (Dev mode)</a> · <a href="https://github.com/ariutokintumi/QRAC" target="_blank" rel="noopener">Source code</a></p>
   </div>`;
   document.body.prepend(app);
   app.querySelector('[data-go-dev]').onclick = () => setMode('dev');
@@ -97,7 +98,7 @@ function apply(m) {
 
 function viewKey(note = '') {
   view().innerHTML = `${steps(1)}
-    <img class="ua-hero" src="assets/brand/logo-192.png" alt="">
+    <img class="ua-hero" src="${UP}assets/brand/logo-192.png" alt="">
     <h1>Your quantum-safe key</h1>
     <p>24 words that only you hold, from 256 bits of fresh randomness. They become 1,024 hash-based one-time keys:
       nothing a quantum computer can break.</p>

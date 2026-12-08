@@ -90,8 +90,9 @@ def main():
         "rotatePayload": h(auth.rotate_payload(small.public_key(), 3)),
     }
 
-    # EIP-8141 frame transaction (devnet codec, see tools/qrac/frametx.py)
-    from qrac import frametx as ftx
+    # EIP-8141 frame transaction, November 2026 devnet codec (legacy/erc8421-devnet-2026-11/tools/frametx.py)
+    sys.path.insert(0, os.path.join(ROOT, "legacy", "erc8421-devnet-2026-11", "tools"))
+    import frametx as ftx
     sender = "0x3E29c3258546e9Ff6de5ca999AfAF81563edB0eb"
     tx = ftx.FrameTx(
         chain_id=1337, sender=sender, nonce_keys=[(3 << 32 | 77) + 1], nonce_seq=0,

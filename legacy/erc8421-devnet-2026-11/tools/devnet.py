@@ -31,15 +31,16 @@ import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, ".."))
-sys.path.insert(0, HERE)
+ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))  # repository root
+sys.path.insert(0, os.path.join(ROOT, "tools"))  # the shared qrac package
+sys.path.insert(0, HERE)  # frametx.py
 
 from eth_abi import decode, encode  # noqa: E402
 from eth_account import Account  # noqa: E402
 from eth_utils import keccak, to_checksum_address  # noqa: E402
 
 from qrac import authorization as auth  # noqa: E402
-from qrac import frametx as ft  # noqa: E402
+import frametx as ft  # noqa: E402
 from qrac import lms  # noqa: E402
 from qrac.evm import calldata, compile_contracts  # noqa: E402
 

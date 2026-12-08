@@ -1,0 +1,32 @@
+# QRAC.me
+
+> Post-quantum wallet for Ethereum that runs 100% in the browser, with smart accounts whose only owner is a hash-based post-quantum key (LMS, RFC 8554), and an open SDK in progress. Testnets only, not audited, MIT licensed. Born at ETHGlobal in November 2026.
+
+Key facts:
+
+- A 24-word BIP-39 seed derives LMS key trees (H10/W4: 1,024 one-time keys, 2,508-byte signatures). The tree root is the account's public key.
+- The account verifies every action on-chain with a shared LMS verifier (172k to 220k gas). No ECDSA key, deployer or admin can move its funds.
+- One-time keys are never reused: a local journal reserves each key before signing and never releases it, and the account refuses a key it has seen.
+- On Sepolia any wallet (Brave, MetaMask) relays the signed action and pays gas. On EIP-8141 networks the account validates its own frame transaction and pays its own gas; versions for the current post-quantum test networks (Daisugi, hegota-devnet-0) are in progress.
+- The site is static: no server, no backend, no custody, no third-party code at runtime, strict Content-Security-Policy.
+
+## Site
+
+- [Wallet](https://qrac.me/): User mode (simple wallet) and Dev mode (every step), Sepolia
+- [Browser self-test](https://qrac.me/test.html): checks SHA-256, LMS, BIP-39, key derivation and encodings against the Python references
+- [Legacy EIP-8141 devnet page](https://qrac.me/legacy/): the November 2026 frame-transaction version (network offline)
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/README.md): what it is, where it runs, roadmap, numbers
+- [AGENTS.md](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/AGENTS.md): code layout, commands and the rules a change must not break
+- [Test guide](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/docs/TEST-GUIDE.md): step by step, with expected results
+- [Sepolia deployments](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/deployments/11155111.md): contract addresses and transactions
+- [Legacy frame-transaction version](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/legacy/erc8421-devnet-2026-11/README.md)
+- [Source code](https://github.com/ariutokintumi/QRAC)
+
+## Optional
+
+- [RFC 8554: Leighton-Micali hash-based signatures](https://www.rfc-editor.org/rfc/rfc8554.html)
+- [EIP-8141: Frame Transaction](https://eips.ethereum.org/EIPS/eip-8141)
+- [EIP-8250: keyed nonces for frame transactions](https://eips.ethereum.org/EIPS/eip-8250)

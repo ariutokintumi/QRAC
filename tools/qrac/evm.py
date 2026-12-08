@@ -17,16 +17,27 @@ SOLC_VERSION = "0.8.28"
 EVM_VERSION = "cancun"
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CONTRACTS = os.path.join(ROOT, "contracts")
+# The November 2026 frame-transaction account keeps its original import paths ("./QRACAccount.sol",
+# "./vendor/..."), so its files compile under the same source keys as if they were still in contracts/.
+LEGACY_CONTRACTS = os.path.join(ROOT, "legacy", "erc8421-devnet-2026-11", "contracts")
+
+
+def _source_file(relative_path: str) -> str:
+    for base in (CONTRACTS, LEGACY_CONTRACTS):
+        path = os.path.join(base, relative_path)
+        if os.path.exists(path):
+            return path
+    raise FileNotFoundError(relative_path)
 
 
 def compile_contracts(*relative_paths: str) -> dict:
-    """Compile the given files (relative to contracts/). Returns {ContractName: {abi, bin}}."""
+    """Compile the given files (relative to contracts/ or the legacy contracts folder). Returns {ContractName: {abi, bin}}."""
     solcx.install_solc(SOLC_VERSION)
     # Pass contents directly (the repo path contains spaces and '&', which solc's URL loader rejects).
     # Imports between contracts resolve by these relative keys, so list every file needed.
     sources = {}
     for p in relative_paths:
-        with open(os.path.join(CONTRACTS, p), encoding="utf-8") as f:
+        with open(_source_file(p), encoding="utf-8") as f:
             sources[p] = {"content": f.read()}
     out = solcx.compile_standard(
         {

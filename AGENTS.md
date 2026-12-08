@@ -1,0 +1,90 @@
+# AGENTS.md
+
+Technical context for AI coding assistants and contributors working on QRAC.me. Read [README.md](README.md) first for
+what the project is. This file covers how the code is organized and the rules a change must not break.
+
+## The project in one paragraph
+
+QRAC.me is a post-quantum wallet for Ethereum that runs 100% in the browser, plus smart-account contracts and (in
+progress) an SDK. A 24-word BIP-39 seed derives LMS key trees (RFC 8554, H10/W4: 1,024 one-time keys per tree). Each
+account is a smart account whose only owner is the tree root. Actions are signed with a one-time key and verified
+on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays the signed action and pays gas through
+`QRACAccount.submit()`. On EIP-8141 networks the account validates its own frame transaction.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `contracts/LMSVerifier.sol` | Stateless LMS verifier (SHA-256 precompile, Yul core). 172k to 220k gas per check |
+| `contracts/QRACAccount.sol` | The account: authorization message, one-time key and nonce tracking, rotation, cancel, batched calls |
+| `contracts/QRACFactory.sol` | ERC-1167 clones via CREATE2, salt derived from the public key |
+| `contracts/test/` | Mocks and gas benchmarks used by the Python tests |
+| `apps/web/` | The wallet: static HTML, CSS and ES modules, no build step, no backend |
+| `apps/web/js/` | `lms.js`, `lms-worker.js` (key trees in a Web Worker), `derive.js`, `bip39.js`, `sha256.js`, `encoding.js` (authorization encoding), `journal.js` (one-time key journal), `app.js` (Dev mode), `user-mode.js` (User mode), `selftest.js` |
+| `apps/web/vendor/` | Pinned third-party code (ethers 6.13.4) with hashes |
+| `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
+| `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `evm.py` (solc + local EVM) |
+| `tools/tests/` | 101 tests: RFC 8554 vectors, derivation, LMS on-chain, every account behaviour |
+| `tools/vectors/` | RFC 8554 and BIP-39 test vectors |
+| `deployments/` | Deployed addresses and transactions per chain |
+| `legacy/` | Earlier versions kept for reference (`erc8421-devnet-2026-11`: the first EIP-8141 frame account) |
+
+## Commands
+
+From the repository root (Windows paths shown; use `/` elsewhere):
+
+```bash
+.venv\Scripts\python tools/run_tests.py            # all Python and EVM tests (about 2 minutes)
+.venv\Scripts\python tools/build_web_artifacts.py  # after changing a contract
+.venv\Scripts\python tools/gen_web_fixtures.py     # after changing a Python reference or an encoding
+py -m http.server 8080 --directory apps/web        # local site; open /test.html for the 11 browser checks
+.venv\Scripts\python tools/devnode.py              # local chain plus the site on port 8545
+```
+
+## Rules a change must not break
+
+1. **Never reuse a one-time key.** A leaf is reserved and persisted in the journal before anything is signed with it,
+   and it is never released: not on failure, revert, timeout or reload. `nextLeaf` only moves forward; importing an
+   older journal never moves it back. Any new transport (relayer, bundler, frame transaction, fee bump) must take a
+   fresh leaf for every new message.
+2. **Frozen identifiers.** Do not change deployed contract names, the signed domains `QRAC.Authorization.v1` and
+   `QRAC.FrameTx.v1`, the derivation tags `QRAC/v1/lms-seed` and `QRAC/v1/lms-I`, the authorization kinds
+   (EXECUTE = 1, ROTATE = 2, CANCEL = 3) or the seed file tag `qrac: 'seed-v1'`. New behaviour gets new names.
+3. **Deployed sources stay byte-identical.** Do not edit `contracts/*.sol` files that are deployed, not even comments:
+   their bytecode metadata must keep matching the chain. Changes go into new contracts.
+4. **No ECDSA escape hatch.** The post-quantum key is the only owner of an account. No admin, guardian or upgrade path.
+5. **Three implementations agree byte for byte.** Solidity, Python and JavaScript must produce identical encodings,
+   keys and signatures. After a change, regenerate the fixtures and run both the Python tests and `/test.html`.
+6. **The site stays 100% frontend.** Static files only, no backend, no build step. No code from other domains at
+   runtime: vendor libraries into `apps/web/vendor/` with a recorded hash. Every page has a Content-Security-Policy
+   `<meta>`: no inline scripts or styles, and only the RPC hosts a page needs in `connect-src`.
+7. **Testnets only.** Never point code, docs or tests at mainnet or real funds.
+8. **No secrets in the repo.** Seeds, journals and deployer keys stay out of git (`.devnet/` and the seed and journal
+   files are ignored).
+
+## Key formats
+
+- Derivation, per (chain id, account number, epoch): `treeSeed = HMAC-SHA256(bip39Seed, "QRAC/v1/lms-seed" || 0x00 || ctx)`
+  and `I = HMAC-SHA256(bip39Seed, "QRAC/v1/lms-I" || 0x00 || ctx)[0:16]`.
+- LMS: H10/W4, signature 2,508 bytes. The last 8 leaves of each tree are reserved for ROTATE.
+- Authorization: the account verifies one LMS signature over the full action (chain, account, epoch, nonce, leaf, kind,
+  allowed submitter, validity window, calls). See `encoding.js`, `tools/qrac/authorization.py` and `QRACAccount.sol`.
+
+## Networks
+
+Each network has a profile that decides how a signed action reaches the chain:
+
+| Profile | Networks | Delivery |
+|---|---|---|
+| `relay` | Sepolia, any EVM chain today | `submit()` called by any ECDSA wallet that pays gas |
+| `frame-sig-8250` | Daisugi | EIP-8141 transaction with the signature inside, one EIP-8250 nonce key per leaf |
+| `frame-proof` | hegota-devnet-0 | EIP-8141 transaction with a proof frame; no EIP-8250 |
+
+The frame profiles are in progress. Specs move fast: check the current EIP-8141 and EIP-8250 texts before changing
+frame code.
+
+## Style
+
+- Public texts in plain English. No em dashes or en dashes; use "to" for ranges.
+- Small, focused changes, each with tests.
+- Explain security-relevant choices in code comments, briefly.
