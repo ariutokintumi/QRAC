@@ -1,6 +1,6 @@
 # QRAC.me
 
-> Post-quantum wallet for Ethereum that runs 100% in the browser, with smart accounts whose only owner is a hash-based post-quantum key (LMS, RFC 8554), and an open SDK in progress. Testnets only, not audited, MIT licensed. Born at ETHGlobal in November 2026.
+> Post-quantum wallet for Ethereum that runs 100% in the browser, with smart accounts whose only owner is a hash-based post-quantum key (LMS, RFC 8554), and an open SDK in progress. Testnets only, not audited, MIT licensed. Born at ETHGlobal in November 2026. Built and maintained by Germán Abal ([@ariutokintumi](https://x.com/ariutokintumi), ariutokintumi.eth).
 
 Key facts:
 

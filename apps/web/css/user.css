@@ -153,3 +153,4 @@ body.mode-user {
 
 /* Before user-mode.js runs, the developer view stays hidden when the saved mode is User (js/pre-mode.js). */
 html.pre-user body:not(.mode-dev) .dev-only { display: none; }
+.ua-foot.ua-credit { margin-top: 6px; }

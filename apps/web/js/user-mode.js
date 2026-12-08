@@ -68,7 +68,8 @@ function shell() {
       </div>
       <div id="uaView"><p class="ua-empty">Loading…</p></div>
     </div>
-    <p class="ua-foot">Post-quantum accounts for Ethereum · testnets only · <a data-go-dev>Advanced options (Dev mode)</a> · <a href="https://github.com/ariutokintumi/QRAC" target="_blank" rel="noopener">Source code</a></p>
+    <p class="ua-foot">Post-quantum accounts for Ethereum · testnets only · <a data-go-dev>Advanced options (Dev mode)</a></p>
+    <p class="ua-foot ua-credit">Open source (MIT) · <a href="https://github.com/ariutokintumi/QRAC" target="_blank" rel="noopener">GitHub</a> · Built by <a href="https://x.com/ariutokintumi" target="_blank" rel="noopener">Germán Abal (@ariutokintumi)</a></p>
   </div>`;
   document.body.prepend(app);
   app.querySelector('[data-go-dev]').onclick = () => setMode('dev');
