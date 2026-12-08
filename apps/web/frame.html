@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://altmempool.forshtat.com https://altmempoolgateway.forshtat.com; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>QRAC.me · Frame transactions</title>
   <link rel="icon" type="image/png" href="assets/brand/favicon-32.png">
   <link rel="stylesheet" href="css/styles.css">
   <link rel="stylesheet" href="css/user.css">
-  <script>try{if((localStorage.getItem('qrac.v1.uimode')||'user')==='user')document.documentElement.classList.add('pre-user')}catch(e){}</script>
-  <style>html.pre-user body:not(.mode-dev) .dev-only{display:none}</style>
+  <script src="js/pre-mode.js"></script>
 </head>
 <body data-page="frame">
 <main class="wrap dev-only">
@@ -63,7 +63,7 @@
     <dl class="kv" id="fAcct"></dl>
     <div class="row">
       <button id="btnFMint" class="secondary">Mint account (setup key pays)</button>
-      <input id="fFund" value="0.05" style="width:100px" aria-label="ETH to fund">
+      <input id="fFund" value="0.05" class="w100" aria-label="ETH to fund">
       <button id="btnFFund" class="secondary">Fund account</button>
       <button id="btnFStake" class="secondary">Stake 0.012 ETH (PQ-signed, via submit())</button>
       <button id="btnFRefresh" class="secondary">Refresh</button>

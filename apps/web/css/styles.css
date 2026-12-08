@@ -140,3 +140,11 @@ table.results tr.bad td:nth-child(2) { color: var(--bad); font-weight: 600; }
   font-family: var(--mono); font-size: 0.8rem; max-height: 180px; overflow: auto;
   background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; white-space: pre-wrap;
 }
+
+/* Small layout helpers (no inline styles: the Content-Security-Policy allows only this site's stylesheets). */
+.m0 { margin: 0; }
+.clickable { cursor: pointer; }
+.grow { flex: 1; min-width: 260px; }
+.w100 { width: 100px; }
+.w110 { width: 110px; }
+.span-all { grid-column: 1 / -1; }

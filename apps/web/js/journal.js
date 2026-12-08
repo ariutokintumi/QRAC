@@ -1,6 +1,6 @@
 // Signer journal: the local record of which one-time keys (leaves) have been used.
 //
-// Rules (see vitácora D-0.8):
+// Rules:
 //  - A leaf is RESERVED and persisted BEFORE the signature is computed.
 //  - A reserved leaf is never released: not on failure, not on revert, not on page reload.
 //  - nextLeaf only moves forward; importing an older journal never moves it back.

@@ -128,5 +128,4 @@ Expected: 101 tests, OK. They include the RFC 8554 vectors on-chain, an attacker
 
 - Sepolia: [deployments/11155111.md](../deployments/11155111.md)
 - Frame-transaction devnet: [deployments/1337.md](../deployments/1337.md)
-- Decisions and measurements: [qrac-ai-handoff/05-VITACORA.md](../qrac-ai-handoff/05-VITACORA.md)
-- Feedback for the alt-mempool team: [docs/FEEDBACK-ALT-MEMPOOL.md](FEEDBACK-ALT-MEMPOOL.md)
+- Feedback sent to the alt-mempool team during the November 2026 devnet run: [FEEDBACK-ALT-MEMPOOL.md (archived)](https://github.com/ariutokintumi/QRAC/blob/6655848f13a987bfd0fedd745dfb160db37b5469/docs/FEEDBACK-ALT-MEMPOOL.md)

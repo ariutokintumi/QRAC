@@ -1,4 +1,4 @@
-// QRAC.me dApp (Phase 1 PoC): plain ES modules, no build step, no backend.
+// QRAC.me wallet (Sepolia page): plain ES modules, no build step, no backend.
 import * as E from './eth.js';
 import { loadWordlist, generateMnemonic, mnemonicToEntropy, mnemonicToSeed, normalizeMnemonic } from './bip39.js';
 import { deriveTree } from './derive.js';

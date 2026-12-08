@@ -150,3 +150,6 @@ body.mode-user {
 .ua-select option { color: #000; }
 .ua-spin { width: 16px; height: 16px; border: 2px solid rgba(10, 13, 36, 0.35); border-top-color: #0a0d24; border-radius: 50%; animation: uaspin .7s linear infinite; }
 @keyframes uaspin { to { transform: rotate(360deg); } }
+
+/* Before user-mode.js runs, the developer view stays hidden when the saved mode is User (js/pre-mode.js). */
+html.pre-user body:not(.mode-dev) .dev-only { display: none; }

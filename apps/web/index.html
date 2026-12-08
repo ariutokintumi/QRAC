@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>QRAC.me · QR Accounts</title>
   <link rel="icon" type="image/png" href="assets/brand/favicon-32.png">
   <link rel="stylesheet" href="css/styles.css">
   <link rel="stylesheet" href="css/user.css">
-  <script>try{if((localStorage.getItem('qrac.v1.uimode')||'user')==='user')document.documentElement.classList.add('pre-user')}catch(e){}</script>
-  <style>html.pre-user body:not(.mode-dev) .dev-only{display:none}</style>
+  <script src="js/pre-mode.js"></script>
 </head>
 <body data-page="sepolia">
 <main class="wrap dev-only">
@@ -46,8 +46,8 @@
         <div class="row">
           <button id="btnNewSeed">Create new seed (downloads a seed file)</button>
           <button id="btnShowImport" class="secondary">Type / paste 24 words</button>
-          <label style="margin:0"><input type="file" id="fileSeed" accept=".json,.txt" class="hidden">
-            <span class="pill" style="cursor:pointer">Import seed file…</span></label>
+          <label class="m0"><input type="file" id="fileSeed" accept=".json,.txt" class="hidden">
+            <span class="pill clickable">Import seed file…</span></label>
         </div>
         <div id="importBox" class="hidden">
           <label for="importWords">24 words separated by spaces</label>
@@ -92,13 +92,13 @@
       <h3>Shared contracts (deployed once per chain, used by everyone)</h3>
       <label for="verifierAddr">1 · Verifier: the post-quantum signature maths</label>
       <div class="row">
-        <input id="verifierAddr" placeholder="0x… LMSVerifier address" style="flex:1; min-width:260px">
+        <input id="verifierAddr" placeholder="0x… LMSVerifier address" class="grow">
         <button id="btnSaveVerifier" class="secondary">Save</button>
         <button id="btnDeployVerifier" class="secondary">Deploy verifier</button>
       </div>
       <label for="factoryAddr">2 · Factory: mints accounts (holds the shared account logic)</label>
       <div class="row">
-        <input id="factoryAddr" placeholder="0x… QRACFactory address" style="flex:1; min-width:260px">
+        <input id="factoryAddr" placeholder="0x… QRACFactory address" class="grow">
         <button id="btnSaveFactory" class="secondary">Save</button>
         <button id="btnDeployFactory" class="secondary">Deploy factory</button>
       </div>
@@ -144,7 +144,7 @@
           </div>
         </details>
         <div class="row">
-          <input id="attachAddr" placeholder="0x… account deployed with Remix" style="flex:1; min-width:260px">
+          <input id="attachAddr" placeholder="0x… account deployed with Remix" class="grow">
           <button id="btnAttach" class="secondary">Attach</button>
         </div>
       </div>
@@ -155,12 +155,12 @@
       <dl class="kv" id="acctInfo"><dt>Account</dt><dd class="muted">none selected</dd></dl>
       <div class="row">
         <button id="btnRefresh" class="secondary">Refresh</button>
-        <input id="fundAmount" value="0.02" style="width:110px" aria-label="ETH amount to fund">
+        <input id="fundAmount" value="0.02" class="w110" aria-label="ETH amount to fund">
         <button id="btnFund" class="secondary">Fund the account with this ETH from the connected wallet</button>
       </div>
       <h3>Tokens (manual)</h3>
       <div class="row">
-        <input id="tokenAddr" placeholder="0x… ERC-20 token address" style="flex:1; min-width:260px">
+        <input id="tokenAddr" placeholder="0x… ERC-20 token address" class="grow">
         <button id="btnAddToken" class="secondary">Track</button>
       </div>
       <div class="table-wrap"><table id="tokenTable"></table></div>
@@ -187,7 +187,7 @@
         <div data-for="erc20approve"><label for="cSpender">Spender</label><input id="cSpender" placeholder="0x…"></div>
         <div data-for="eth erc20transfer erc20approve"><label for="cAmount">Amount (in token units, e.g. 1.5)</label><input id="cAmount" placeholder="0.0"></div>
         <div data-for="raw"><label for="cValue">ETH value</label><input id="cValue" placeholder="0"></div>
-        <div data-for="raw" style="grid-column: 1 / -1"><label for="cData">Calldata (hex)</label><input id="cData" placeholder="0x…"></div>
+        <div data-for="raw" class="span-all"><label for="cData">Calldata (hex)</label><input id="cData" placeholder="0x…"></div>
         <div data-for="raw"><label><input type="checkbox" id="cCheck"> Require ERC-20 style return (empty or true)</label></div>
       </div>
       <div class="row"><button id="btnAddCall" class="secondary">Add to batch</button></div>
@@ -262,8 +262,8 @@
       <label><input type="checkbox" id="chkAutoDownload"> Download the journal after every signature</label>
       <div class="row">
         <button id="btnDownloadJournal" class="secondary">Download journal</button>
-        <label class="secondary" style="margin:0"><input type="file" id="fileJournal" accept=".json" class="hidden">
-          <span class="pill" style="cursor:pointer">Import journal…</span></label>
+        <label class="secondary m0"><input type="file" id="fileJournal" accept=".json" class="hidden">
+          <span class="pill clickable">Import journal…</span></label>
       </div>
       <label for="authImport">Paste an exported authorization (JSON) to deliver it with the connected wallet</label>
       <textarea id="authImport" rows="4"></textarea>

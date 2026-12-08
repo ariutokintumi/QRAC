@@ -1,6 +1,3 @@
-# Local-only reference material (historical, not part of the repo)
-qrac-ai-handoff/reference-first-gemini-conversation.txt
-
 # Secrets / local config
 .env
 .env.*
@@ -25,8 +22,15 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Phase 3 devnet state (throwaway devnet key, QRAC devnet LMS seed, journal)
+# Testnet state (throwaway deployer keys, test LMS seeds, journals)
 .devnet/
 
 # Demo video renders (large binaries, shared outside git)
-video/*.mp4
+video/
+
+# Private working files: notes, plans, backups, local tool settings (never public)
+_local/
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+tools/site_check.py
