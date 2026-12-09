@@ -118,6 +118,45 @@ async function nonceSeq(sender, key, block = 'latest') {
 
 // ------------------------------------------------------------------------------------------- seed and key trees
 
+/** Short id of a seed: the same 8 hex digits as in its file name (qrac-seed-xxxxxxxx.json). */
+const seedId = () => (S.seed64 ? E.keccak256(S.seed64).slice(2, 10) : null);
+
+/**
+ * Daisugi journal records belong to one seed, but the journal keys them by chain and account number. When the seed in
+ * this browser changes, the other seed's records (and their log entries) are parked under `parked[seedId]`, and the
+ * new seed's come back if they were parked before. Nothing is merged and no one-time key counter ever goes back.
+ */
+async function switchSeedRecords(oldId, newId) {
+  await J.withJournal((j) => {
+    j.parked ??= {};
+    for (const acct of Object.values(j.accounts).filter((x) => x.chainId === CHAIN)) {
+      const sid = acct.seed || oldId || 'unknown';
+      if (sid === newId) continue;
+      const box = (j.parked[sid] ??= { accounts: {}, log: [] });
+      box.accounts[acct.id] = { ...acct, seed: sid };
+      box.log.push(...j.log.filter((e) => e.accountId === acct.id));
+      j.log = j.log.filter((e) => e.accountId !== acct.id);
+      delete j.accounts[acct.id];
+    }
+    const back = j.parked[newId];
+    if (back) {
+      for (const [id, acct] of Object.entries(back.accounts)) j.accounts[id] = acct;
+      j.log.push(...back.log);
+      delete j.parked[newId];
+    }
+  });
+}
+
+/** The seed file of the seed now in this browser (same format as when it was created). */
+function downloadCurrentSeed(suffix = '') {
+  const m = J.loadMnemonic();
+  if (!m || !S.seed64) return;
+  const fp = E.keccak256(S.seed64).slice(0, 18);
+  const file = { qrac: 'seed-v1', warning: 'SECRET. Whoever has this file controls the QRAC.me accounts derived from it. Test networks only.',
+    mnemonic: m, words: 24, bip39Passphrase: '', fingerprint: fp, createdAt: new Date().toISOString() };
+  J.downloadBlob(new Blob([JSON.stringify(file, null, 1)], { type: 'application/json' }), `qrac-seed-${fp.slice(2, 10)}${suffix}.json`);
+}
+
 async function loadSeed() {
   const m = J.loadMnemonic();
   S.seed64 = m ? await mnemonicToSeed(m) : null;
@@ -136,12 +175,27 @@ function buildInWorker(I, seed, onProgress) {
   });
 }
 
+function treeMatchesSeed(I, seed, T) {
+  try {
+    const msg = E.toUtf8Bytes('QRAC tree check (local only, never sent)');
+    const sig = lms.sign({ lmsType: LMS_TYPE, otsType: OTS_TYPE, I, seed, T }, CAPACITY - 1, msg);
+    return lms.verify(lms.publicKey(LMS_TYPE, OTS_TYPE, I, T), msg, sig);
+  } catch {
+    return false;
+  }
+}
+
 async function getTree(idx, onProgress) {
   if (!S.seed64) throw new Error('no seed: create or import your 24 words first');
   const key = `${CHAIN}.${idx}.0`;
   if (S.trees.has(key)) return S.trees.get(key);
   const { seed, I } = await deriveTree(S.seed64, BigInt(CHAIN), idx, 0);
   let T = J.cachedTree(CHAIN, idx, 0);
+  // A cached tree must be this seed's: a local test signature (never sent anywhere) has to verify against it.
+  if (T && !treeMatchesSeed(I, seed, T)) {
+    log(`The cached key tree of account #${idx} does not match this seed: building it again.`);
+    T = null;
+  }
   if (!T) {
     const r = await buildInWorker(I, seed, onProgress);
     T = r.T;
@@ -155,9 +209,13 @@ async function getTree(idx, onProgress) {
 
 // ------------------------------------------------------------------------------------------- accounts
 
-const accountsHere = () => Object.values(J.loadJournal().accounts).filter((x) => x.chainId === CHAIN);
+const ofThisSeed = (x) => x.chainId === CHAIN && (!x.seed || x.seed === seedId());
+const accountsHere = () => Object.values(J.loadJournal().accounts).filter(ofThisSeed);
 const selectedIndex = () => Number(localStorage.getItem(IDX_KEY) || 0);
-const currentAccount = () => J.loadJournal().accounts[J.accountId(CHAIN, selectedIndex())] || null;
+const currentAccount = () => {
+  const a = J.loadJournal().accounts[J.accountId(CHAIN, selectedIndex())];
+  return a && ofThisSeed(a) ? a : null;
+};
 const isActivated = (a) => !!(a?.activated && a.activated.genesis === S.genesis);
 function nextIndex() {
   const used = accountsHere().map((x) => x.accountIndex);
@@ -198,9 +256,10 @@ async function prepareAccount(idx, onProgress) {
     j.accounts[id] ??= {
       id, chainId: CHAIN, accountIndex: idx, address, lmsType: LMS_TYPE, otsType: OTS_TYPE, currentEpoch: 0,
       trees: { 0: { I: E.hexlify(tree.I), publicKey: tree.publicKey, nextLeaf: 0 } }, locked, lockKind, frame: true,
-      profile: 'frame-sig-8250', activated: null, fundingExpected: null,
+      profile: 'frame-sig-8250', activated: null, fundingExpected: null, seed: seedId(),
     };
     j.accounts[id].address ??= address;
+    j.accounts[id].seed ??= seedId(); // records made before seeds were tagged: the public key matched above
   });
   selectIndex(idx);
   if (locked) log(`Account #${idx} (${address}) is locked: ${LOCK_TEXT}`);
@@ -856,7 +915,15 @@ function bindDev() {
     const before = J.loadJournal();
     const snap = Object.values(before.accounts).filter((x) => x.chainId === CHAIN && x.locked).map((x) => ({ id: x.id, locked: x.locked,
       kind: x.lockKind, next: x.trees[0].nextLeaf, n: before.log.filter((e) => e.accountId === x.id).length }));
-    await J.importJournal(JSON.parse(await f.text()));
+    const incoming = JSON.parse(await f.text());
+    for (const [id, inc] of Object.entries(incoming?.accounts || {})) {
+      const cur = before.accounts[id];
+      const pk = (x) => x?.trees?.[0]?.publicKey?.toLowerCase();
+      if (inc.chainId === CHAIN && cur && pk(inc) && pk(cur) && pk(inc) !== pk(cur)) {
+        throw new Error(`this journal's account #${inc.accountIndex} belongs to another 24-word key: load that key first`);
+      }
+    }
+    await J.importJournal(incoming);
     await J.withJournal((j) => {
       for (const x of snap) {
         const now = j.accounts[x.id];
@@ -907,7 +974,7 @@ function bindDev() {
       const cur = currentAccount();
       const t = cur?.trees?.[0];
       return {
-        relayOk: S.relayOk, hasSeed: !!S.seed64, account: cur, accounts: accountsHere(), address: cur?.address || null,
+        relayOk: S.relayOk, hasSeed: !!S.seed64, seedId: seedId(), account: cur, accounts: accountsHere(), address: cur?.address || null,
         onChain: code != null && code !== '0x', activated: isActivated(cur), balance, locked: cur?.locked || null,
         lockKind: cur?.locked ? cur.lockKind || null : null,
         inFlight: cur ? inFlight(cur) || null : null, sponsor: !!S.sponsor, faucet: S.D.faucet,
@@ -918,8 +985,11 @@ function bindDev() {
     newSeed: async () => {
       const words = await loadWordlist();
       const m = generateMnemonic(words);
+      const oldId = seedId();
+      if (J.loadMnemonic()) downloadCurrentSeed('-previous');
       J.saveMnemonic(m);
       await loadSeed();
+      if (oldId !== seedId()) await switchSeedRecords(oldId, seedId());
       const fp = E.keccak256(S.seed64).slice(0, 18);
       const file = { qrac: 'seed-v1', warning: 'SECRET. Whoever has this file controls the QRAC.me accounts derived from it. Test networks only.',
         mnemonic: m, words: 24, bip39Passphrase: '', fingerprint: fp, createdAt: new Date().toISOString() };
@@ -937,8 +1007,13 @@ function bindDev() {
       }
       m = normalizeMnemonic(m);
       mnemonicToEntropy(m, words);
+      const old = J.loadMnemonic();
+      const oldId = seedId();
+      if (old && normalizeMnemonic(old) !== m) downloadCurrentSeed('-previous'); // never lose the key it replaces
       J.saveMnemonic(m);
       await loadSeed();
+      if (oldId !== seedId()) await switchSeedRecords(oldId, seedId());
+      S.checked.clear();
       renderSeedInfo();
     },
     selectIndex: async (idx) => { selectIndex(idx); },

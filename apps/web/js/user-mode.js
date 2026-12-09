@@ -504,8 +504,9 @@ function viewLockedDaisugi(st) {
       <p class="ua-note">Only if no other browser or device is still sending from it. The one-time keys the chain shows
         as used, and 64 more for safety, are retired for good.</p>` : ''}
     <button class="ua-btn ${canRestore ? 'ghost' : ''}" id="uaNextD">Use a different account</button>
-    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>${own}<div id="uaRestoreNote"></div>`;
+    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>${own}${otherKey(st)}<div id="uaRestoreNote"></div>`;
   bindAccountSelect();
+  bindOtherKey();
   const rb = document.getElementById('uaRestoreD');
   if (rb) rb.onclick = (ev) => withBusy(ev.currentTarget, async () => {
     if (!confirm(API.restoreConfirmText)) return;
@@ -522,10 +523,34 @@ function viewCreateDaisugi(st, note = '', prog = null, extra = '') {
       pays its own gas and even creates itself. No wallet, no ECDSA key.</p>
     ${prog ? progress(prog) : `<button class="ua-btn" id="uaCreateD">Create my account</button>
       <p class="ua-note">Builds your keys in this browser, adds 0.1 devnet ETH from QRAC.me, and sends your account's
-        first transaction, which creates it.</p>`}
+        first transaction, which creates it.</p>${otherKey(st)}`}
     ${extra}${note}`;
   const b = document.getElementById('uaCreateD');
   if (b) b.onclick = (ev) => withBusy(ev.currentTarget, () => createDaisugi(st));
+  bindOtherKey();
+}
+
+/** Which key this browser holds (the id in its file name), and a way to load another key file instead. */
+function otherKey(st) {
+  return `<p class="ua-note">Using key <b>${esc(st.seedId || '')}</b> (file qrac-seed-${esc(st.seedId || '')}.json).</p>
+    <label class="ua-link">Use another key file<input type="file" id="uaKeyFileD" accept=".json,.txt"></label>`;
+}
+function bindOtherKey() {
+  const k = document.getElementById('uaKeyFileD');
+  if (!k) return;
+  k.onchange = (ev) => withBusy(null, async () => {
+    const f = ev.target.files[0];
+    ev.target.value = '';
+    if (!f) return;
+    if (!confirm('Use the key in this file instead of the one in this browser? A copy of the current key file downloads '
+      + 'first, so you can switch back (it may control your accounts on the other pages).')) return;
+    try {
+      await API.importSeedFile(f);
+      renderDaisugi.scanned = false;
+      panel = null;
+      await render();
+    } catch (e) { view().insertAdjacentHTML('beforeend', errorBox(e)); }
+  });
 }
 
 async function createDaisugi(st) {
@@ -596,8 +621,10 @@ function viewWalletDaisugi(st) {
   const pending = st.inFlight
     ? `<p class="ua-note">A transaction is in flight (one-time key #${Number(st.inFlight.leaf)}). A new one can be signed once it is included or expires.</p>`
     : '';
-  view().innerHTML = walletHead(st.balance, st.address, badges, accountSelect(st)) + pending + activityHtml(st.log, API.explorerTx);
+  view().innerHTML = walletHead(st.balance, st.address, badges, accountSelect(st)) + pending + activityHtml(st.log, API.explorerTx)
+    + otherKey(st);
   bindAccountSelect();
+  bindOtherKey();
   bindWalletHead(st.address, (p) => panelDaisugi(p, st));
 }
 

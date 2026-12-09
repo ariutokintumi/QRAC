@@ -7,6 +7,8 @@
 //  - The exported journal contains NO secrets (the 24 words are never written into it).
 //  - Several browser tabs are serialized with the Web Locks API.
 
+import { sha256 } from './sha256.js';
+
 const KEY = 'qrac.v1.journal';
 const SEED_KEY = 'qrac.v1.mnemonic';
 const TREE_PREFIX = 'qrac.v1.tree.';
@@ -155,11 +157,21 @@ function unb64(str) {
   for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
   return u8;
 }
+// Cached trees belong to the seed that built them: the key carries a short hash of the stored seed, so a tree of one
+// seed is never used with another (the key used to be per chain, account and epoch only).
+function seedTag() {
+  const m = localStorage.getItem(SEED_KEY);
+  if (!m) return 'noseed';
+  return Array.from(sha256(new TextEncoder().encode(m)).subarray(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
+}
 export function cacheTree(chainId, idx, epoch, T) {
-  try { localStorage.setItem(`${TREE_PREFIX}${chainId}.${idx}.${epoch}`, b64(T)); } catch { /* quota: rebuild later */ }
+  try {
+    localStorage.removeItem(`${TREE_PREFIX}${chainId}.${idx}.${epoch}`); // the old, seed-less key
+    localStorage.setItem(`${TREE_PREFIX}${seedTag()}.${chainId}.${idx}.${epoch}`, b64(T));
+  } catch { /* quota: rebuild later */ }
 }
 export function cachedTree(chainId, idx, epoch) {
-  const v = localStorage.getItem(`${TREE_PREFIX}${chainId}.${idx}.${epoch}`);
+  const v = localStorage.getItem(`${TREE_PREFIX}${seedTag()}.${chainId}.${idx}.${epoch}`);
   return v ? unb64(v) : null;
 }
 
