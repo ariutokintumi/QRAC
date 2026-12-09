@@ -37,6 +37,10 @@ const IDX_KEY = 'qrac.v1.daisugi.index';
 const BLOCKING = ['signed', 'submitted', 'rejected'];
 const LOCK_TEXT = 'this address already has on-chain activity (code or funds) that this browser\'s journal does not know about. '
   + 'Import your latest journal, or use a new account number.';
+const FUNDS_LOCK_TEXT = 'this account is not created yet, and its address received funds that this browser did not ask '
+  + 'for. Another device with the same 24 words may be creating it, and may already hold a signature made with the '
+  + 'one-time key this browser would use next. Import that device\'s latest journal to continue. If you sent those '
+  + 'funds yourself, Dev mode can unlock it.';
 
 const FACTORY = new E.Interface([
   'function predictAddress(bytes publicKey) view returns (address)',
@@ -173,15 +177,17 @@ async function prepareAccount(idx, onProgress) {
   }
   const id = J.accountId(CHAIN, idx);
   let locked = null;
+  let lockKind = null;
   if (!J.loadJournal().accounts[id]) {
     const [code, bal] = await Promise.all([getCode(address), getBalance(address)]);
-    if (code !== '0x' || bal > 0n) locked = LOCK_TEXT;
+    if (code !== '0x') [locked, lockKind] = [LOCK_TEXT, 'unknown-activity'];
+    else if (bal > 0n) [locked, lockKind] = [FUNDS_LOCK_TEXT, 'unexpected-funds'];
   }
   await J.withJournal((j) => {
     j.accounts[id] ??= {
       id, chainId: CHAIN, accountIndex: idx, address, lmsType: LMS_TYPE, otsType: OTS_TYPE, currentEpoch: 0,
-      trees: { 0: { I: E.hexlify(tree.I), publicKey: tree.publicKey, nextLeaf: 0 } }, locked, frame: true,
-      profile: 'frame-sig-8250', activated: null,
+      trees: { 0: { I: E.hexlify(tree.I), publicKey: tree.publicKey, nextLeaf: 0 } }, locked, lockKind, frame: true,
+      profile: 'frame-sig-8250', activated: null, fundingExpected: null,
     };
     j.accounts[id].address ??= address;
   });
@@ -222,12 +228,50 @@ async function adoptDeployed(a) {
     if (acct.activated && acct.activated.genesis === S.genesis) return;
     const ours = j.log.some((e) => e.accountId === a.id && e.deploy && ['signed', 'submitted', 'confirmed', 'failed'].includes(e.status));
     acct.activated = { genesis: S.genesis, via: 'code on chain', at: new Date().toISOString() };
-    if (!ours) acct.locked = LOCK_TEXT;
+    if (!ours) [acct.locked, acct.lockKind] = [LOCK_TEXT, 'unknown-activity'];
   });
 }
 
+/** This browser is about to fund the address (sponsor, faucet, a transfer of the user's): funds that show up are expected. */
+async function expectFunding(a, via) {
+  await J.withJournal((j) => {
+    const acct = j.accounts[a.id];
+    if (acct && !acct.fundingExpected) acct.fundingExpected = { via, at: new Date().toISOString() };
+  });
+}
+
+/**
+ * The account is not on chain, holds funds, and this browser never asked for them nor signed a creating transaction:
+ * another device with the same seed may be creating it with the same next one-time key. Lock until its journal is
+ * imported (or, in Dev mode, the user confirms they sent the funds).
+ */
+async function checkUnexpectedFunds(a, code, balance) {
+  if (code !== '0x' || !balance) return false;
+  let locked = false;
+  await J.withJournal((j) => {
+    const acct = j.accounts[a.id];
+    if (!acct || acct.locked || acct.fundingExpected || (acct.activated && acct.activated.genesis === S.genesis)) return;
+    if (j.log.some((e) => e.accountId === a.id && e.deploy && ['signed', 'submitted', 'confirmed', 'failed'].includes(e.status))) return;
+    [acct.locked, acct.lockKind, locked] = [FUNDS_LOCK_TEXT, 'unexpected-funds', true];
+  });
+  if (locked) log(`Account ${a.address} locked: ${FUNDS_LOCK_TEXT}`);
+  return locked;
+}
+
+/** Dev mode, after an explicit confirmation: the user sent the funds themselves. Only for the unexpected-funds lock. */
+async function unlockOwnFunds(a) {
+  await J.withJournal((j) => {
+    const acct = j.accounts[a.id];
+    if (acct?.lockKind !== 'unexpected-funds' || !acct.locked) throw new Error('this lock can only be lifted by importing the journal');
+    acct.locked = null;
+    acct.lockKind = null;
+    acct.fundingExpected = { via: 'unlocked by the user (own funds)', at: new Date().toISOString() };
+  });
+  log(`Account ${a.address} unlocked by the user: the funds were their own.`);
+}
+
 async function lockAccount(a, reason) {
-  await J.withJournal((j) => { j.accounts[a.id].locked = reason; });
+  await J.withJournal((j) => { [j.accounts[a.id].locked, j.accounts[a.id].lockKind] = [reason, 'unknown-activity']; });
   log(`Account ${a.address} locked: ${reason}`);
 }
 
@@ -374,6 +418,7 @@ async function fundFromSponsor(a, onStep) {
   if (!S.sponsor) throw new Error('no sponsor on this site: use the devnet faucet');
   const before = await getBalance(a.address);
   if (before >= E.parseEther('0.01')) return null;
+  await expectFunding(a, 'sponsor');
   onStep?.('pow');
   const day = Math.floor(Date.now() / 86400000);
   const nonce = await proofOfWork(a.address, day);
@@ -413,6 +458,7 @@ async function prepareSend({ to, amount, data = '0x', activateOnly = false } = {
   if (busy) throw new Error(inFlightText(busy));
   const [h, code, balance] = await Promise.all([head(), getCode(a.address), getBalance(a.address)]);
   const deploy = code === '0x';
+  if (deploy && (await checkUnexpectedFunds(a, code, balance))) throw new Error('signing is locked for this account: ' + FUNDS_LOCK_TEXT);
   if (deploy && isActivated(a)) throw new Error('the network has not caught up with your account yet: retry in a few seconds');
   if (!deploy) {
     await checkDeployed(a);
@@ -596,6 +642,7 @@ async function renderAccount() {
     ${cur.locked ? `<dt>Signing</dt><dd><span class="pill bad">locked</span> ${esc(cur.locked)}</dd>` : ''}
     ${busy ? `<dt>In flight</dt><dd><span class="pill warn">${esc(busy.status)}</span> ${esc(inFlightText(busy))}</dd>` : ''}`;
   $('dFaucet').href = S.D.faucet || '#';
+  $('btnDUnlock').classList.toggle('hidden', !(cur.locked && cur.lockKind === 'unexpected-funds'));
 }
 
 function renderReview(plan) {
@@ -653,7 +700,24 @@ function bindDev() {
     if (!j) log('The account already has funds: the sponsor is not needed.');
     await refresh();
   });
-  $('btnDCopy').onclick = () => { const a = currentAccount(); if (a) navigator.clipboard?.writeText(a.address); };
+  $('btnDCopy').onclick = () => guard('Copy address', async () => {
+    const a = currentAccount();
+    if (!a) return;
+    await expectFunding(a, 'address copied in Dev mode');
+    navigator.clipboard?.writeText(a.address);
+  });
+  $('dFaucet').addEventListener('click', () => { const a = currentAccount(); if (a) expectFunding(a, 'faucet opened in Dev mode'); });
+  $('btnDUnlock').onclick = () => guard('Unlock', async () => {
+    const a = currentAccount();
+    if (!a) return;
+    const ok = confirm('Unlock only if YOU sent the funds now at this address (from this browser, the faucet or another '
+      + 'wallet of yours), and no other device with these 24 words has signed for this account.\n\nIf another device '
+      + 'might have signed, cancel and import its latest journal instead: using a one-time key twice breaks the '
+      + 'account\'s post-quantum security.');
+    if (!ok) return;
+    await unlockOwnFunds(a);
+    await refresh();
+  });
   $('btnDActivate').onclick = () => guard('Create the account', async () => {
     const plan = await prepareSend({ activateOnly: true });
     renderReview(plan);
@@ -692,12 +756,14 @@ function bindDev() {
     if (!f) return;
     const before = J.loadJournal();
     const snap = Object.values(before.accounts).filter((x) => x.chainId === CHAIN && x.locked).map((x) => ({ id: x.id, locked: x.locked,
-      next: x.trees[0].nextLeaf, n: before.log.filter((e) => e.accountId === x.id).length }));
+      kind: x.lockKind, next: x.trees[0].nextLeaf, n: before.log.filter((e) => e.accountId === x.id).length }));
     await J.importJournal(JSON.parse(await f.text()));
     await J.withJournal((j) => {
       for (const x of snap) {
         const now = j.accounts[x.id];
-        if (now && now.trees[0].nextLeaf === x.next && j.log.filter((e) => e.accountId === x.id).length === x.n) now.locked = x.locked;
+        if (now && now.trees[0].nextLeaf === x.next && j.log.filter((e) => e.accountId === x.id).length === x.n) {
+          [now.locked, now.lockKind] = [x.locked, x.kind];
+        }
       }
     });
     log('Journal imported: one-time keys only move forward; a lock stays unless the file knew more than this browser.');
@@ -734,6 +800,7 @@ function bindDev() {
       if (a && S.relayOk) {
         await settle(a).catch(() => {});
         [code, balance] = await Promise.all([getCode(a.address), getBalance(a.address)]);
+        await checkUnexpectedFunds(a, code, balance);
         if (code !== '0x' && !isActivated(currentAccount())) {
           try { await checkDeployed(a); await adoptDeployed(a); } catch { /* shown as not ours */ }
         }
@@ -743,6 +810,7 @@ function bindDev() {
       return {
         relayOk: S.relayOk, hasSeed: !!S.seed64, account: cur, accounts: accountsHere(), address: cur?.address || null,
         onChain: code != null && code !== '0x', activated: isActivated(cur), balance, locked: cur?.locked || null,
+        lockKind: cur?.locked ? cur.lockKind || null : null,
         inFlight: cur ? inFlight(cur) || null : null, sponsor: !!S.sponsor, faucet: S.D.faucet,
         keysLeft: t ? Math.max(0, CAPACITY - J.RENEWAL_RESERVE - t.nextLeaf) : null,
         log: j.log.filter((e) => cur && e.accountId === cur.id).slice().reverse(),
@@ -777,6 +845,7 @@ function bindDev() {
     selectIndex: async (idx) => { selectIndex(idx); },
     useNextIndex: async () => { selectIndex(nextIndex()); },
     nextIndex, create, prepareSend, signAndSend, settle: () => settle(currentAccount()),
+    expectFunding: async (via) => { const a = currentAccount(); if (a) await expectFunding(a, via); },
     send: async (to, amount, onStep) => signAndSend(await prepareSend({ to, amount }), onStep),
     refresh, explain, explorerTx, explorerAddr,
   };

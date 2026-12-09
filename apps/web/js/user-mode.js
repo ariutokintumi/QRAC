@@ -453,13 +453,19 @@ async function renderDaisugi() {
 }
 
 function viewLockedDaisugi(st) {
+  const why = st.lockKind === 'unexpected-funds'
+    ? `Account #${Number(st.account.accountIndex)} of your key is not created yet, and its address received funds that
+      this browser did not ask for. Another device with the same 24 words may be creating it.`
+    : `Account #${Number(st.account.accountIndex)} of your key already has activity on Daisugi that this browser has
+      never seen, maybe from another device.`;
+  const own = st.lockKind === 'unexpected-funds'
+    ? '<p class="ua-note">Did you send those funds yourself? Dev mode can unlock it after you confirm.</p>' : '';
   view().innerHTML = `${steps(2)}
     <h1>This account needs your journal</h1>
-    <p>Account #${Number(st.account.accountIndex)} of your key already has activity on Daisugi that this browser has
-      never seen, maybe from another device. So that a one-time key is never used twice, this browser will not sign for
-      it until you import your latest journal.</p>
+    <p>${why} So that a one-time key is never used twice, this browser will not sign for it until you import the latest
+      journal of the other device (Dev mode, Journal). Your funds are safe meanwhile.</p>
     <button class="ua-btn" id="uaNextD">Use a new account instead</button>
-    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>`;
+    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>${own}`;
   document.getElementById('uaNextD').onclick = (ev) => withBusy(ev.currentTarget, async () => { await API.useNextIndex(); await render(); });
   document.getElementById('uaJournalD').onclick = () => setMode('dev');
 }
@@ -521,6 +527,7 @@ async function createDaisugi(st) {
     items[cur].s = 'bad';
     let extra = '';
     if (cur === 2 && address) {
+      await API.expectFunding('faucet').catch(() => {}); // the funds that arrive next are the ones asked for here
       extra = `<div class="ua-panel"><label>Fund it from the devnet faucet instead</label>
         <div class="ua-big-addr">${esc(address)}</div>
         <button class="ua-btn ghost" id="uaCopyD">Copy address</button>
