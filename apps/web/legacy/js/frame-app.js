@@ -488,3 +488,6 @@ function renderActivity() {
   window.dispatchEvent(new Event('qrac:ready'));
   log('Ready (frame-transaction devnet).');
 })().catch((e) => log('Startup failed: ' + explain(e)));
+
+// The seed changed in another tab or page: reload, so nothing here keeps using the previous one.
+window.addEventListener('storage', (e) => { if (e.key === 'qrac.v1.mnemonic') location.reload(); });

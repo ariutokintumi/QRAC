@@ -160,6 +160,9 @@ async function run() {
   let lOk = true;
   for (const t of dz.live) lOk &&= F.txHash(F.fromRpc(t.rpc)) === t.hash;
   report('Daisugi live transactions rebuilt byte for byte', lOk, `${dz.live.length} transactions from the chain`);
+  const an = dz.anchor;
+  const anTx = F.anchorTx(dz.chainId, an.account, an.leaf, an.signatureLength);
+  report('Daisugi restoring transaction (frozen format ANCHOR_V1) identical to Python', F.raw(anTx) === an.raw && F.sigHash(anTx) === an.sigHash);
   const p = dz.predict;
   report('Daisugi account address (CREATE2 clone) and EIP-8250 nonce keys identical to Python',
     F.predictAddress(p.factory, p.implementation, p.publicKey) === p.address

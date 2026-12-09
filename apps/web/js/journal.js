@@ -99,6 +99,7 @@ export async function importJournal(data) {
         continue;
       }
       for (const [ep, t] of Object.entries(inc.trees || {})) {
+        if (!Number.isInteger(t?.nextLeaf) || t.nextLeaf < 0) throw new Error(`malformed journal: account ${id}`);
         const mine = cur.trees?.[ep];
         if (mine?.publicKey && t?.publicKey && mine.publicKey.toLowerCase() !== t.publicKey.toLowerCase()) {
           throw new Error(`the journal's account ${id} belongs to another 24-word key: load that key first`);

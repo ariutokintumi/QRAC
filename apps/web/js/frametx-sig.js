@@ -178,6 +178,23 @@ export function selfDeployTx({ chainId, account, factory, publicKey, leaf, actio
   return tx;
 }
 
+// The restoring ("anchor") transaction of the Daisugi page. Frozen: every version of the site must sign the same bytes
+// for the same (account, one-time key), because two restores of one chain state rely on signing the same message.
+// Never change these values; a new format needs a new name (ANCHOR_V2) and its own rules.
+export const ANCHOR_V1 = Object.freeze({
+  verifyGas: 320_000n, verifyStateGas: 100_000n, senderGas: 30_000n, priorityFee: 2_000_000_000n, margin: 150_000n,
+  price: 10_000_000_000n,
+});
+
+/** The restoring transaction: the account calls itself with no value and no data, no expiry, fixed fees. */
+export function anchorTx(chainId, account, leaf, signatureLength) {
+  const A = ANCHOR_V1;
+  const draft = qracTx({ chainId, account, epoch: 0, leaf, actions: [frame(MODE.SENDER, 0, account, A.senderGas, 0n, 0n, '0x')],
+    signatureLength, maxFee: 0n, maxPriorityFeePerGas: A.priorityFee, deadline: null, verifyGas: A.verifyGas,
+    verifyStateGas: A.verifyStateGas });
+  return { ...draft, maxFee: (totalGas(draft) + A.margin) * A.price };
+}
+
 /** A copy of `tx` whose signature entry `index` carries `signature` (the sig hash only depends on its length). */
 export function withSignature(tx, index, signature) {
   const signatures = tx.signatures.map((s, i) => (i === index ? { ...s, signature: hexlify(signature) } : s));

@@ -35,6 +35,14 @@ ACCOUNT = "0x1111111111111111111111111111111111111111"
 RECIPIENT = "0x2222222222222222222222222222222222222222"
 
 
+def anchor_v1(account, leaf, sig_len=2508):
+    """ANCHOR_V1: the account calls itself, no value, no data, no expiry; VERIFY 320,000 + 100,000, SENDER 30,000,
+    priority fee 2 gwei, max_fee = (frame limits + 150,000) x 10 gwei."""
+    tx = ft.qrac_tx(DAISUGI, account, 0, leaf, [ft.Frame(ft.MODE_SENDER, 0, account, 30_000, 0, 0)], sig_len, 0, 2 * 10**9,
+                    deadline=None, verify_gas=320_000, verify_state_gas=100_000)
+    return replace(tx, max_fee=(tx.total_gas() + 150_000) * 10 * 10**9)
+
+
 def transfer(account=ACCOUNT, leaf=7, epoch=0, value=10**15, sig_len=2508, deadline=None):
     return ft.qrac_tx(DAISUGI, account, epoch, leaf, [ft.Frame(ft.MODE_SENDER, 0, RECIPIENT, 60_000, 0, value)],
                       sig_len, max_fee=10**16, max_priority_fee_per_gas=2 * 10**9, deadline=deadline)
@@ -86,6 +94,16 @@ class CodecTest(unittest.TestCase):
         self.assertEqual(tx.nonce_keys, [ft.frame_nonce_key(0, 1)])  # a new account: key epoch 0
         # prefix execution limits within the devnet's 500,000 validation limit
         self.assertLessEqual(sum(f.execution_gas for f in tx.frames[:3]) + 100, 500_000)
+
+    def test_anchor_v1_matches_the_live_restoring_transaction(self):
+        """The Daisugi page's restoring transaction has a frozen format (ANCHOR_V1 in apps/web/js/frametx-sig.js)."""
+        with open(QRAC_VECTORS, encoding="utf-8") as f:
+            live = next(t for t in json.load(f)["transactions"] if len(t["frames"]) == 2)
+        tx = ft.FrameTx.from_rpc(live)
+        leaf = (tx.nonce_keys[0] - 1) & 0xFFFFFFFF
+        built = anchor_v1(tx.sender, leaf)
+        self.assertEqual(built.sig_hash(), tx.sig_hash())
+        self.assertEqual(ft.with_signature(built, 0, tx.signatures[0].signature).tx_hash().hex(), live["hash"][2:].lower())
 
     def test_rpc_json_round_trip(self):
         for tx in (transfer(), transfer(deadline=1_900_000_000), replace(transfer(), nonce_keys=None, nonce=5),

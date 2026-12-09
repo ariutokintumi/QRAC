@@ -187,6 +187,10 @@ def daisugi_vectors():
                        "factory": factory, "publicKey": h(public_key), "maxFee": str(self_deploy.max_fee),
                        "maxPriorityFeePerGas": "2000000000"}))
 
+    anchor = ft.qrac_tx(701563864, account, 0, 137, [ft.Frame(ft.MODE_SENDER, 0, account, 30_000, 0, 0)], sig_len, 0, 2 * 10**9,
+                        deadline=None, verify_gas=320_000, verify_state_gas=100_000)
+    anchor = replace(anchor, max_fee=(anchor.total_gas() + 150_000) * 10 * 10**9)
+
     for t in qrac["transactions"] + live["transactions"]:
         rebuilt = ft.FrameTx.from_rpc(t)
         if "0x" + rebuilt.tx_hash().hex() != t["hash"]:
@@ -199,6 +203,7 @@ def daisugi_vectors():
         "nonceSlot": {"sender": account, "key": "2",
                       "slot": h(__import__("eth_utils").keccak(bytes(12) + bytes.fromhex(account[2:]) + (2).to_bytes(32, "big")))},
         "predict": {"factory": factory, "implementation": implementation, "publicKey": h(public_key), "address": predicted},
+        "anchor": {"account": account, "leaf": 137, "signatureLength": sig_len, "raw": h(anchor.raw()), "sigHash": h(anchor.sig_hash())},
         "cases": cases,
         "live": [{"hash": t["hash"], "rpc": {k: v for k, v in t.items() if k not in ("label", "blockNumber")}}
                  for t in qrac["transactions"] + live["transactions"]],

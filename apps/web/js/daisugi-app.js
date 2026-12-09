@@ -39,7 +39,6 @@ const IDX_KEY = 'qrac.v1.daisugi.index';
 // deterministic, so two restores of the same chain state produce the same signature, never two different ones.
 const MAX_AHEAD = 64;
 const RESTORE_GAP = MAX_AHEAD;
-const ANCHOR_PRICE = 10_000_000_000n; // fixed, so the restoring transaction is the same bytes every time
 const NO_DEADLINE = (2n ** 63n).toString();
 const SCAN_ACCOUNTS = 20;
 const BLOCKING = ['signed', 'submitted', 'rejected'];
@@ -61,6 +60,7 @@ const FACTORY = new E.Interface([
 ]);
 const ACCOUNT = new E.Interface([
   'function epoch() view returns (uint64)',
+  'function nonce() view returns (uint64)',
   'function publicKey() view returns (bytes)',
   'function frameMessage(bytes32 sigHash) pure returns (bytes)',
 ]);
@@ -156,6 +156,7 @@ function mergeRecords(a, aLog, b, bLog) {
   }
   account.activated ??= b.activated;
   account.fundingExpected ??= b.fundingExpected;
+  if (!account.locked && b.locked) [account.locked, account.lockKind] = [b.locked, b.lockKind];
   const ids = new Set(aLog.map((e) => e.id));
   const log = aLog.concat(bLog.filter((e) => !ids.has(e.id)));
   for (const e of log) {
@@ -411,7 +412,9 @@ async function checkUnexpectedFunds(a, code, balance) {
   let locked = false;
   await J.withJournal((j) => {
     const acct = j.accounts[a.id];
-    if (!acct || acct.locked || acct.fundingExpected || (acct.activated && acct.activated.genesis === S.genesis)) return;
+    const fe = acct?.fundingExpected;
+    const expected = fe && !(fe.via === 'sponsor' && !fe.tx); // a sponsor request that never got an answer does not count
+    if (!acct || acct.locked || expected || (acct.activated && acct.activated.genesis === S.genesis)) return;
     if (j.log.some((e) => e.accountId === a.id && e.deploy && ['signed', 'submitted', 'confirmed', 'failed'].includes(e.status))) return;
     [acct.locked, acct.lockKind, locked] = [FUNDS_LOCK_TEXT, 'unexpected-funds', true];
   });
@@ -444,14 +447,6 @@ async function usedLeaves(address, block = 'latest', from = 0, to = CAPACITY - 1
   return used;
 }
 
-/** The restoring transaction for key `leaf`: a call of the account to itself, no value, no expiry, fixed fees. */
-function anchorTx(a, leaf) {
-  const action = F.frame(F.MODE.SENDER, 0, a.address, ACTIVATION_GAS, 0n, 0n, '0x');
-  const draft = F.qracTx({ chainId: CHAIN, account: a.address, epoch: 0, leaf, actions: [action], signatureLength: SIG_LEN,
-    maxFee: 0n, maxPriorityFeePerGas: PRIORITY_FEE, deadline: null });
-  return { ...draft, maxFee: (F.totalGas(draft) + INTRINSIC_MARGIN) * ANCHOR_PRICE };
-}
-
 /**
  * Restore an account whose journal is lost (another browser, a private window). The chain shows every one-time key an
  * included transaction used (EIP-8250). No page signs more than MAX_AHEAD keys past the last used one, so keys up to
@@ -464,10 +459,16 @@ async function restoreFromChain(a, onStep = () => {}) {
   if (!S.relayOk || !S.genesis) throw new Error('the Daisugi relay is not available: reload the page');
   if ((await getCode(a.address)) === '0x') throw new Error('this account is not on chain yet: there is nothing to restore');
   await checkDeployed(a);
+  const [nonce] = await call(a.address, ACCOUNT, 'nonce');
+  if (nonce !== 0n) throw new Error('this account was also used through submit() (another page): restoring is not supported for it');
   const h = await head();
+  if (Math.abs(Number(h.timestamp) - Date.now() / 1000) > 120) {
+    throw new Error('the network view is not fresh (a node behind, or this computer\'s clock is off): try again in a minute');
+  }
   onStep('scan');
   const used = await usedLeaves(a.address, q(h.number));
   const last = used.size ? Math.max(...used) : -1;
+  if ((await head()).number < h.number) throw new Error('the network view went backwards during the scan: try again');
   const leaf = last + 1 + RESTORE_GAP;
   if (leaf >= CAPACITY - J.RENEWAL_RESERVE) throw new Error('too few one-time keys would be left: use another account');
   const NOT_SIGNED = ['reserved', 'burned', 'aborted'];
@@ -475,7 +476,7 @@ async function restoreFromChain(a, onStep = () => {}) {
   if (signedPast(J.loadJournal())) {
     throw new Error('this browser signed one-time keys past the restore point: it does not need restoring; import the latest journal of the other device');
   }
-  let tx = anchorTx(a, leaf);
+  let tx = F.anchorTx(CHAIN, a.address, leaf, SIG_LEN);
   const balance = await getBalance(a.address);
   if (balance < tx.maxFee) throw new Error(`restoring needs ${E.formatEther(tx.maxFee)} ETH in the account to pay its restoring transaction`);
   const tree = await getTree(a.accountIndex);
@@ -492,15 +493,26 @@ async function restoreFromChain(a, onStep = () => {}) {
   const key = F.frameNonceKey(0, leaf);
   const id = `${a.id}:0:${leaf}`;
   const at = new Date().toISOString();
+  const mine = J.loadJournal().log.find((e) => e.id === id && e.anchor);
+  if (!mine && (await rpc('eth_getTransactionByHash', [hash]).catch(() => null))) {
+    // the same restoring transaction is already out, sent by another browser: adopting it would make two twins
+    throw new Error('another browser is restoring this account right now: wait until its restoring transaction is included, then restore again here');
+  }
   await J.withJournal((j) => {
     const acct = j.accounts[a.id];
+    if (acct.address !== a.address || String(acct.trees?.[0]?.publicKey).toLowerCase() !== String(a.trees?.[0]?.publicKey).toLowerCase()
+      || (acct.seed && acct.seed !== seedId())) {
+      throw new Error('this account changed in another tab (another key was loaded): try again');
+    }
     if (signedPast(j)) throw new Error('this browser signed one-time keys past the restore point');
     acct.trees[0].nextLeaf = Math.max(acct.trees[0].nextLeaf, leaf + 1);
     acct.locked = null;
     acct.lockKind = null;
     acct.activated = { genesis: S.genesis, via: 'restored from the chain', at };
-    if (!j.log.some((e) => e.id === id)) {
-      j.log.push({ id, accountId: a.id, epoch: 0, leaf, kind: 1, frame: true, chainId: CHAIN, account: a.address, anchor: true,
+    const prior = j.log.find((e) => e.id === id);
+    if (prior && !prior.anchor) j.log = j.log.filter((e) => e.id !== id); // an unsigned reservation of that key: replace it
+    if (!prior || !prior.anchor) {
+      j.log.push({ id, accountId: a.id, epoch: 0, leaf, kind: 1, frame: true, chainId: CHAIN, account: a.address, anchor: true, last,
         status: 'signed', raw, txHash: hash, sigHash: hsig, nonceKey: key.toString(), deadline: NO_DEADLINE,
         modes: tx.frames.map((f) => f.mode), deploy: false, createdAt: at, signedAt: at,
         summary: `restore from the chain: keys 0 to ${leaf - 1} retired, restoring transaction with key #${leaf}` });
@@ -509,7 +521,7 @@ async function restoreFromChain(a, onStep = () => {}) {
   log(`Account ${a.address}: restoring transaction signed with one-time key #${leaf} (last used on chain: #${last}).`);
   onStep('signed', { leaf, hash, last });
   const entry = J.loadJournal().log.find((e) => e.id === id);
-  return broadcast(a, entry, onStep);
+  return broadcast(a, entry, onStep, { firstAnchor: !mine });
 }
 
 /**
@@ -653,6 +665,14 @@ async function settle(a) {
       }
       continue; // nonce key used: wait for the receipt
     }
+    if (e.anchor && Number.isInteger(e.last) && e.leaf - 1 > e.last) {
+      const moved = await usedLeaves(a.address, 'latest', e.last + 1, e.leaf - 1).catch(() => new Set());
+      if (moved.size) { // another device used keys since: this restoring transaction must not go out any more
+        await transition(e.id, BLOCKING, { status: 'unknown', raw: null, note: 'the chain moved on before it was included: not sent again' });
+        await lockAccount(a, 'another device used this account while it was being restored. ' + LOCK_TEXT);
+        continue;
+      }
+    }
     if (e.raw && (e.status !== 'rejected' || e.anchor)) rpc('eth_sendRawTransaction', [e.raw]).catch(() => {}); // same bytes
   }
 }
@@ -690,7 +710,8 @@ async function proofOfWork(address, day, bits = SPONSOR_POW_BITS) {
 async function fundFromSponsor(a, onStep) {
   if (!S.sponsor) throw new Error('no sponsor on this site: use the devnet faucet');
   const before = await getBalance(a.address);
-  const hadMark = !!J.loadJournal().accounts[a.id]?.fundingExpected;
+  const mark0 = J.loadJournal().accounts[a.id]?.fundingExpected;
+  const hadMark = !!(mark0 && !(mark0.via === 'sponsor' && !mark0.tx));
   if (before > 0n && !hadMark && (await checkUnexpectedFunds(a, await getCode(a.address), before))) {
     throw new Error('signing is locked for this account: ' + FUNDS_LOCK_TEXT);
   }
@@ -709,10 +730,11 @@ async function fundFromSponsor(a, onStep) {
   }
   const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
   if (!r.ok || j.error) throw new Error(`the sponsor declined: ${j.error || r.status}`);
-  if (j.repeat && !hadMark) { // the sponsor had funded this address for an earlier request, not this browser's
+  if (j.repeat && !(hadMark && mark0?.tx && mark0.tx === j.txHash)) { // funded for another request, not this browser's
     await lockFunds(a, 'the sponsor had already funded this address for another request');
     throw new Error('signing is locked for this account: ' + FUNDS_LOCK_TEXT);
   }
+  await J.withJournal((jj) => { const acct = jj.accounts[a.id]; if (acct?.fundingExpected) acct.fundingExpected.tx = j.txHash; });
   log(`Sponsor sent ${esc(j.amount || '')} to ${a.address}: ${j.txHash}`);
   onStep?.('sent', j);
   // wait until the funds are visible, then two more blocks, so the activation is not judged on a lagging node
@@ -795,6 +817,11 @@ async function prepareSend({ to, amount, data = '0x', activateOnly = false } = {
  * restoring from the chain safe. Too far ahead locks the account (restoring it unlocks it).
  */
 async function checkAhead(a, leaf) {
+  const ahead = await usedLeaves(a.address, 'latest', leaf, Math.min(leaf + 3 * MAX_AHEAD - 1, CAPACITY - 1));
+  if (ahead.size) {
+    await lockAccount(a, `one-time keys from #${Math.min(...ahead)} on were used by another device. ${LOCK_TEXT}`);
+    throw new Error('another device used this account ahead of this browser: import its journal or restore from the chain');
+  }
   if (leaf < MAX_AHEAD) return;
   const recent = await usedLeaves(a.address, 'latest', leaf - MAX_AHEAD, leaf - 1);
   if (recent.size) return;
@@ -847,12 +874,17 @@ async function signAndSend(plan, onStep = () => {}) {
   }
 }
 
-async function broadcast(a, e, onStep = () => {}) {
+async function broadcast(a, e, onStep = () => {}, opts = {}) {
   try {
     await rpc('eth_sendRawTransaction', [e.raw]);
   } catch (err) {
     const m = explain(err);
     const verdict = err?.rpc?.message || '';
+    if (opts.firstAnchor && /already known|already imported/i.test(verdict)) {
+      await transition(e.id, ['signed'], { status: 'unknown', raw: null, note: 'another browser sent the same restoring transaction at the same time' });
+      await lockAccount(a, 'another browser restored this account at the same time. ' + LOCK_TEXT);
+      throw new Error('another browser restored this account at the same time: wait until that is included, then restore again here');
+    }
     if (!/already known|already imported/i.test(verdict)) {
       // No JSON-RPC answer (network cut, timeout, bad gateway) or a transient one: the bytes may be out there, so the
       // entry stays `signed` and the same bytes are re-sent until there is a receipt or the deadline passes.

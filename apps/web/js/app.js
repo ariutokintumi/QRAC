@@ -247,6 +247,9 @@ async function connect() {
   S.submitter = await S.signer.getAddress();
   S.chainId = (await S.provider.getNetwork()).chainId.toString();
   const known = S.known?.[S.chainId] || {};
+  if (known.profile) {
+    throw new Error(`chain ${S.chainId} (${known.name || 'frame transactions'}) has its own page: open daisugi/ (its accounts must not be used from here)`);
+  }
   if (known.verifier && !S.settings.verifiers?.[S.chainId]) {
     S.settings.verifiers = { ...(S.settings.verifiers || {}), [S.chainId]: known.verifier };
   }
