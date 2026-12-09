@@ -34,7 +34,13 @@ const ACTIVATION_GAS = 30_000n;
 const STALE_RESERVED_MS = 120_000; // a reservation never signed within 2 minutes is retired
 const SPONSOR_POW_BITS = 20;
 const IDX_KEY = 'qrac.v1.daisugi.index';
-const RESTORE_GAP = 64; // one-time keys skipped after the last one the chain shows as used, when restoring without a journal
+// Never sign a one-time key more than MAX_AHEAD keys past the last one the chain shows as used. Restoring without a
+// journal then signs key last + MAX_AHEAD + 1 with a fixed message (the restoring transaction): LMS signatures are
+// deterministic, so two restores of the same chain state produce the same signature, never two different ones.
+const MAX_AHEAD = 64;
+const RESTORE_GAP = MAX_AHEAD;
+const ANCHOR_PRICE = 10_000_000_000n; // fixed, so the restoring transaction is the same bytes every time
+const NO_DEADLINE = (2n ** 63n).toString();
 const SCAN_ACCOUNTS = 20;
 const BLOCKING = ['signed', 'submitted', 'rejected'];
 const LOCK_TEXT = 'this address already has on-chain activity (code or funds) that this browser\'s journal does not know about. '
@@ -46,7 +52,8 @@ const FUNDS_LOCK_TEXT = 'this account is not created yet, and its address receiv
 
 const RESTORE_CONFIRM = 'Restore this account from the chain?\n\nDo it only if no other browser or device is still '
   + 'sending a transaction from it. The chain shows which one-time keys were used; those, and 64 more for safety, are '
-  + 'retired for good, so no key is ever used twice.';
+  + 'retired for good, and the account sends a small restoring transaction to itself (it pays its gas). Nothing else '
+  + 'is signed until it is included, so no key is ever used twice.';
 
 const FACTORY = new E.Interface([
   'function predictAddress(bytes publicKey) view returns (address)',
@@ -102,6 +109,26 @@ async function rpc(method, params = []) {
   if (!('result' in j)) throw new Error('malformed answer from the relay');
   return j.result;
 }
+/** Several JSON-RPC calls in one request; answers in the order of `calls` ([method, params] pairs). */
+async function rpcBatch(calls) {
+  let r;
+  try {
+    r = await fetch(S.relay, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(calls.map(([method, params], id) => ({ jsonrpc: '2.0', id, method, params }))),
+      signal: AbortSignal.timeout(30_000) });
+  } catch (e) {
+    throw new Error(`the Daisugi relay of this site is not reachable (${e.message})`);
+  }
+  let j;
+  try { j = await r.json(); } catch { throw new Error(`the Daisugi relay answered HTTP ${r.status} without JSON`); }
+  if (!Array.isArray(j) || j.length !== calls.length) throw new Error('malformed batch answer from the relay');
+  const out = [];
+  for (const x of j) {
+    if (x.error) throw Object.assign(new Error(x.error.message || JSON.stringify(x.error)), { rpc: x.error });
+    out[x.id] = x.result;
+  }
+  return out;
+}
 async function call(to, iface, fn, args = []) {
   const res = await rpc('eth_call', [{ to, data: iface.encodeFunctionData(fn, args) }, 'latest']);
   return iface.decodeFunctionResult(fn, res);
@@ -121,28 +148,68 @@ async function nonceSeq(sender, key, block = 'latest') {
 /** Short id of a seed: the same 8 hex digits as in its file name (qrac-seed-xxxxxxxx.json). */
 const seedId = () => (S.seed64 ? E.keccak256(S.seed64).slice(2, 10) : null);
 
+/** Merge two records of the same account (same key): counters only move forward, the log is the union by id. */
+function mergeRecords(a, aLog, b, bLog) {
+  const account = { ...a, trees: { ...a.trees } };
+  for (const [ep, t] of Object.entries(b.trees || {})) {
+    account.trees[ep] = account.trees[ep] ? { ...account.trees[ep], nextLeaf: Math.max(account.trees[ep].nextLeaf, t.nextLeaf) } : { ...t };
+  }
+  account.activated ??= b.activated;
+  account.fundingExpected ??= b.fundingExpected;
+  const ids = new Set(aLog.map((e) => e.id));
+  const log = aLog.concat(bLog.filter((e) => !ids.has(e.id)));
+  for (const e of log) {
+    const t = account.trees[e.epoch];
+    if (t && Number.isInteger(e.leaf) && t.nextLeaf <= e.leaf) t.nextLeaf = e.leaf + 1;
+  }
+  return { account, log };
+}
+
 /**
- * Daisugi journal records belong to one seed, but the journal keys them by chain and account number. When the seed in
- * this browser changes, the other seed's records (and their log entries) are parked under `parked[seedId]`, and the
- * new seed's come back if they were parked before. Nothing is merged and no one-time key counter ever goes back.
+ * Daisugi journal records belong to one seed, but the journal keys them by chain and account number. A record is this
+ * seed's when its key identifier I equals the one this seed derives for that account number (a cheap HMAC, no tree).
+ * Records of other seeds (and their log entries) are parked under `parked`, and this seed's come back, merged with any
+ * active record of the same key. Runs at start and after the seed changes, whichever page changed it.
  */
-async function switchSeedRecords(oldId, newId) {
+async function normalizeRecords() {
+  if (!S.seed64) return;
+  const j0 = J.loadJournal();
+  const idxs = new Set(Object.values(j0.accounts).filter((x) => x.chainId === CHAIN).map((x) => x.accountIndex));
+  for (const v of Object.values(j0.parked || {})) {
+    if (v?.accounts) Object.values(v.accounts).forEach((x) => idxs.add(x.accountIndex)); // first parked format
+    else if (v?.account) idxs.add(v.account.accountIndex);
+  }
+  const mine = {};
+  for (const i of idxs) {
+    if (Number.isSafeInteger(i) && i >= 0) mine[i] = E.hexlify((await deriveTree(S.seed64, BigInt(CHAIN), i, 0)).I).toLowerCase();
+  }
+  const sid = seedId();
+  const Iof = (x) => String(x?.trees?.[0]?.I || '').toLowerCase();
   await J.withJournal((j) => {
     j.parked ??= {};
+    for (const [k, v] of Object.entries(j.parked)) { // flatten the first parked format
+      if (!v?.accounts) continue;
+      for (const acct of Object.values(v.accounts)) {
+        j.parked[`${acct.id}|${Iof(acct) || 'none'}`] = { account: acct, log: (v.log || []).filter((e) => e.accountId === acct.id) };
+      }
+      delete j.parked[k];
+    }
     for (const acct of Object.values(j.accounts).filter((x) => x.chainId === CHAIN)) {
-      const sid = acct.seed || oldId || 'unknown';
-      if (sid === newId) continue;
-      const box = (j.parked[sid] ??= { accounts: {}, log: [] });
-      box.accounts[acct.id] = { ...acct, seed: sid };
-      box.log.push(...j.log.filter((e) => e.accountId === acct.id));
+      if (Iof(acct) && Iof(acct) === mine[acct.accountIndex]) { acct.seed = sid; continue; }
+      const key = `${acct.id}|${Iof(acct) || 'none'}`;
+      const log = j.log.filter((e) => e.accountId === acct.id);
+      const prev = j.parked[key];
+      j.parked[key] = prev ? mergeRecords(prev.account, prev.log, acct, log) : { account: acct, log };
       j.log = j.log.filter((e) => e.accountId !== acct.id);
       delete j.accounts[acct.id];
     }
-    const back = j.parked[newId];
-    if (back) {
-      for (const [id, acct] of Object.entries(back.accounts)) j.accounts[id] = acct;
-      j.log.push(...back.log);
-      delete j.parked[newId];
+    for (const [key, p] of Object.entries(j.parked)) {
+      if (!p?.account || !Iof(p.account) || Iof(p.account) !== mine[p.account.accountIndex]) continue;
+      const cur = j.accounts[p.account.id];
+      const m = cur ? mergeRecords(cur, j.log.filter((e) => e.accountId === cur.id), p.account, p.log) : { account: p.account, log: p.log };
+      j.accounts[p.account.id] = { ...m.account, seed: sid };
+      j.log = j.log.filter((e) => e.accountId !== p.account.id).concat(m.log);
+      delete j.parked[key];
     }
   });
 }
@@ -155,12 +222,16 @@ function downloadCurrentSeed(suffix = '') {
   const file = { qrac: 'seed-v1', warning: 'SECRET. Whoever has this file controls the QRAC.me accounts derived from it. Test networks only.',
     mnemonic: m, words: 24, bip39Passphrase: '', fingerprint: fp, createdAt: new Date().toISOString() };
   J.downloadBlob(new Blob([JSON.stringify(file, null, 1)], { type: 'application/json' }), `qrac-seed-${fp.slice(2, 10)}${suffix}.json`);
+  if (suffix) { try { localStorage.setItem(`qrac.v1.mnemonic.prev.${fp.slice(2, 10)}`, m); } catch { /* quota */ } }
 }
 
 async function loadSeed() {
   const m = J.loadMnemonic();
+  S.mnemonic = m;
   S.seed64 = m ? await mnemonicToSeed(m) : null;
   S.trees.clear();
+  S.checked.clear();
+  S.plan = null;
 }
 
 function buildInWorker(I, seed, onProgress) {
@@ -190,7 +261,7 @@ async function getTree(idx, onProgress) {
   const key = `${CHAIN}.${idx}.0`;
   if (S.trees.has(key)) return S.trees.get(key);
   const { seed, I } = await deriveTree(S.seed64, BigInt(CHAIN), idx, 0);
-  let T = J.cachedTree(CHAIN, idx, 0);
+  let T = J.cachedTree(CHAIN, idx, 0, S.mnemonic);
   // A cached tree must be this seed's: a local test signature (never sent anywhere) has to verify against it.
   if (T && !treeMatchesSeed(I, seed, T)) {
     log(`The cached key tree of account #${idx} does not match this seed: building it again.`);
@@ -199,7 +270,7 @@ async function getTree(idx, onProgress) {
   if (!T) {
     const r = await buildInWorker(I, seed, onProgress);
     T = r.T;
-    J.cacheTree(CHAIN, idx, 0, T);
+    J.cacheTree(CHAIN, idx, 0, T, S.mnemonic);
     log(`Key tree (chain ${CHAIN}, account #${idx}) built in ${(r.ms / 1000).toFixed(2)} s.`);
   }
   const tree = { seed, I, T, publicKey: E.hexlify(lms.publicKey(LMS_TYPE, OTS_TYPE, I, T)) };
@@ -218,8 +289,14 @@ const currentAccount = () => {
 };
 const isActivated = (a) => !!(a?.activated && a.activated.genesis === S.genesis);
 function nextIndex() {
-  const used = accountsHere().map((x) => x.accountIndex);
-  return used.length ? Math.max(...used) + 1 : 0;
+  const recs = new Map(accountsHere().map((x) => [x.accountIndex, x]));
+  const log = J.loadJournal().log;
+  for (let i = 0; ; i++) {
+    const r = recs.get(i);
+    if (!r) return i;
+    const unused = !r.activated && !r.locked && !r.fundingExpected && r.trees?.[0]?.nextLeaf === 0 && !log.some((e) => e.accountId === r.id);
+    if (unused) return i;
+  }
 }
 function selectIndex(idx) {
   localStorage.setItem(IDX_KEY, String(idx));
@@ -242,8 +319,11 @@ async function prepareAccount(idx, onProgress) {
   const id = J.accountId(CHAIN, idx);
   const old = J.loadJournal().accounts[id];
   if (old && old.trees?.[0]?.publicKey && old.trees[0].publicKey.toLowerCase() !== tree.publicKey.toLowerCase()) {
-    throw new Error(`this browser's journal has an account #${idx} of another 24-word seed: download that journal, `
-      + 'or use another account number');
+    await normalizeRecords(); // another key's record: park it
+    const still = J.loadJournal().accounts[id];
+    if (still && still.trees?.[0]?.publicKey?.toLowerCase() !== tree.publicKey.toLowerCase()) {
+      throw new Error(`this browser's journal has an account #${idx} of another 24-word key`);
+    }
   }
   let locked = null;
   let lockKind = null;
@@ -304,10 +384,21 @@ async function adoptDeployed(a) {
 
 /** This browser is about to fund the address (sponsor, faucet, a transfer of the user's): funds that show up are expected. */
 async function expectFunding(a, via) {
+  const [code, bal] = await Promise.all([getCode(a.address), getBalance(a.address)]);
+  if (bal > 0n) { // funds already there: they were not asked for now; decide on the lock instead
+    await checkUnexpectedFunds(a, code, bal);
+    return false;
+  }
   await J.withJournal((j) => {
     const acct = j.accounts[a.id];
     if (acct && !acct.fundingExpected) acct.fundingExpected = { via, at: new Date().toISOString() };
   });
+  return true;
+}
+
+async function lockFunds(a, why) {
+  await J.withJournal((j) => { [j.accounts[a.id].locked, j.accounts[a.id].lockKind] = [FUNDS_LOCK_TEXT, 'unexpected-funds']; });
+  log(`Account ${a.address} locked: ${why}`);
 }
 
 /**
@@ -340,44 +431,85 @@ async function unlockOwnFunds(a) {
   log(`Account ${a.address} unlocked by the user: the funds were their own.`);
 }
 
-/** Highest one-time key (epoch 0) whose EIP-8250 nonce key the chain shows as used, or -1. */
-async function lastUsedLeaf(address) {
-  let last = -1;
-  for (let start = 0; start < CAPACITY; start += 64) {
-    const leaves = Array.from({ length: Math.min(64, CAPACITY - start) }, (_, i) => start + i);
-    const seqs = await Promise.all(leaves.map((l) => nonceSeq(address, F.frameNonceKey(0, l))));
-    let any = false;
-    seqs.forEach((q2, i) => { if (q2 !== 0n) { last = leaves[i]; any = true; } });
-    if (!any) break; // this page signs keys in order: a whole window of unused keys means none further were used
+/** One-time keys (epoch 0) in [from, to] whose EIP-8250 nonce key the chain shows as used, read at one block. */
+async function usedLeaves(address, block = 'latest', from = 0, to = CAPACITY - 1) {
+  const leaves = [];
+  for (let l = Math.max(0, from); l <= to; l++) leaves.push(l);
+  const used = new Set();
+  for (let i = 0; i < leaves.length; i += 128) {
+    const part = leaves.slice(i, i + 128);
+    const res = await rpcBatch(part.map((l) => ['eth_getStorageAt', [F.NONCE_MANAGER, F.nonceSlot(address, F.frameNonceKey(0, l)), block]]));
+    res.forEach((v, k) => { if (BigInt(v) !== 0n) used.add(part[k]); });
   }
-  return last;
+  return used;
+}
+
+/** The restoring transaction for key `leaf`: a call of the account to itself, no value, no expiry, fixed fees. */
+function anchorTx(a, leaf) {
+  const action = F.frame(F.MODE.SENDER, 0, a.address, ACTIVATION_GAS, 0n, 0n, '0x');
+  const draft = F.qracTx({ chainId: CHAIN, account: a.address, epoch: 0, leaf, actions: [action], signatureLength: SIG_LEN,
+    maxFee: 0n, maxPriorityFeePerGas: PRIORITY_FEE, deadline: null });
+  return { ...draft, maxFee: (F.totalGas(draft) + INTRINSIC_MARGIN) * ANCHOR_PRICE };
 }
 
 /**
- * Restore an account whose journal is lost (another browser, a private window): every included transaction left its
- * one-time key used on chain (EIP-8250). Keys up to the last used one, plus RESTORE_GAP more for signatures that may
- * exist but were never included, are retired for good. Only after the user confirms no other device is still using it.
+ * Restore an account whose journal is lost (another browser, a private window). The chain shows every one-time key an
+ * included transaction used (EIP-8250). No page signs more than MAX_AHEAD keys past the last used one, so keys up to
+ * last + MAX_AHEAD may hold signatures that never reached a block: they are retired. Key last + MAX_AHEAD + 1 signs the
+ * restoring transaction, whose bytes depend only on that chain state, so restoring twice signs the same message twice
+ * (the same signature). Nothing else is signed until it is included. Only after the user confirms no other device is
+ * still sending from the account.
  */
-async function restoreFromChain(a) {
+async function restoreFromChain(a, onStep = () => {}) {
   if (!S.relayOk || !S.genesis) throw new Error('the Daisugi relay is not available: reload the page');
   if ((await getCode(a.address)) === '0x') throw new Error('this account is not on chain yet: there is nothing to restore');
   await checkDeployed(a);
-  const last = await lastUsedLeaf(a.address);
-  const next = last + 1 + RESTORE_GAP;
-  if (next >= CAPACITY - J.RENEWAL_RESERVE) throw new Error('too few one-time keys would be left: use another account');
+  const h = await head();
+  onStep('scan');
+  const used = await usedLeaves(a.address, q(h.number));
+  const last = used.size ? Math.max(...used) : -1;
+  const leaf = last + 1 + RESTORE_GAP;
+  if (leaf >= CAPACITY - J.RENEWAL_RESERVE) throw new Error('too few one-time keys would be left: use another account');
+  const NOT_SIGNED = ['reserved', 'burned', 'aborted'];
+  const signedPast = (j) => j.log.some((e) => e.accountId === a.id && e.leaf >= leaf && !NOT_SIGNED.includes(e.status) && !(e.anchor && e.leaf === leaf));
+  if (signedPast(J.loadJournal())) {
+    throw new Error('this browser signed one-time keys past the restore point: it does not need restoring; import the latest journal of the other device');
+  }
+  let tx = anchorTx(a, leaf);
+  const balance = await getBalance(a.address);
+  if (balance < tx.maxFee) throw new Error(`restoring needs ${E.formatEther(tx.maxFee)} ETH in the account to pay its restoring transaction`);
+  const tree = await getTree(a.accountIndex);
+  if (tree.publicKey.toLowerCase() !== a.trees[0].publicKey.toLowerCase()) throw new Error('this account belongs to another 24-word key');
+  const hsig = F.sigHash(tx);
+  const message = F.frameMessage(hsig);
+  const [encoded] = await call(S.D.frameImplementation, ACCOUNT, 'frameMessage', [hsig]);
+  if (encoded.toLowerCase() !== message.toLowerCase()) throw new Error('the account signs another message format: refusing to sign');
+  const sig = lms.sign({ lmsType: LMS_TYPE, otsType: OTS_TYPE, I: tree.I, seed: tree.seed, T: tree.T }, leaf, E.getBytes(message));
+  if (!lms.verify(E.getBytes(tree.publicKey), E.getBytes(message), sig)) throw new Error('local signature check failed');
+  tx = F.withSignature(tx, 0, sig);
+  const raw = F.raw(tx);
+  const hash = F.txHash(tx);
+  const key = F.frameNonceKey(0, leaf);
+  const id = `${a.id}:0:${leaf}`;
   const at = new Date().toISOString();
   await J.withJournal((j) => {
     const acct = j.accounts[a.id];
-    acct.trees[0].nextLeaf = Math.max(acct.trees[0].nextLeaf, next);
+    if (signedPast(j)) throw new Error('this browser signed one-time keys past the restore point');
+    acct.trees[0].nextLeaf = Math.max(acct.trees[0].nextLeaf, leaf + 1);
     acct.locked = null;
     acct.lockKind = null;
     acct.activated = { genesis: S.genesis, via: 'restored from the chain', at };
-    j.log.push({ id: `${a.id}:0:restore-${Date.now()}`, accountId: a.id, epoch: 0, leaf: next - 1, kind: 0, chainId: CHAIN,
-      account: a.address, status: 'restored', createdAt: at,
-      summary: `restored from the chain: one-time keys 0 to ${next - 1} retired (${last + 1} used on chain, ${RESTORE_GAP} skipped for safety)` });
+    if (!j.log.some((e) => e.id === id)) {
+      j.log.push({ id, accountId: a.id, epoch: 0, leaf, kind: 1, frame: true, chainId: CHAIN, account: a.address, anchor: true,
+        status: 'signed', raw, txHash: hash, sigHash: hsig, nonceKey: key.toString(), deadline: NO_DEADLINE,
+        modes: tx.frames.map((f) => f.mode), deploy: false, createdAt: at, signedAt: at,
+        summary: `restore from the chain: keys 0 to ${leaf - 1} retired, restoring transaction with key #${leaf}` });
+    }
   });
-  log(`Account ${a.address} restored from the chain: next one-time key #${next}.`);
-  return { last, next };
+  log(`Account ${a.address}: restoring transaction signed with one-time key #${leaf} (last used on chain: #${last}).`);
+  onStep('signed', { leaf, hash, last });
+  const entry = J.loadJournal().log.find((e) => e.id === id);
+  return broadcast(a, entry, onStep);
 }
 
 /**
@@ -388,14 +520,19 @@ async function restoreFromChain(a) {
 async function findAccounts(onStep) {
   const found = [];
   let free = null;
+  let gaps = 0;
   for (let idx = 0; idx < SCAN_ACCOUNTS; idx++) {
     onStep?.('scan', idx);
     const known = J.loadJournal().accounts[J.accountId(CHAIN, idx)];
     const a = await prepareAccount(idx, (p) => onStep?.('keys-progress', p));
     const [code, bal] = await Promise.all([getCode(a.address), getBalance(a.address)]);
     const empty = code === '0x' && bal === 0n;
-    if (empty && !known) { free ??= idx; break; }
-    if (empty) { free ??= idx; continue; } // registered here before but never used: keep looking
+    if (empty) {
+      free ??= idx;
+      if (++gaps >= 3) break; // three empty account numbers in a row: no more accounts
+      continue;
+    }
+    gaps = 0;
     found.push({ index: idx, address: a.address, onChain: code !== '0x', balance: bal });
   }
   selectIndex(found.length ? found[0].index : free ?? 0);
@@ -423,6 +560,10 @@ async function reserve(a, meta) {
   return J.withJournal((j) => {
     const acct = j.accounts[a.id];
     if (!acct) throw new Error('unknown account in journal');
+    if (acct.address !== a.address || String(acct.trees?.[0]?.publicKey).toLowerCase() !== String(a.trees?.[0]?.publicKey).toLowerCase()
+      || (acct.seed && acct.seed !== seedId())) {
+      throw new Error('this account changed in another tab (another key was loaded): review again');
+    }
     if (acct.locked) throw new Error('signing is locked for this account: ' + acct.locked);
     const busy = inFlight(a, j);
     if (busy) throw new Error(inFlightText(busy));
@@ -512,7 +653,7 @@ async function settle(a) {
       }
       continue; // nonce key used: wait for the receipt
     }
-    if (e.raw && e.status !== 'rejected') rpc('eth_sendRawTransaction', [e.raw]).catch(() => {}); // same bytes, harmless
+    if (e.raw && (e.status !== 'rejected' || e.anchor)) rpc('eth_sendRawTransaction', [e.raw]).catch(() => {}); // same bytes
   }
 }
 
@@ -549,8 +690,12 @@ async function proofOfWork(address, day, bits = SPONSOR_POW_BITS) {
 async function fundFromSponsor(a, onStep) {
   if (!S.sponsor) throw new Error('no sponsor on this site: use the devnet faucet');
   const before = await getBalance(a.address);
+  const hadMark = !!J.loadJournal().accounts[a.id]?.fundingExpected;
+  if (before > 0n && !hadMark && (await checkUnexpectedFunds(a, await getCode(a.address), before))) {
+    throw new Error('signing is locked for this account: ' + FUNDS_LOCK_TEXT);
+  }
   if (before >= E.parseEther('0.01')) return null;
-  await expectFunding(a, 'sponsor');
+  if (before === 0n) await expectFunding(a, 'sponsor');
   onStep?.('pow');
   const day = Math.floor(Date.now() / 86400000);
   const nonce = await proofOfWork(a.address, day);
@@ -564,6 +709,10 @@ async function fundFromSponsor(a, onStep) {
   }
   const j = await r.json().catch(() => ({ error: `HTTP ${r.status}` }));
   if (!r.ok || j.error) throw new Error(`the sponsor declined: ${j.error || r.status}`);
+  if (j.repeat && !hadMark) { // the sponsor had funded this address for an earlier request, not this browser's
+    await lockFunds(a, 'the sponsor had already funded this address for another request');
+    throw new Error('signing is locked for this account: ' + FUNDS_LOCK_TEXT);
+  }
   log(`Sponsor sent ${esc(j.amount || '')} to ${a.address}: ${j.txHash}`);
   onStep?.('sent', j);
   // wait until the funds are visible, then two more blocks, so the activation is not judged on a lagging node
@@ -641,14 +790,29 @@ async function prepareSend({ to, amount, data = '0x', activateOnly = false } = {
   return { a, deploy, action, value, summary, deadline, maxFee, build, draft: build(0, maxFee), balance, head: h, at: Date.now() };
 }
 
+/**
+ * Never sign a one-time key more than MAX_AHEAD keys past the last one the chain shows as used: that is what makes
+ * restoring from the chain safe. Too far ahead locks the account (restoring it unlocks it).
+ */
+async function checkAhead(a, leaf) {
+  if (leaf < MAX_AHEAD) return;
+  const recent = await usedLeaves(a.address, 'latest', leaf - MAX_AHEAD, leaf - 1);
+  if (recent.size) return;
+  await lockAccount(a, `${MAX_AHEAD} one-time keys in a row were spent without a confirmed transaction: restore it from the chain to continue.`);
+  throw new Error(`${MAX_AHEAD} one-time keys in a row were spent without a confirmed transaction: restore the account from the chain`);
+}
+
 /** Reserve a one-time key, sign locally, verify, save the bytes, then send them. */
 async function signAndSend(plan, onStep = () => {}) {
   if (Date.now() - plan.at > 60_000) throw new Error('this review is more than a minute old: review again');
   const a = plan.a;
   const modes = plan.draft.frames.map((f) => f.mode);
+  const planned = J.loadJournal().accounts[a.id]?.trees?.[0]?.nextLeaf ?? 0;
+  await checkAhead(a, planned);
   const entry = await reserve(a, { summary: plan.summary, deploy: plan.deploy, modes, deadline: plan.deadline.toString() });
   const key = F.frameNonceKey(0, entry.leaf);
   try {
+    if (entry.leaf !== planned) await checkAhead(a, entry.leaf); // another tab reserved in between: check this key too
     if ((await nonceSeq(a.address, key)) !== 0n) {
       await lockAccount(a, `one-time key #${entry.leaf} was already used on chain by another device. ${LOCK_TEXT}`);
       throw new Error(`one-time key #${entry.leaf} was already used on chain: import your latest journal`);
@@ -768,7 +932,7 @@ async function renderAccount() {
   const cur = currentAccount();
   const t = cur.trees[0];
   const busy = inFlight(cur);
-  $('dAcct').innerHTML = `<dt>Address</dt><dd><a href="${explorerAddr(a.address)}" target="_blank" rel="noopener"><code>${a.address}</code></a>
+  $('dAcct').innerHTML = `<dt>Address</dt><dd><a href="${esc(explorerAddr(a.address))}" target="_blank" rel="noopener"><code>${esc(a.address)}</code></a>
       ${code !== '0x' ? '<span class="pill ok">on chain</span>' : '<span class="pill warn">not created yet: its first transaction creates it</span>'}</dd>
     <dt>Balance</dt><dd>${E.formatEther(bal)} ETH</dd>
     <dt>Next one-time key</dt><dd>#${t.nextLeaf} of ${CAPACITY} (last ${J.RENEWAL_RESERVE} kept for key renewal)</dd>
@@ -776,7 +940,7 @@ async function renderAccount() {
     ${busy ? `<dt>In flight</dt><dd><span class="pill warn">${esc(busy.status)}</span> ${esc(inFlightText(busy))}</dd>` : ''}`;
   $('dFaucet').href = S.D.faucet || '#';
   $('btnDUnlock').classList.toggle('hidden', !(cur.locked && cur.lockKind === 'unexpected-funds'));
-  $('btnDRestore').classList.toggle('hidden', !(cur.locked && cur.lockKind === 'unknown-activity' && code !== '0x'));
+  $('btnDRestore').classList.toggle('hidden', !(cur.locked && cur.lockKind !== 'unexpected-funds' && code !== '0x'));
 }
 
 function renderReview(plan) {
@@ -838,8 +1002,8 @@ function bindDev() {
     const a = currentAccount();
     if (!a) return;
     if (!confirm(RESTORE_CONFIRM)) return;
-    const r = await restoreFromChain(a);
-    alert(`Restored. One-time keys 0 to ${r.next - 1} are retired; the next one is #${r.next}.`);
+    const r = await restoreFromChain(a, (step, info) => { if (step === 'signed') log(`Restoring transaction ${info.hash} (key #${info.leaf}).`); });
+    alert(r.ok ? `Restored: the restoring transaction is included (block ${Number(r.receipt.blockNumber)}).` : 'The restoring transaction was included but did not succeed: see the activity.');
     await refresh();
   });
   $('dIndex').value = String(selectedIndex());
@@ -912,26 +1076,8 @@ function bindDev() {
   $('dJournalFile').onchange = (ev) => guard('Import journal', async () => {
     const f = ev.target.files[0];
     if (!f) return;
-    const before = J.loadJournal();
-    const snap = Object.values(before.accounts).filter((x) => x.chainId === CHAIN && x.locked).map((x) => ({ id: x.id, locked: x.locked,
-      kind: x.lockKind, next: x.trees[0].nextLeaf, n: before.log.filter((e) => e.accountId === x.id).length }));
-    const incoming = JSON.parse(await f.text());
-    for (const [id, inc] of Object.entries(incoming?.accounts || {})) {
-      const cur = before.accounts[id];
-      const pk = (x) => x?.trees?.[0]?.publicKey?.toLowerCase();
-      if (inc.chainId === CHAIN && cur && pk(inc) && pk(cur) && pk(inc) !== pk(cur)) {
-        throw new Error(`this journal's account #${inc.accountIndex} belongs to another 24-word key: load that key first`);
-      }
-    }
-    await J.importJournal(incoming);
-    await J.withJournal((j) => {
-      for (const x of snap) {
-        const now = j.accounts[x.id];
-        if (now && now.trees[0].nextLeaf === x.next && j.log.filter((e) => e.accountId === x.id).length === x.n) {
-          [now.locked, now.lockKind] = [x.locked, x.kind];
-        }
-      }
-    });
+    await J.importJournal(JSON.parse(await f.text())); // refuses another key's accounts; unlocks only if it knew more
+    await normalizeRecords();
     log('Journal imported: one-time keys only move forward; a lock stays unless the file knew more than this browser.');
     await refresh();
   });
@@ -945,6 +1091,8 @@ function bindDev() {
   S.relay = new URL(S.D.relay, location.origin).href;
   S.sponsor = S.D.sponsor ? new URL(S.D.sponsor, location.origin).href : null;
   await loadSeed();
+  await normalizeRecords();
+  window.addEventListener('storage', (e) => { if (e.key === 'qrac.v1.mnemonic') location.reload(); }); // changed elsewhere
   try {
     const id = await rpc('eth_chainId');
     if (BigInt(id) !== BigInt(CHAIN)) throw new Error(`the relay serves chain ${BigInt(id)}, not ${CHAIN}`);
@@ -989,7 +1137,7 @@ function bindDev() {
       if (J.loadMnemonic()) downloadCurrentSeed('-previous');
       J.saveMnemonic(m);
       await loadSeed();
-      if (oldId !== seedId()) await switchSeedRecords(oldId, seedId());
+      await normalizeRecords();
       const fp = E.keccak256(S.seed64).slice(0, 18);
       const file = { qrac: 'seed-v1', warning: 'SECRET. Whoever has this file controls the QRAC.me accounts derived from it. Test networks only.',
         mnemonic: m, words: 24, bip39Passphrase: '', fingerprint: fp, createdAt: new Date().toISOString() };
@@ -1012,13 +1160,13 @@ function bindDev() {
       if (old && normalizeMnemonic(old) !== m) downloadCurrentSeed('-previous'); // never lose the key it replaces
       J.saveMnemonic(m);
       await loadSeed();
-      if (oldId !== seedId()) await switchSeedRecords(oldId, seedId());
+      await normalizeRecords();
       S.checked.clear();
       renderSeedInfo();
     },
     selectIndex: async (idx) => { selectIndex(idx); },
     findAccounts, restoreConfirmText: RESTORE_CONFIRM,
-    restore: async () => { const a = currentAccount(); if (!a) throw new Error('no account selected'); return restoreFromChain(a); },
+    restore: async (onStep) => { const a = currentAccount(); if (!a) throw new Error('no account selected'); return restoreFromChain(a, onStep); },
     useNextIndex: async () => { selectIndex(nextIndex()); },
     nextIndex, create, prepareSend, signAndSend, settle: () => settle(currentAccount()),
     expectFunding: async (via) => { const a = currentAccount(); if (a) await expectFunding(a, via); },

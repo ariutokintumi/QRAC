@@ -478,7 +478,7 @@ async function viewFindDaisugi() {
 function accountSelect(st) {
   if (st.accounts.length < 2) return '';
   const opts = st.accounts.slice().sort((x, y) => x.accountIndex - y.accountIndex).map((m) => `<option value="${Number(m.accountIndex)}"
-    ${m.id === st.account?.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${short(m.address)}${m.locked ? ' (locked)' : ''}</option>`).join('');
+    ${m.id === st.account?.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.locked ? ' (locked)' : ''}</option>`).join('');
   return `<select class="ua-select" id="uaAcctD">${opts}</select>`;
 }
 function bindAccountSelect() {
@@ -494,7 +494,7 @@ function viewLockedDaisugi(st) {
       never seen, maybe from another device.`;
   const own = st.lockKind === 'unexpected-funds'
     ? '<p class="ua-note">Did you send those funds yourself? Dev mode can unlock it after you confirm.</p>' : '';
-  const canRestore = st.lockKind === 'unknown-activity' && st.onChain;
+  const canRestore = st.lockKind !== 'unexpected-funds' && st.onChain;
   view().innerHTML = `${accountSelect(st)}${steps(2)}
     <h1>${canRestore ? 'Welcome back' : 'This account needs your journal'}</h1>
     <p>${why} So that a one-time key is never used twice, this browser will not sign for it until you
@@ -502,7 +502,8 @@ function viewLockedDaisugi(st) {
       Journal). Your funds are safe meanwhile.</p>
     ${canRestore ? `<button class="ua-btn" id="uaRestoreD">Restore it from the chain</button>
       <p class="ua-note">Only if no other browser or device is still sending from it. The one-time keys the chain shows
-        as used, and 64 more for safety, are retired for good.</p>` : ''}
+        as used, and 64 more for safety, are retired for good, and the account sends itself a small restoring transaction
+        (it pays its gas, about 0.001 devnet ETH).</p>` : ''}
     <button class="ua-btn ${canRestore ? 'ghost' : ''}" id="uaNextD">Use a different account</button>
     <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>${own}${otherKey(st)}<div id="uaRestoreNote"></div>`;
   bindAccountSelect();
@@ -510,14 +511,35 @@ function viewLockedDaisugi(st) {
   const rb = document.getElementById('uaRestoreD');
   if (rb) rb.onclick = (ev) => withBusy(ev.currentTarget, async () => {
     if (!confirm(API.restoreConfirmText)) return;
-    try { await API.restore(); await render(); } catch (e) { document.getElementById('uaRestoreNote').innerHTML = errorBox(e); }
+    const items = [{ t: 'Reading which one-time keys the chain shows as used', s: 'run' }, { t: 'Signing the restoring transaction' },
+      { t: 'On chain' }];
+    const note = document.getElementById('uaRestoreNote');
+    const draw = () => { note.innerHTML = progress(items); };
+    draw();
+    try {
+      const r = await API.restore((step, info) => {
+        if (step === 'signed') {
+          items[0].s = 'ok';
+          items[0].sub = info.last >= 0 ? `last used: #${info.last}` : 'none';
+          items[1].s = 'ok';
+          items[1].sub = `one-time key #${info.leaf}`;
+          items[2].s = 'run';
+          draw();
+        }
+      });
+      items[2].s = r.ok ? 'ok' : 'bad';
+      draw();
+      setTimeout(() => { render(); }, 1500);
+    } catch (e) {
+      note.insertAdjacentHTML('beforeend', errorBox(e));
+    }
   });
   document.getElementById('uaNextD').onclick = (ev) => withBusy(ev.currentTarget, async () => { await API.useNextIndex(); await render(); });
   document.getElementById('uaJournalD').onclick = () => setMode('dev');
 }
 
 function viewCreateDaisugi(st, note = '', prog = null, extra = '') {
-  view().innerHTML = `${steps(2)}
+  view().innerHTML = `${prog ? '' : accountSelect(st)}${steps(2)}
     <h1>Create your account</h1>
     <p>On Daisugi, the Ethereum Foundation's post-quantum devnet, your account checks its own post-quantum signature,
       pays its own gas and even creates itself. No wallet, no ECDSA key.</p>
@@ -528,6 +550,7 @@ function viewCreateDaisugi(st, note = '', prog = null, extra = '') {
   const b = document.getElementById('uaCreateD');
   if (b) b.onclick = (ev) => withBusy(ev.currentTarget, () => createDaisugi(st));
   bindOtherKey();
+  bindAccountSelect();
 }
 
 /** Which key this browser holds (the id in its file name), and a way to load another key file instead. */

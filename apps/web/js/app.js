@@ -125,6 +125,7 @@ function renderWords(el, mnemonic) {
 
 async function loadSeed(m) {
   S.mnemonic = m;
+  S.trees.clear(); // trees of the previous seed must never be reused
   S.bip39Seed = await mnemonicToSeed(m);
   $('seedFp').textContent = E.keccak256(S.bip39Seed).slice(0, 18);
   $('seedNone').classList.add('hidden');
@@ -365,13 +366,13 @@ async function getTree(chainId, idx, epoch, progressEl) {
   const key = `${chainId}.${idx}.${epoch}`;
   if (S.trees.has(key)) return S.trees.get(key);
   const { seed, I } = await deriveTree(S.bip39Seed, BigInt(chainId), idx, epoch);
-  let T = J.cachedTree(chainId, idx, epoch);
+  let T = J.cachedTree(chainId, idx, epoch, S.mnemonic);
   if (!T) {
     const bar = progressEl?.querySelector('div');
     progressEl?.classList.remove('hidden');
     const res = await buildInWorker(I, seed, (p) => { if (bar) bar.style.width = `${(p * 100).toFixed(0)}%`; });
     T = res.T;
-    J.cacheTree(chainId, idx, epoch, T);
+    J.cacheTree(chainId, idx, epoch, T, S.mnemonic);
     log(`Key tree (chain ${chainId}, account #${idx}, epoch ${epoch}) built in ${(res.ms / 1000).toFixed(2)} s.`);
     progressEl?.classList.add('hidden');
   }
@@ -693,6 +694,11 @@ async function signPending() {
   if (!p) throw new Error('nothing to sign');
   const a = J.loadJournal().accounts[p.accountId];
   const epoch = p.header.epoch;
+  // 0) the tree must be this account's: same public key (another seed may be loaded now)
+  const tree0 = await getTree(S.chainId, a.accountIndex, epoch);
+  if (tree0.publicKey.toLowerCase() !== String(a.trees?.[epoch]?.publicKey || '').toLowerCase()) {
+    throw new Error('this account belongs to another 24-word key than the one loaded: load that key to sign for it');
+  }
   // 1) reserve and persist the leaf BEFORE signing
   const entry = await J.reserveLeaf(a.id, epoch, p.kind, CAPACITY, {
     chainId: S.chainId, account: p.account, nonce: p.header.nonce, header: jsonable(p.header),
@@ -932,3 +938,6 @@ async function renderActivity() {
   window.dispatchEvent(new Event('qrac:ready'));
   log('Ready.');
 })().catch((e) => log('Startup failed: ' + explain(e)));
+
+// The seed changed in another tab or page: reload, so nothing here keeps using the previous one.
+window.addEventListener('storage', (e) => { if (e.key === 'qrac.v1.mnemonic') location.reload(); });

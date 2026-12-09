@@ -111,6 +111,7 @@ async function renderSeed() {
     return;
   }
   S.seed64 = await mnemonicToSeed(m);
+  S.trees.clear(); // trees of the previous seed must never be reused
   $('seedInfo').innerHTML = `<dt>24-word seed</dt><dd><span class="pill ok">loaded</span> fingerprint <code>${E.keccak256(S.seed64).slice(0, 18)}</code> (shared with the Sepolia page; trees on chain 1337 are independent)</dd>`;
 }
 
@@ -249,6 +250,10 @@ $('btnFFund').onclick = () => guard('Fund', () => fund($('fFund').value || '0'))
 
 /** Reserve a leaf (persisted before signing) and check on-chain that it was never used on either path. */
 async function reserve(a, epoch, meta) {
+  const tree = await getTree(a.accountIndex, epoch); // must be this account's key, not another loaded seed's
+  if (tree.publicKey.toLowerCase() !== String(a.trees?.[epoch]?.publicKey || '').toLowerCase()) {
+    throw new Error('this account belongs to another 24-word key than the one loaded');
+  }
   const entry = await J.reserveLeaf(a.id, epoch, 1, CAPACITY, { chainId: CHAIN, account: a.address, ...meta });
   const c = accountContract(a.address);
   const usedLegacy = await c.isLeafUsed(epoch, entry.leaf);

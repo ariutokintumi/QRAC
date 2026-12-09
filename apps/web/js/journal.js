@@ -83,23 +83,36 @@ export async function updateEntry(id, patch) {
   });
 }
 
-/** Merge an imported journal: union of entries, nextLeaf = max(local, imported). Never moves backwards. */
+/**
+ * Merge an imported journal: union of entries, nextLeaf = max(local, imported). Never moves backwards. An account of
+ * another key (another public key for the same chain and number) is refused, and a lock is lifted only when the file
+ * knows more than this browser (a higher nextLeaf or entries this browser did not have).
+ */
 export async function importJournal(data) {
   if (!data || data.version !== 1 || !data.accounts) throw new Error('not a QRAC journal (version 1)');
   return withJournal((j) => {
+    const known = new Set(j.log.map((e) => e.id));
     for (const [id, inc] of Object.entries(data.accounts)) {
       const cur = j.accounts[id];
       if (!cur) {
         j.accounts[id] = { ...inc, locked: null };
         continue;
       }
+      for (const [ep, t] of Object.entries(inc.trees || {})) {
+        const mine = cur.trees?.[ep];
+        if (mine?.publicKey && t?.publicKey && mine.publicKey.toLowerCase() !== t.publicKey.toLowerCase()) {
+          throw new Error(`the journal's account ${id} belongs to another 24-word key: load that key first`);
+        }
+      }
+      const knewMore = Object.entries(inc.trees || {}).some(([ep, t]) => (cur.trees?.[ep]?.nextLeaf ?? -1) < t.nextLeaf)
+        || (data.log || []).some((e) => e.accountId === id && !known.has(e.id));
       if (inc.address && !cur.address) cur.address = inc.address;
       cur.currentEpoch = Math.max(cur.currentEpoch || 0, inc.currentEpoch || 0);
       for (const [ep, t] of Object.entries(inc.trees || {})) {
         if (!cur.trees[ep]) cur.trees[ep] = { ...t };
         else cur.trees[ep].nextLeaf = Math.max(cur.trees[ep].nextLeaf, t.nextLeaf);
       }
-      cur.locked = null; // the user supplied their latest journal
+      if (knewMore) { cur.locked = null; cur.lockKind = null; } // the file knows signatures this browser did not
     }
     const ids = new Set(j.log.map((e) => e.id));
     for (const e of data.log || []) if (!ids.has(e.id)) j.log.push(e);
@@ -159,19 +172,20 @@ function unb64(str) {
 }
 // Cached trees belong to the seed that built them: the key carries a short hash of the stored seed, so a tree of one
 // seed is never used with another (the key used to be per chain, account and epoch only).
-function seedTag() {
-  const m = localStorage.getItem(SEED_KEY);
+// Pass the seed that built the tree (a page keeps it in memory): another tab may have changed the stored one since.
+function seedTag(mnemonic) {
+  const m = mnemonic ?? localStorage.getItem(SEED_KEY);
   if (!m) return 'noseed';
   return Array.from(sha256(new TextEncoder().encode(m)).subarray(0, 8), (b) => b.toString(16).padStart(2, '0')).join('');
 }
-export function cacheTree(chainId, idx, epoch, T) {
+export function cacheTree(chainId, idx, epoch, T, mnemonic) {
   try {
     localStorage.removeItem(`${TREE_PREFIX}${chainId}.${idx}.${epoch}`); // the old, seed-less key
-    localStorage.setItem(`${TREE_PREFIX}${seedTag()}.${chainId}.${idx}.${epoch}`, b64(T));
+    localStorage.setItem(`${TREE_PREFIX}${seedTag(mnemonic)}.${chainId}.${idx}.${epoch}`, b64(T));
   } catch { /* quota: rebuild later */ }
 }
-export function cachedTree(chainId, idx, epoch) {
-  const v = localStorage.getItem(`${TREE_PREFIX}${seedTag()}.${chainId}.${idx}.${epoch}`);
+export function cachedTree(chainId, idx, epoch, mnemonic) {
+  const v = localStorage.getItem(`${TREE_PREFIX}${seedTag(mnemonic)}.${chainId}.${idx}.${epoch}`);
   return v ? unb64(v) : null;
 }
 
