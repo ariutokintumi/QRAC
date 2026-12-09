@@ -10,13 +10,13 @@ From the repository folder:
 py -m http.server 8080 --directory apps/web
 ```
 
-Open http://localhost:8080. The site opens in **User mode**, a simple wallet. The switch at the top right (Dev / User) changes to **Dev mode**, which shows every step and every option. Both modes share the same seed, journal and accounts, and the choice is remembered. Sections 3 and 4 use Dev mode. The same site is online at https://qrac.me, where you can follow the same steps.
+Open http://localhost:8080. The site opens in **User mode**, a simple wallet. The switch at the top right (Dev / User) changes to **Dev mode**, which shows every step and every option. Both modes share the same seed, journal and accounts, and the choice is remembered. Sections 4 and 5 use Dev mode. The same site is online at https://qrac.me, where you can follow the same steps.
 
 (Optional: `.venv\Scripts\python tools/devnode.py` serves the same dApp on port 8545 with an offline local chain, for the "Local dev node" option of the Sepolia page.)
 
 ## 1. Self-test (30 seconds)
 
-Open `/test.html`. You should see "All 11 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encoding exactly like the Python references.
+Open `/test.html`. You should see "All 16 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encoding exactly like the Python references.
 
 ## 2. User mode (the simple wallet)
 
@@ -31,7 +31,18 @@ The card walks you through a short wizard, then shows the wallet. Its second tab
 
 "Advanced options (Dev mode)" at the bottom of the card, or the switch, takes you to the full interface with the same account.
 
-## 3. Current Ethereum, Sepolia (today)
+## 3. Daisugi, the post-quantum devnet (User mode)
+
+Open https://qrac.me/daisugi/ (or run `.venv\Scripts\python tools/daisugi_sponsor.py dev` and open http://127.0.0.1:8093/daisugi/ for a local copy). Daisugi is the Ethereum Foundation's post-quantum devnet. No wallet extension is needed: the account checks its own post-quantum signature and pays its own gas.
+
+1. Create or load a key as in section 2. Click "Create my account". The page builds the 1,024 keys in the browser, asks the QRAC.me sponsor for 0.1 devnet ETH after a small proof of work in your browser, then sends the account's first transaction. That transaction creates the account (a deploy frame plus the post-quantum signature) and the account pays for it. You should see each step turn green and "created in block N · it paid its own gas", with an explorer link.
+2. Send: click "Send", then "Sign and send". It is signed with a one-time key and accepted by the public mempool ("accepted: the pool ran your account's post-quantum check"), then confirmed on chain. Success is judged per frame, so a transfer that fails still shows as failed even if the transaction was included. The "one-time keys left" badge goes down by one.
+3. Receive / Add funds: "Receive" shows the address to copy. "Add funds" links to the ethPandaOps PoW faucet (https://faucet.daisugi-devnet-0.ethpandaops.io). Paste the address there and the balance grows.
+4. Second browser, same key file: open the page in another browser (or a private window) and load the same `qrac-seed-….json`. The page finds the accounts of the key and shows "Welcome back" with "Restore it from the chain". Click it only if no other device is still sending. It reads which one-time keys the chain shows as used, retires them plus 64 more, and sends a small restoring transaction from the account to itself (about 0.001 devnet ETH of gas). Afterwards the wallet opens and can send.
+5. "Use another key file": under the wallet (and on the create and welcome screens) the page shows which key is loaded, by the id in the file name (`qrac-seed-<id>.json`). Pick another file and confirm: a copy of the replaced key downloads first, so you can switch back.
+6. Dev mode (the switch at the top right): "Review" shows a table of the frames, "Sign with a one-time key and send" sends them, Activity lists the transactions of this browser, and the Journal panel has "Download journal" and "Import journal…" (the journal records which one-time keys were used and holds no secrets).
+
+## 4. Current Ethereum, Sepolia (today)
 
 In Dev mode (switch at the top right).
 
@@ -49,7 +60,7 @@ Click "Current Ethereum · Sepolia" at the top. You need Brave Wallet or MetaMas
 
 This shows that an ECDSA wallet only delivers and pays, and that the account only obeys the post-quantum signature.
 
-## 4. On qrac.me (or any public domain)
+## 5. On qrac.me (or any public domain)
 
 The site is static (the `apps/web` folder). Browser data is kept per site, so on qrac.me the seed and the journal start empty even if you used the local version before.
 
@@ -57,7 +68,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 - To keep using your existing accounts: Setup, "Import seed file…" (your `qrac-seed-….json`), then Manage, "Import journal…" (your latest `qrac-journal-….json`).
 - On the Sepolia page choose "Browser wallet". "Local dev node" only works with `tools/devnode.py`.
 
-## 5. Automated tests
+## 6. Automated tests
 
 ```bash
 .venv\Scripts\python tools/run_tests.py
@@ -68,5 +79,6 @@ Expected: 101 tests, OK. They include the RFC 8554 vectors on-chain, an attacker
 ## Evidence
 
 - Sepolia: [deployments/11155111.md](../deployments/11155111.md)
+- Daisugi devnet (chain 701563864): [deployments/701563864.md](../deployments/701563864.md)
 - November 2026 frame-transaction devnet (legacy): [legacy/erc8421-devnet-2026-11/deployments/1337.md](../legacy/erc8421-devnet-2026-11/deployments/1337.md)
 - Feedback sent to the alt-mempool team during the November 2026 devnet run: [FEEDBACK-ALT-MEMPOOL.md (archived)](https://github.com/ariutokintumi/QRAC/blob/6655848f13a987bfd0fedd745dfb160db37b5469/docs/FEEDBACK-ALT-MEMPOOL.md)

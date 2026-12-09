@@ -18,7 +18,7 @@ Tests: `tools/tests/test_hegota_proof.py`.
 - **Opcodes:** the EIP-8141 opcode numbers (`TXPARAM 0xb0`, `HASCLAIM 0xb4`, `APPROVE 0xaa` at spec `d44d2fd4`) are
   confirmed only at launch, and solc does not know them. The account keeps them behind four virtual functions; the
   network build adds them once the client is out.
-- **Gas:** one LMS H10/W4 claim costs about 46,300 gas plus 291 per hash-chain step: about 193,000 on average, under
+- **Gas:** one LMS H10/W4 claim costs about 46,300 gas plus 291 per hash-chain step: about 193,500 on average, under
   230,000 for 99.9% of messages, 334,000 in the worst case (plus 2,600 for the cold access). The PROOF frame's gas limit
   is signed and charged in full, so the wallet computes the steps before signing (the randomizer C is deterministic)
   and sets the limit from them. This is above the public mempool's `MAX_VERIFY_GAS` of 100,000: until that limit rises
