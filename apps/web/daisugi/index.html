@@ -37,6 +37,12 @@
     <h2>Network</h2>
     <dl class="kv" id="dNet"><dt>Relay</dt><dd class="muted">checking…</dd></dl>
     <dl class="kv" id="dSeed"></dl>
+    <div class="row">
+      <button id="btnDNewSeed" class="secondary">Create new seed (downloads a seed file)</button>
+      <label class="m0"><input type="file" id="dSeedFile" accept=".json,.txt" class="hidden"><span class="pill clickable">Import seed file…</span></label>
+    </div>
+    <p class="small muted">Importing a seed looks for its accounts on Daisugi. An account used from another browser is
+      locked here until you import that browser's journal, or restore it from the chain.</p>
   </section>
 
   <section class="panel">
@@ -56,6 +62,7 @@
       <button id="btnDCopy" class="secondary">Copy address</button>
       <button id="btnDActivate" class="secondary">Create the account (review)</button>
       <button id="btnDUnlock" class="danger hidden">I sent these funds myself: unlock</button>
+      <button id="btnDRestore" class="hidden">Restore from the chain</button>
       <button id="btnDRefresh" class="secondary">Refresh</button>
     </div>
     <p class="small muted">The address exists before the account: it is computed from your post-quantum public key

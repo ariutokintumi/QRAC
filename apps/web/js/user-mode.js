@@ -447,9 +447,43 @@ async function renderDaisugi() {
     return;
   }
   if (!st.hasSeed) return viewKey();
+  if (!st.accounts.length && !renderDaisugi.scanned) return viewFindDaisugi();
   if (st.locked) return viewLockedDaisugi(st);
   if (!st.account || !st.activated) return viewCreateDaisugi(st);
   return viewWalletDaisugi(st);
+}
+
+/** A seed this browser has no Daisugi account for (new, or imported from a file): look for its accounts first. */
+async function viewFindDaisugi() {
+  renderDaisugi.scanned = true;
+  const items = [{ t: 'Preparing your one-time keys', s: 'run' }, { t: 'Looking for accounts of this key on Daisugi' }];
+  const draw = () => { view().innerHTML = `${steps(2)}<h1>Your key</h1>${progress(items)}`; };
+  draw();
+  let last = 0;
+  try {
+    const r = await API.findAccounts((step, info) => {
+      if (step === 'keys-progress' && Date.now() - last > 200) { last = Date.now(); items[0].sub = `${Math.round(info * 100)}%`; draw(); }
+      if (step === 'scan') { items[0].s = 'ok'; items[0].sub = ''; items[1].s = 'run'; items[1].sub = `account #${info}`; draw(); }
+    });
+    items[1].s = 'ok';
+    items[1].sub = r.found.length ? `found ${r.found.length}` : 'none yet';
+    draw();
+  } catch (e) {
+    view().innerHTML = errorBox(e);
+    return;
+  }
+  await render();
+}
+
+function accountSelect(st) {
+  if (st.accounts.length < 2) return '';
+  const opts = st.accounts.slice().sort((x, y) => x.accountIndex - y.accountIndex).map((m) => `<option value="${Number(m.accountIndex)}"
+    ${m.id === st.account?.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${short(m.address)}${m.locked ? ' (locked)' : ''}</option>`).join('');
+  return `<select class="ua-select" id="uaAcctD">${opts}</select>`;
+}
+function bindAccountSelect() {
+  const sel = document.getElementById('uaAcctD');
+  if (sel) sel.onchange = async () => { panel = null; await API.selectIndex(Number(sel.value)); render(); };
 }
 
 function viewLockedDaisugi(st) {
@@ -460,12 +494,23 @@ function viewLockedDaisugi(st) {
       never seen, maybe from another device.`;
   const own = st.lockKind === 'unexpected-funds'
     ? '<p class="ua-note">Did you send those funds yourself? Dev mode can unlock it after you confirm.</p>' : '';
-  view().innerHTML = `${steps(2)}
-    <h1>This account needs your journal</h1>
-    <p>${why} So that a one-time key is never used twice, this browser will not sign for it until you import the latest
-      journal of the other device (Dev mode, Journal). Your funds are safe meanwhile.</p>
-    <button class="ua-btn" id="uaNextD">Use a new account instead</button>
-    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>${own}`;
+  const canRestore = st.lockKind === 'unknown-activity' && st.onChain;
+  view().innerHTML = `${accountSelect(st)}${steps(2)}
+    <h1>${canRestore ? 'Welcome back' : 'This account needs your journal'}</h1>
+    <p>${why} So that a one-time key is never used twice, this browser will not sign for it until you
+      ${canRestore ? 'restore it from the chain, or import' : 'import'} the latest journal of the other device (Dev mode,
+      Journal). Your funds are safe meanwhile.</p>
+    ${canRestore ? `<button class="ua-btn" id="uaRestoreD">Restore it from the chain</button>
+      <p class="ua-note">Only if no other browser or device is still sending from it. The one-time keys the chain shows
+        as used, and 64 more for safety, are retired for good.</p>` : ''}
+    <button class="ua-btn ${canRestore ? 'ghost' : ''}" id="uaNextD">Use a different account</button>
+    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>${own}<div id="uaRestoreNote"></div>`;
+  bindAccountSelect();
+  const rb = document.getElementById('uaRestoreD');
+  if (rb) rb.onclick = (ev) => withBusy(ev.currentTarget, async () => {
+    if (!confirm(API.restoreConfirmText)) return;
+    try { await API.restore(); await render(); } catch (e) { document.getElementById('uaRestoreNote').innerHTML = errorBox(e); }
+  });
   document.getElementById('uaNextD').onclick = (ev) => withBusy(ev.currentTarget, async () => { await API.useNextIndex(); await render(); });
   document.getElementById('uaJournalD').onclick = () => setMode('dev');
 }
@@ -551,7 +596,8 @@ function viewWalletDaisugi(st) {
   const pending = st.inFlight
     ? `<p class="ua-note">A transaction is in flight (one-time key #${Number(st.inFlight.leaf)}). A new one can be signed once it is included or expires.</p>`
     : '';
-  view().innerHTML = walletHead(st.balance, st.address, badges) + pending + activityHtml(st.log, API.explorerTx);
+  view().innerHTML = walletHead(st.balance, st.address, badges, accountSelect(st)) + pending + activityHtml(st.log, API.explorerTx);
+  bindAccountSelect();
   bindWalletHead(st.address, (p) => panelDaisugi(p, st));
 }
 

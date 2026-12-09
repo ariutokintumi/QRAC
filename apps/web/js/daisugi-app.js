@@ -34,6 +34,8 @@ const ACTIVATION_GAS = 30_000n;
 const STALE_RESERVED_MS = 120_000; // a reservation never signed within 2 minutes is retired
 const SPONSOR_POW_BITS = 20;
 const IDX_KEY = 'qrac.v1.daisugi.index';
+const RESTORE_GAP = 64; // one-time keys skipped after the last one the chain shows as used, when restoring without a journal
+const SCAN_ACCOUNTS = 20;
 const BLOCKING = ['signed', 'submitted', 'rejected'];
 const LOCK_TEXT = 'this address already has on-chain activity (code or funds) that this browser\'s journal does not know about. '
   + 'Import your latest journal, or use a new account number.';
@@ -41,6 +43,10 @@ const FUNDS_LOCK_TEXT = 'this account is not created yet, and its address receiv
   + 'for. Another device with the same 24 words may be creating it, and may already hold a signature made with the '
   + 'one-time key this browser would use next. Import that device\'s latest journal to continue. If you sent those '
   + 'funds yourself, Dev mode can unlock it.';
+
+const RESTORE_CONFIRM = 'Restore this account from the chain?\n\nDo it only if no other browser or device is still '
+  + 'sending a transaction from it. The chain shows which one-time keys were used; those, and 64 more for safety, are '
+  + 'retired for good, so no key is ever used twice.';
 
 const FACTORY = new E.Interface([
   'function predictAddress(bytes publicKey) view returns (address)',
@@ -176,6 +182,11 @@ async function prepareAccount(idx, onProgress) {
     throw new Error(`the factory predicts ${onchain} but this page computes ${address}: refusing to continue`);
   }
   const id = J.accountId(CHAIN, idx);
+  const old = J.loadJournal().accounts[id];
+  if (old && old.trees?.[0]?.publicKey && old.trees[0].publicKey.toLowerCase() !== tree.publicKey.toLowerCase()) {
+    throw new Error(`this browser's journal has an account #${idx} of another 24-word seed: download that journal, `
+      + 'or use another account number');
+  }
   let locked = null;
   let lockKind = null;
   if (!J.loadJournal().accounts[id]) {
@@ -268,6 +279,68 @@ async function unlockOwnFunds(a) {
     acct.fundingExpected = { via: 'unlocked by the user (own funds)', at: new Date().toISOString() };
   });
   log(`Account ${a.address} unlocked by the user: the funds were their own.`);
+}
+
+/** Highest one-time key (epoch 0) whose EIP-8250 nonce key the chain shows as used, or -1. */
+async function lastUsedLeaf(address) {
+  let last = -1;
+  for (let start = 0; start < CAPACITY; start += 64) {
+    const leaves = Array.from({ length: Math.min(64, CAPACITY - start) }, (_, i) => start + i);
+    const seqs = await Promise.all(leaves.map((l) => nonceSeq(address, F.frameNonceKey(0, l))));
+    let any = false;
+    seqs.forEach((q2, i) => { if (q2 !== 0n) { last = leaves[i]; any = true; } });
+    if (!any) break; // this page signs keys in order: a whole window of unused keys means none further were used
+  }
+  return last;
+}
+
+/**
+ * Restore an account whose journal is lost (another browser, a private window): every included transaction left its
+ * one-time key used on chain (EIP-8250). Keys up to the last used one, plus RESTORE_GAP more for signatures that may
+ * exist but were never included, are retired for good. Only after the user confirms no other device is still using it.
+ */
+async function restoreFromChain(a) {
+  if (!S.relayOk || !S.genesis) throw new Error('the Daisugi relay is not available: reload the page');
+  if ((await getCode(a.address)) === '0x') throw new Error('this account is not on chain yet: there is nothing to restore');
+  await checkDeployed(a);
+  const last = await lastUsedLeaf(a.address);
+  const next = last + 1 + RESTORE_GAP;
+  if (next >= CAPACITY - J.RENEWAL_RESERVE) throw new Error('too few one-time keys would be left: use another account');
+  const at = new Date().toISOString();
+  await J.withJournal((j) => {
+    const acct = j.accounts[a.id];
+    acct.trees[0].nextLeaf = Math.max(acct.trees[0].nextLeaf, next);
+    acct.locked = null;
+    acct.lockKind = null;
+    acct.activated = { genesis: S.genesis, via: 'restored from the chain', at };
+    j.log.push({ id: `${a.id}:0:restore-${Date.now()}`, accountId: a.id, epoch: 0, leaf: next - 1, kind: 0, chainId: CHAIN,
+      account: a.address, status: 'restored', createdAt: at,
+      summary: `restored from the chain: one-time keys 0 to ${next - 1} retired (${last + 1} used on chain, ${RESTORE_GAP} skipped for safety)` });
+  });
+  log(`Account ${a.address} restored from the chain: next one-time key #${next}.`);
+  return { last, next };
+}
+
+/**
+ * The accounts of this seed on Daisugi: account numbers from 0 up, while their address has code or funds. Registers
+ * each one (an account with activity this browser does not know is locked until restored or its journal imported).
+ * Selects the first one found, or the first free number.
+ */
+async function findAccounts(onStep) {
+  const found = [];
+  let free = null;
+  for (let idx = 0; idx < SCAN_ACCOUNTS; idx++) {
+    onStep?.('scan', idx);
+    const known = J.loadJournal().accounts[J.accountId(CHAIN, idx)];
+    const a = await prepareAccount(idx, (p) => onStep?.('keys-progress', p));
+    const [code, bal] = await Promise.all([getCode(a.address), getBalance(a.address)]);
+    const empty = code === '0x' && bal === 0n;
+    if (empty && !known) { free ??= idx; break; }
+    if (empty) { free ??= idx; continue; } // registered here before but never used: keep looking
+    found.push({ index: idx, address: a.address, onChain: code !== '0x', balance: bal });
+  }
+  selectIndex(found.length ? found[0].index : free ?? 0);
+  return { found, free };
 }
 
 async function lockAccount(a, reason) {
@@ -525,6 +598,7 @@ async function signAndSend(plan, onStep = () => {}) {
     const h = F.sigHash(tx);
     const message = F.frameMessage(h);
     const tree = await getTree(a.accountIndex);
+    if (tree.publicKey.toLowerCase() !== a.trees[0].publicKey.toLowerCase()) throw new Error('this account belongs to another 24-word seed');
     const t0 = performance.now();
     const sig = lms.sign({ lmsType: LMS_TYPE, otsType: OTS_TYPE, I: tree.I, seed: tree.seed, T: tree.T }, entry.leaf, E.getBytes(message));
     if (!lms.verify(E.getBytes(tree.publicKey), E.getBytes(message), sig)) throw new Error('local signature check failed');
@@ -607,7 +681,7 @@ function renderSeedInfo() {
   if (!$('dSeed')) return;
   $('dSeed').innerHTML = S.seed64
     ? `<dt>24-word seed</dt><dd><span class="pill ok">loaded</span> fingerprint <code>${E.keccak256(S.seed64).slice(0, 18)}</code> (shared with the other pages; keys on chain ${CHAIN} are independent)</dd>`
-    : '<dt>24-word seed</dt><dd><span class="pill bad">none</span> create or import it in User mode, or on the <a href="../index.html">Sepolia page</a> (same seed)</dd>';
+    : '<dt>24-word seed</dt><dd><span class="pill bad">none</span> create one or import your seed file below (the same seed works on every page)</dd>';
 }
 
 async function renderNet() {
@@ -643,6 +717,7 @@ async function renderAccount() {
     ${busy ? `<dt>In flight</dt><dd><span class="pill warn">${esc(busy.status)}</span> ${esc(inFlightText(busy))}</dd>` : ''}`;
   $('dFaucet').href = S.D.faucet || '#';
   $('btnDUnlock').classList.toggle('hidden', !(cur.locked && cur.lockKind === 'unexpected-funds'));
+  $('btnDRestore').classList.toggle('hidden', !(cur.locked && cur.lockKind === 'unknown-activity' && code !== '0x'));
 }
 
 function renderReview(plan) {
@@ -684,6 +759,30 @@ async function refresh() {
 
 function bindDev() {
   if (!$('dIndex')) return;
+  $('btnDNewSeed').onclick = () => guard('Create seed', async () => {
+    if (J.loadMnemonic() && !confirm('Replace the 24-word seed stored in this browser? Download its seed file first if you still need it.')) return;
+    await window.QRACDAPI.newSeed();
+    await refresh();
+  });
+  $('dSeedFile').onchange = (ev) => guard('Import seed file', async () => {
+    const f = ev.target.files[0];
+    ev.target.value = '';
+    if (!f) return;
+    if (J.loadMnemonic() && !confirm('Replace the 24-word seed stored in this browser with the one in this file?')) return;
+    await window.QRACDAPI.importSeedFile(f);
+    const r = await findAccounts((s, i) => { if (s === 'scan') log(`Looking for account #${i}…`); });
+    log(r.found.length ? `Found ${r.found.length} account(s) of this seed on Daisugi.` : 'No account of this seed on Daisugi yet.');
+    $('dIndex').value = String(selectedIndex());
+    await refresh();
+  });
+  $('btnDRestore').onclick = () => guard('Restore', async () => {
+    const a = currentAccount();
+    if (!a) return;
+    if (!confirm(RESTORE_CONFIRM)) return;
+    const r = await restoreFromChain(a);
+    alert(`Restored. One-time keys 0 to ${r.next - 1} are retired; the next one is #${r.next}.`);
+    await refresh();
+  });
   $('dIndex').value = String(selectedIndex());
   $('dIndex').onchange = () => { selectIndex(Number($('dIndex').value || 0)); refresh(); };
   $('btnDTree').onclick = () => guard('Key tree', async () => {
@@ -843,6 +942,8 @@ function bindDev() {
       renderSeedInfo();
     },
     selectIndex: async (idx) => { selectIndex(idx); },
+    findAccounts, restoreConfirmText: RESTORE_CONFIRM,
+    restore: async () => { const a = currentAccount(); if (!a) throw new Error('no account selected'); return restoreFromChain(a); },
     useNextIndex: async () => { selectIndex(nextIndex()); },
     nextIndex, create, prepareSend, signAndSend, settle: () => settle(currentAccount()),
     expectFunding: async (via) => { const a = currentAccount(); if (a) await expectFunding(a, via); },
