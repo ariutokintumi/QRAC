@@ -225,6 +225,58 @@ class SponsorTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_peer_without_address(self):
+        """On a Unix socket the handler gets no peer address: it must use Caddy's X-Forwarded-For, or one shared
+        bucket when it is missing, and never fail."""
+        handler = sp.make_handler(self.s, None, trust_proxy=True, upstream="unused", origins={"https://qrac.me"})
+
+        class NoPeer(ThreadingHTTPServer):
+            def finish_request(self, request, client_address):
+                self.RequestHandlerClass(request, "", self)
+
+        srv = NoPeer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            for n, fwd in ((50, "4.4.4.4"), (51, None)):
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+                headers = {"Content-Type": "application/json", "Origin": "https://qrac.me"}
+                if fwd:
+                    headers["X-Forwarded-For"] = fwd
+                c.request("POST", "/api/daisugi/fund", body=json.dumps(request(lms_public_key(n), 8)).encode(), headers=headers)
+                r = c.getresponse()
+                data = r.read()
+                c.close()
+                self.assertEqual(r.status, 200, data)
+                self.assertEqual(self.s.registry["funded"][json.loads(data)["address"]]["net"], fwd or "local")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    @unittest.skipUnless(sp.UnixHTTPServer is not None, "Unix sockets are not available here")
+    def test_unix_socket(self):
+        import socket
+        path = os.path.join(self.tmp, "sponsor.sock")
+        handler = sp.make_handler(self.s, None, trust_proxy=True, upstream="unused", origins={"https://qrac.me"})
+        srv = sp.UnixHTTPServer(path, handler)
+        os.chmod(path, 0o660)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(path)
+            body = json.dumps(request(lms_public_key(60), 8)).encode()
+            sock.sendall(b"POST /api/daisugi/fund HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                         b"Origin: https://qrac.me\r\nX-Forwarded-For: 5.5.5.5\r\nConnection: close\r\n"
+                         + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            answer = b""
+            while chunk := sock.recv(65536):
+                answer += chunk
+            sock.close()
+            self.assertIn(b" 200 ", answer.split(b"\r\n", 1)[0])
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o660)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

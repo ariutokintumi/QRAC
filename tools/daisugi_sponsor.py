@@ -25,8 +25,10 @@ Rules, checked in this order:
 The transfer is signed and its bytes stored (under a lock) before it is sent; a retry re-sends the same bytes, so an
 address is never paid twice. The answer carries the transaction hash without waiting for the receipt.
 
-Behind Caddy the client address is the last entry of X-Forwarded-For (the one Caddy adds); `serve` refuses to
-listen on anything but loopback. Recommended Caddy and systemd settings: see deployments/701563864.md.
+Behind Caddy the client address is the last entry of X-Forwarded-For (the one Caddy adds). `serve` listens either on
+loopback (default 127.0.0.1:8094) or, better, on a Unix socket (--unix-socket) whose permissions let only Caddy open
+it, so no other program on the server can talk to it with a made-up client address. Recommended Caddy and systemd
+settings: see deployments/701563864.md.
 """
 
 from __future__ import annotations
@@ -37,6 +39,8 @@ import ipaddress
 import json
 import os
 import re
+import socketserver
+import stat
 import sys
 import threading
 import time
@@ -296,6 +300,18 @@ class Sponsor:
 _PRINTABLE = re.compile(r"[^\x20-\x7e]")
 
 
+if hasattr(socketserver, "UnixStreamServer"):
+    class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        """HTTP on a Unix socket: only processes allowed by the socket file's permissions (Caddy) can connect."""
+        daemon_threads = True
+
+        def server_bind(self):
+            socketserver.UnixStreamServer.server_bind(self)
+            self.server_name, self.server_port = "localhost", 0
+else:  # Windows: Unix sockets are not available to Python
+    UnixHTTPServer = None
+
+
 def make_handler(sponsor: Sponsor, static_dir: str | None, trust_proxy: bool, upstream: str, origins: set[str]):
     class Handler(SimpleHTTPRequestHandler):
         server_version = "qrac"
@@ -320,7 +336,8 @@ def make_handler(sponsor: Sponsor, static_dir: str | None, trust_proxy: bool, up
                 fwd = self.headers.get("X-Forwarded-For", "")
                 if fwd.strip():
                     return fwd.split(",")[-1].strip()[:64]
-            return self.client_address[0]
+            # on a Unix socket there is no peer address
+            return self.client_address[0] if isinstance(self.client_address, tuple) and self.client_address else "local"
 
         def reply(self, code: int, payload: bytes, ctype="application/json"):
             self.send_response(code)
@@ -411,6 +428,8 @@ def main():
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8094)
     sv.add_argument("--origin", action="append", default=None, help="allowed Origin (default https://qrac.me)")
+    sv.add_argument("--unix-socket", default=None, help="listen on this Unix socket instead of --host/--port")
+    sv.add_argument("--socket-mode", default="660", help="permissions of the socket file, octal (default 660)")
     dv = sub.choices["dev"]
     dv.add_argument("--key-file", default=os.path.join(ROOT, ".devnet", "daisugi", "state.json"))
     dv.add_argument("--state", default=os.path.join(ROOT, ".devnet", "daisugi", "sponsor-dev.json"))
@@ -427,9 +446,25 @@ def main():
     sponsor = Sponsor(a)
     handler = make_handler(sponsor, a.static if a.cmd == "dev" else None, trust_proxy=a.cmd == "serve", upstream=a.rpc,
                            origins=origins)
-    srv = ThreadingHTTPServer((a.host, a.port), handler)
-    srv.daemon_threads = True
-    print(f"{a.cmd}: http://{a.host}:{a.port}" + (" (site, /rpc/daisugi relay, /api/daisugi/fund)" if a.cmd == "dev" else " (/api/daisugi/fund)"), flush=True)
+    if a.cmd == "serve" and a.unix_socket:
+        if UnixHTTPServer is None:
+            sys.exit("Unix sockets are not available on this system")
+        if os.path.lexists(a.unix_socket):
+            if not stat.S_ISSOCK(os.lstat(a.unix_socket).st_mode):
+                sys.exit(f"{a.unix_socket} exists and is not a socket")
+            os.unlink(a.unix_socket)  # left over by a previous run
+        old = os.umask(0o177)  # no moment in which the socket is open to others
+        try:
+            srv = UnixHTTPServer(a.unix_socket, handler)
+        finally:
+            os.umask(old)
+        os.chmod(a.unix_socket, int(a.socket_mode, 8))
+        where = f"unix:{a.unix_socket} (mode {a.socket_mode})"
+    else:
+        srv = ThreadingHTTPServer((a.host, a.port), handler)
+        srv.daemon_threads = True
+        where = f"http://{a.host}:{a.port}"
+    print(f"{a.cmd}: {where}" + (" (site, /rpc/daisugi relay, /api/daisugi/fund)" if a.cmd == "dev" else " (/api/daisugi/fund)"), flush=True)
     srv.serve_forever()
 
 
