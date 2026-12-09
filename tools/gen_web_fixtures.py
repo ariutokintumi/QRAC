@@ -109,6 +109,104 @@ def main():
         json.dump(fx, f, indent=1)
         f.write("\n")
     print("wrote", OUT)
+    daisugi_vectors()
+
+
+DAISUGI_OUT = os.path.join(ROOT, "apps", "web", "test", "daisugi-vectors.json")
+
+
+def predict_address(factory: str, implementation: str, public_key: bytes) -> str:
+    """QRACFrameFactory.predictAddress: CREATE2 of the ERC-1167 clone, salt keccak256(publicKey)."""
+    from eth_utils import keccak, to_checksum_address
+    init = (bytes.fromhex("3d602d80600a3d3981f3363d3d373d3d3d363d73") + bytes.fromhex(implementation[2:])
+            + bytes.fromhex("5af43d82803e903d91602b57fd5bf3"))
+    digest = keccak(b"\xff" + bytes.fromhex(factory[2:]) + keccak(public_key) + keccak(init))
+    return to_checksum_address(digest[12:])
+
+
+def daisugi_vectors():
+    """apps/web/test/daisugi-vectors.json: the `frame-sig-8250` codec (tools/qrac/frametx_sig.py) for the browser port."""
+    from dataclasses import replace
+
+    from eth_abi import decode
+    from qrac import frametx_sig as ft
+
+    def tx_input(tx: "ft.FrameTx") -> dict:
+        return {"chainId": str(tx.chain_id), "sender": tx.sender,
+                "nonceKeys": None if tx.nonce_keys is None else [str(k) for k in tx.nonce_keys], "nonce": str(tx.nonce),
+                "frames": [{"mode": f.mode, "flags": f.flags, "target": f.target, "execution": str(f.execution_gas),
+                            "state": str(f.state_gas), "value": str(f.value), "data": h(bytes(f.data))} for f in tx.frames],
+                "signatures": [{"scheme": s.scheme, "signer": h(s.signer), "msg": h(s.msg), "signature": h(s.signature)}
+                               for s in tx.signatures],
+                "maxFee": str(tx.max_fee), "maxPriorityFeePerGas": str(tx.max_priority_fee_per_gas)}
+
+    def case(name, tx, builder=None):
+        signed = ft.with_signature(tx, 0, bytes((i * 13 + 7) % 256 for i in range(len(tx.signatures[0].signature))))
+        return {"name": name, "builder": builder, "tx": tx_input(tx), "sigHash": h(tx.sig_hash()), "raw": h(tx.raw()),
+                "frameMessage": h(ft.frame_message(tx.sig_hash())), "signedSignature": h(signed.signatures[0].signature),
+                "signedRaw": h(signed.raw()), "signedTxHash": h(signed.tx_hash()),
+                "signedSigHash": h(signed.sig_hash())}
+
+    sig_len = lms.lms_signature_length(lms.LMS_SHA256_M32_H10, lms.LMOTS_SHA256_N32_W4)
+    account = "0x57be351EC269C8fbA85AE0c1F60BB5777844ac2e"
+    factory = "0x96F12dA4773144d23cb5ECea18C97921f11DaE1D"
+    implementation = "0xb5683737d311F71b7a78d0eC59ab09bCCB044fab"
+    to = "0x8943545177806ED17B9F23F0a21ee5948eCaa776"
+    cases = []
+
+    send = ft.qrac_tx(701563864, account, 0, 5, [ft.Frame(ft.MODE_SENDER, 0, to, 60_000, 0, 10**12)], sig_len,
+                      123_456_789_000_000, 2 * 10**9, deadline=1_800_000_000)
+    cases.append(case("send, epoch 0, leaf 5", send,
+                      {"fn": "qracTx", "epoch": 0, "leaf": 5, "deadline": 1_800_000_000, "signatureLength": sig_len,
+                       "maxFee": "123456789000000", "maxPriorityFeePerGas": "2000000000"}))
+
+    batch = ft.qrac_tx(701563864, account, 3, 1023,
+                       [ft.Frame(ft.MODE_SENDER, 0, to, 60_000, 0, 0, bytes.fromhex("a9059cbb") + bytes(64)),
+                        ft.Frame(ft.MODE_SENDER, ft.FLAG_ATOMIC_BATCH, None, 30_000, 5_000, 7, b"\x01\x02")],
+                       sig_len, 10**18, 1, deadline=None, verify_gas=280_000, verify_state_gas=0)
+    cases.append(case("two actions, no expiry, epoch 3, leaf 1023", batch,
+                      {"fn": "qracTx", "epoch": 3, "leaf": 1023, "deadline": None, "signatureLength": sig_len,
+                       "maxFee": str(10**18), "maxPriorityFeePerGas": "1", "verifyGas": "280000", "verifyStateGas": "0"}))
+
+    qrac = json.load(open(os.path.join(HERE, "vectors", "daisugi-qrac-txs.json"), encoding="utf-8"))
+    live = json.load(open(os.path.join(HERE, "vectors", "daisugi-frametx.json"), encoding="utf-8"))
+    deploy_tx = next(t for t in qrac["transactions"] if len(t["frames"]) == 4)
+    public_key = decode(["bytes"], bytes.fromhex(deploy_tx["frames"][1]["data"][2 + 8:]))[0]
+    predicted = predict_address(factory, implementation, public_key)
+    if predicted.lower() != deploy_tx["from"].lower():
+        raise SystemExit(f"predictAddress formula mismatch: {predicted} vs {deploy_tx['from']}")
+
+    self_deploy = ft.qrac_tx(701563864, account, 0, 9, [ft.Frame(ft.MODE_SENDER, 0, account, 60_000, 0, 0)], sig_len,
+                             0, 2 * 10**9, deadline=1_800_000_123, verify_gas=310_000)
+    from qrac.evm import calldata
+    self_deploy.frames.insert(1, ft.Frame(ft.MODE_DEFAULT, 0, factory, 160_000, 200_000, 0,
+                                          calldata("mint(bytes)", ["bytes"], [public_key])))
+    self_deploy = replace(self_deploy, max_fee=(self_deploy.total_gas() + 150_000) * 4 * 10**9)
+    cases.append(case("self-deploy: expiry, deploy, VERIFY, SENDER", self_deploy,
+                      {"fn": "selfDeployTx", "leaf": 9, "deadline": 1_800_000_123, "signatureLength": sig_len,
+                       "factory": factory, "publicKey": h(public_key), "maxFee": str(self_deploy.max_fee),
+                       "maxPriorityFeePerGas": "2000000000"}))
+
+    for t in qrac["transactions"] + live["transactions"]:
+        rebuilt = ft.FrameTx.from_rpc(t)
+        if "0x" + rebuilt.tx_hash().hex() != t["hash"]:
+            raise SystemExit(f"Python codec does not rebuild {t['hash']}")
+
+    out = {
+        "note": "Generated by tools/gen_web_fixtures.py from tools/qrac/frametx_sig.py. Do not edit.",
+        "chainId": "701563864", "frameDomain": h(ft.FRAME_DOMAIN), "validateSelector": h(ft.VALIDATE_SELECTOR),
+        "nonceKeys": [{"epoch": e, "leaf": l, "key": str(ft.frame_nonce_key(e, l))} for e, l in ((0, 0), (0, 1023), (7, 77))],
+        "nonceSlot": {"sender": account, "key": "2",
+                      "slot": h(__import__("eth_utils").keccak(bytes(12) + bytes.fromhex(account[2:]) + (2).to_bytes(32, "big")))},
+        "predict": {"factory": factory, "implementation": implementation, "publicKey": h(public_key), "address": predicted},
+        "cases": cases,
+        "live": [{"hash": t["hash"], "rpc": {k: v for k, v in t.items() if k not in ("label", "blockNumber")}}
+                 for t in qrac["transactions"] + live["transactions"]],
+    }
+    with open(DAISUGI_OUT, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(out, f, indent=1)
+        f.write("\n")
+    print("wrote", DAISUGI_OUT)
 
 
 if __name__ == "__main__":

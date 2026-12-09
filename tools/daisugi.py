@@ -13,6 +13,8 @@ Commands (in order):
     mint        mint the QRAC account through the factory and fund it
     send        PQ-signed frame transaction from the QRAC account (eth_estimateGas first; --dry-run stops there)
     attacks     replay, tampering, wrong nonce key, ECDSA signer: every one must be rejected
+    nonce-proof a new transaction reusing a consumed EIP-8250 nonce key is refused by the protocol
+    self-deploy a second account created by its own first frame transaction (deploy frame), no ECDSA key at all
 
 The EOA only pays for deployment and minting. QRAC frame transactions carry no ECDSA signature: the account checks its
 own post-quantum (LMS) signature in its VERIFY frame and pays its own gas. Every QRAC transaction carries an expiry
@@ -96,10 +98,11 @@ def load():
 
 def save(s):
     os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE + ".tmp"
+    path = s.get("_path", STATE)
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({k: v for k, v in s.items() if not k.startswith("_")}, f, indent=1)
-    os.replace(tmp, STATE)
+    os.replace(tmp, path)
 
 
 def eoa(s):
@@ -382,6 +385,113 @@ def cmd_attacks(a):
     print("ALL ATTACKS REJECTED" if ok else "SOME ATTACK WAS ACCEPTED: investigate")
 
 
+NONCE_MANAGER = "0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7"
+
+
+def nonce_seq(account, key):
+    slot = keccak(bytes(12) + bytes.fromhex(account[2:]) + key.to_bytes(32, "big"))
+    return int(rpc("eth_getStorageAt", [NONCE_MANAGER, "0x" + slot.hex(), "latest"]), 16)
+
+
+def cmd_nonce_proof(a):
+    """EIP-8250 itself retires a used one-time key. A NEW transaction reusing the nonce key of an included one is
+    refused by the protocol's nonce check before the account code runs. No LMS signature is made: the signature
+    bytes are a placeholder that only carries the leaf number, so no one-time key is reused."""
+    s = load()
+    epoch = call(s["account"], "epoch()", out=["uint64"])[0]
+    done = [e for e in s["journal"] if e.get("status") == "0x1"]
+    if not done:
+        sys.exit("no included QRAC transaction yet: run `send` first")
+    leaf = done[-1]["leaf"]
+    key = ft.frame_nonce_key(epoch, leaf)
+    seq = nonce_seq(s["account"], key)
+    print(f"one-time key #{leaf} -> nonce key {hex(key)}: NONCE_MANAGER sequence now {seq} (0 before its transaction)")
+    tx = build_unsigned(s, s["eoa"], 10**12, leaf, epoch, int(time.time()) + EXPIRY_SECONDS)
+    tx = ft.with_signature(tx, 0, leaf.to_bytes(4, "big") + bytes(SIG_LEN - 4))
+    ok = _try("new tx with the used nonce key at sequence 0 (protocol nonce check)", tx)
+    ok &= _try(f"same nonce key at its current sequence {seq} (the account requires 0)", replace(tx, nonce=seq))
+    print("USED ONE-TIME KEY REFUSED" if ok else "UNEXPECTED: investigate")
+
+
+SELF_STATE = os.path.join(STATE_DIR, "self-deploy.json")
+DEPLOY_GAS, DEPLOY_STATE_GAS, SELF_VERIFY_GAS = 160_000, 200_000, 310_000  # prefix execution: 5k + 160k + 310k + 100 <= 500k
+
+
+def self_deploy_tx(factory, account, public_key, leaf, deadline, actions,
+                   deploy_gas=DEPLOY_GAS, deploy_state_gas=DEPLOY_STATE_GAS, verify_gas=SELF_VERIFY_GAS):
+    """[expiry, deploy (factory.mint), VERIFY, actions]: the account's first transaction creates it. The deploy frame is
+    DEFAULT mode with no approval scope, right behind the expiry frame; the pool lets it CREATE2 only at tx.sender and
+    write only tx.sender storage, which is exactly what mint does (clone at the predicted address, then initialize)."""
+    tx = ft.qrac_tx(CHAIN_ID, account, 0, leaf, actions, SIG_LEN, 0, PRIORITY_FEE, deadline=deadline,
+                    verify_gas=verify_gas, verify_state_gas=ft.VERIFY_STATE_GAS)
+    tx.frames.insert(1, ft.Frame(ft.MODE_DEFAULT, 0, factory, deploy_gas, deploy_state_gas, 0,
+                                 calldata("mint(bytes)", ["bytes"], [public_key])))
+    return replace(tx, max_fee=(tx.total_gas() + INTRINSIC_MARGIN) * (2 * base_fee() + PRIORITY_FEE))
+
+
+def cmd_self_deploy(a):
+    """A second QRAC account, created by its own first frame transaction. ETH goes first to its predicted address
+    (here from the setup EOA, as a sponsor would), then the account's first transaction deploys it through the factory,
+    checks its LMS signature and pays its own gas. The account never needs an ECDSA key, not even to be created."""
+    s = load()
+    if os.path.exists(SELF_STATE):
+        with open(SELF_STATE, encoding="utf-8") as f:
+            t = json.load(f)
+    else:
+        t = {"lms_seed": secrets.token_bytes(32).hex(), "lms_I": secrets.token_bytes(16).hex(), "next_leaf": 0, "journal": []}
+    t["_path"] = SELF_STATE
+    save(t)
+    pk = lms_key(t).public_key()
+    account = to_checksum_address(call(s["factory"], "predictAddress(bytes)", ["bytes"], [pk], ["address"])[0])
+    t["account"] = account
+    save(t)
+    if rpc("eth_getCode", [account, "latest"]) not in ("0x", ""):
+        print("account", account, "already has code; balance", balance(account) / 1e18, "ETH")
+        return
+    pending = [e for e in t["journal"] if e.get("result") == "accepted" and "block" not in e and e.get("deadline", 0) > time.time()]
+    if pending and not a.dry_run:
+        sys.exit(f"one-time key #{pending[-1]['leaf']} is still pending until its deadline; wait before a new attempt")
+    want = int(float(a.amount) * 1e18)
+    have = balance(account)
+    print("predicted account", account, "| code: none | balance", have / 1e18, "ETH")
+    if have < want and not a.dry_run:
+        h, _ = send_plain(s, account, value=want - have)
+        print(f"funded {(want - have) / 1e18} ETH to the predicted address: {h}")
+    deadline = int(time.time()) + EXPIRY_SECONDS
+    leaf = reserve_leaf(t, "self-deploy frame tx" + (" (dry run)" if a.dry_run else ""))
+    action = ft.Frame(ft.MODE_SENDER, 0, s["eoa"], 60_000, 0, int(float(a.value) * 1e18))
+    tx = self_deploy_tx(s["factory"], account, pk, leaf, deadline, [action])
+    h = tx.sig_hash()
+    message = ft.frame_message(h)
+    if call(s["implementation"], "frameMessage(bytes32)", ["bytes32"], [h], ["bytes"])[0] != message:
+        raise SystemExit("frameMessage mismatch between the codec and the deployed implementation")
+    tx = ft.with_signature(tx, 0, lms_key(t).sign(leaf, message))
+    note(t, leaf, sig_hash="0x" + h.hex(), tx_hash="0x" + tx.tx_hash().hex(), deadline=deadline,
+         nonce_key=hex(ft.frame_nonce_key(0, leaf)))
+    print(f"one-time key #{leaf} -> nonce key {hex(ft.frame_nonce_key(0, leaf))} | frames:",
+          ", ".join(f"{['DEFAULT', 'VERIFY', 'SENDER'][f.mode]}({f.execution_gas}+{f.state_gas})" for f in tx.frames))
+    gas, err = estimate(tx)
+    print("eth_estimateGas:", gas if err is None else json.dumps(err)[:800])
+    if a.dry_run or err is not None:
+        note(t, leaf, result="not sent", estimate=gas, error=err)
+        return
+    try:
+        sent = submit(tx)
+    except RpcError as e:
+        note(t, leaf, result="rejected", error=e.err)
+        print("REJECTED:", json.dumps(e.err)[:800])
+        return
+    note(t, leaf, result="accepted", submitted_hash=sent, raw="0x" + tx.raw().hex())
+    print("ACCEPTED by the public mempool:", sent)
+    r = wait_receipt(sent)
+    note(t, leaf, block=int(r["blockNumber"], 16), status=r["status"], gas_used=int(r["gasUsed"], 16))
+    print("included in block", int(r["blockNumber"], 16), "status", r["status"], "gas", int(r["gasUsed"], 16), "payer", r.get("payer"))
+    for i, fr in enumerate(r.get("frameReceipts", [])):
+        print(f"  frame {i}: status {fr['status']} execution {int(fr['executionGasUsed'], 16)} state {int(fr['stateGasUsed'], 16)}")
+    print("account code now", len(rpc("eth_getCode", [account, "latest"])) // 2 - 1, "bytes | balance", balance(account) / 1e18, "ETH")
+    print("explorer:", f"{EXPLORER}/tx/{sent}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -395,8 +505,13 @@ def main():
     sd.add_argument("--to", default=None)
     sd.add_argument("--value", default="0.000001")
     sub.add_parser("attacks")
+    sub.add_parser("nonce-proof")
+    sf = sub.add_parser("self-deploy")
+    sf.add_argument("--dry-run", action="store_true")
+    sf.add_argument("--amount", default="0.1")
+    sf.add_argument("--value", default="0.000001")
     a = p.parse_args()
-    globals()["cmd_" + a.cmd](a)
+    globals()["cmd_" + a.cmd.replace("-", "_")](a)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,9 @@ from qrac import lms  # noqa: E402
 from qrac.evm import Chain, calldata, compile_contracts, decode_output  # noqa: E402
 
 VECTORS = os.path.join(HERE, "..", "vectors", "daisugi-frametx.json")
+QRAC_VECTORS = os.path.join(HERE, "..", "vectors", "daisugi-qrac-txs.json")
+FACTORY = "0x96F12dA4773144d23cb5ECea18C97921f11DaE1D"
+IMPLEMENTATION = "0xb5683737d311F71b7a78d0eC59ab09bCCB044fab"
 DAISUGI = 701563864
 ACCOUNT = "0x1111111111111111111111111111111111111111"
 RECIPIENT = "0x2222222222222222222222222222222222222222"
@@ -47,6 +50,42 @@ class CodecTest(unittest.TestCase):
             tx = ft.FrameTx.from_rpc(j)
             self.assertEqual("0x" + tx.tx_hash().hex(), j["hash"].lower())
             self.assertEqual(tx.raw()[0], 0x06)
+
+    def test_live_qrac_transactions_rebuild_their_hash(self):
+        """The first QRAC transaction and the one that created its own account, both included on Daisugi."""
+        with open(QRAC_VECTORS, encoding="utf-8") as f:
+            data = json.load(f)
+        layouts = []
+        for j in data["transactions"]:
+            tx = ft.FrameTx.from_rpc(j)
+            self.assertEqual("0x" + tx.tx_hash().hex(), j["hash"].lower())
+            self.assertEqual(tx.nonce, 0)
+            self.assertEqual(len(tx.nonce_keys), 1)
+            self.assertEqual([s.scheme for s in tx.signatures], [ft.SCHEME_ARBITRARY])
+            self.assertEqual(len(tx.signatures[0].signature), 2508)
+            layouts.append([f.mode for f in tx.frames])
+        self.assertIn([ft.MODE_VERIFY, ft.MODE_VERIFY, ft.MODE_SENDER], layouts)
+        self.assertIn([ft.MODE_VERIFY, ft.MODE_DEFAULT, ft.MODE_VERIFY, ft.MODE_SENDER], layouts)
+
+    def test_self_deploy_frame_and_predicted_address(self):
+        """The deploy frame of the live self-creating transaction mints exactly the transaction's sender."""
+        from eth_abi import decode
+        with open(QRAC_VECTORS, encoding="utf-8") as f:
+            j = next(t for t in json.load(f)["transactions"] if len(t["frames"]) == 4)
+        tx = ft.FrameTx.from_rpc(j)
+        deploy = tx.frames[1]
+        self.assertEqual((deploy.mode, deploy.flags, deploy.value), (ft.MODE_DEFAULT, 0, 0))
+        self.assertEqual(deploy.target.lower(), FACTORY.lower())
+        self.assertEqual(bytes(deploy.data[:4]), keccak(text="mint(bytes)")[:4])
+        public_key = decode(["bytes"], bytes(deploy.data[4:]))[0]
+        self.assertEqual(len(public_key), 56)
+        init = (bytes.fromhex("3d602d80600a3d3981f3363d3d373d3d3d363d73") + bytes.fromhex(IMPLEMENTATION[2:])
+                + bytes.fromhex("5af43d82803e903d91602b57fd5bf3"))
+        predicted = keccak(b"\xff" + bytes.fromhex(FACTORY[2:]) + keccak(public_key) + keccak(init))[12:]
+        self.assertEqual("0x" + predicted.hex(), tx.sender.lower())
+        self.assertEqual(tx.nonce_keys, [ft.frame_nonce_key(0, 1)])  # a new account: key epoch 0
+        # prefix execution limits within the devnet's 500,000 validation limit
+        self.assertLessEqual(sum(f.execution_gas for f in tx.frames[:3]) + 100, 500_000)
 
     def test_rpc_json_round_trip(self):
         for tx in (transfer(), transfer(deadline=1_900_000_000), replace(transfer(), nonce_keys=None, nonce=5),
