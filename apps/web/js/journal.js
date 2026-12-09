@@ -94,6 +94,9 @@ export async function importJournal(data) {
     const known = new Set(j.log.map((e) => e.id));
     for (const [id, inc] of Object.entries(data.accounts)) {
       const cur = j.accounts[id];
+      for (const t of Object.values(inc?.trees || {})) {
+        if (!Number.isInteger(t?.nextLeaf) || t.nextLeaf < 0) throw new Error(`malformed journal: account ${id}`);
+      }
       if (!cur) {
         j.accounts[id] = { ...inc, locked: null };
         continue;

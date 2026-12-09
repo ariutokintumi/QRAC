@@ -245,11 +245,13 @@ async function connect() {
     J.saveSettings(S.settings);
   }
   S.submitter = await S.signer.getAddress();
-  S.chainId = (await S.provider.getNetwork()).chainId.toString();
-  const known = S.known?.[S.chainId] || {};
-  if (known.profile) {
-    throw new Error(`chain ${S.chainId} (${known.name || 'frame transactions'}) has its own page: open daisugi/ (its accounts must not be used from here)`);
+  const chainId = (await S.provider.getNetwork()).chainId.toString();
+  const known = S.known?.[chainId] || {};
+  if (known.profile) { // decided before the page counts as connected: nothing may be prepared for that chain here
+    S.chainId = null;
+    throw new Error(`chain ${chainId} (${known.name || 'frame transactions'}) has its own page: open daisugi/ (its accounts must not be used from here)`);
   }
+  S.chainId = chainId;
   if (known.verifier && !S.settings.verifiers?.[S.chainId]) {
     S.settings.verifiers = { ...(S.settings.verifiers || {}), [S.chainId]: known.verifier };
   }
@@ -419,6 +421,10 @@ async function genTree(idx) {
   const id = J.accountId(S.chainId, idx);
   $('treeStatus').textContent = 'Building 1,024 one-time keys in a background worker…';
   const tree = await getTree(S.chainId, idx, 0, $('treeProgress'));
+  const old = J.loadJournal().accounts[id];
+  if (old?.trees?.[0]?.publicKey && old.trees[0].publicKey.toLowerCase() !== tree.publicKey.toLowerCase()) {
+    throw new Error(`account number ${idx} on this chain belongs to another 24-word key in this browser's journal: use another number`);
+  }
   await J.withJournal((j) => {
     j.accounts[id] ??= {
       id, chainId: S.chainId, accountIndex: idx, address: null, lmsType: LMS_TYPE, otsType: OTS_TYPE,
@@ -698,7 +704,7 @@ async function signPending() {
   const a = J.loadJournal().accounts[p.accountId];
   const epoch = p.header.epoch;
   // 0) the tree must be this account's: same public key (another seed may be loaded now)
-  const tree0 = await getTree(S.chainId, a.accountIndex, epoch);
+  const tree0 = await getTree(S.chainId, a.accountIndex, epoch, $('treeProgress'));
   if (tree0.publicKey.toLowerCase() !== String(a.trees?.[epoch]?.publicKey || '').toLowerCase()) {
     throw new Error('this account belongs to another 24-word key than the one loaded: load that key to sign for it');
   }
