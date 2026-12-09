@@ -80,7 +80,8 @@ Each network has a profile that decides how a signed action reaches the chain:
 | `frame-sig-8250` | Daisugi | EIP-8141 transaction with the signature inside, one EIP-8250 nonce key per leaf |
 | `frame-proof` | hegota-devnet-0 | EIP-8141 transaction with a proof frame; no EIP-8250 |
 
-The frame profiles are in progress. Specs move fast: check the current EIP-8141 and EIP-8250 texts before changing
+`frame-sig-8250` is live on Daisugi (`tools/daisugi.py`, `tools/qrac/frametx_sig.py`, `deployments/701563864.md`);
+`frame-proof` is in progress. Specs move fast: check the current EIP-8141 and EIP-8250 texts before changing
 frame code.
 
 ## Style

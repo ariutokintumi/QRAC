@@ -7,7 +7,7 @@ Key facts:
 - A 24-word BIP-39 seed derives LMS key trees (H10/W4: 1,024 one-time keys, 2,508-byte signatures). The tree root is the account's public key.
 - The account verifies every action on-chain with a shared LMS verifier (172k to 220k gas). No ECDSA key, deployer or admin can move its funds.
 - One-time keys are never reused: a local journal reserves each key before signing and never releases it, and the account refuses a key it has seen.
-- On Sepolia any wallet (Brave, MetaMask) relays the signed action and pays gas. On EIP-8141 networks the account validates its own frame transaction and pays its own gas; versions for the current post-quantum test networks (Daisugi, hegota-devnet-0) are in progress.
+- On Sepolia any wallet (Brave, MetaMask) relays the signed action and pays gas. On EIP-8141 networks the account validates its own frame transaction and pays its own gas; this works today on the Daisugi devnet (EIP-8141 with EIP-8250), and a version for hegota-devnet-0 is in progress.
 - The site is static: no server, no backend, no custody, no third-party code at runtime, strict Content-Security-Policy.
 
 ## Site

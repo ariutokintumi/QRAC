@@ -1,0 +1,44 @@
+{
+ "source": "Daisugi devnet (chain 701563864), eth_getBlockByNumber, blocks 147541 to 147542",
+ "note": "Live frame transactions; the codec in tools/qrac/frametx_sig.py must rebuild each hash exactly.",
+ "transactions": [
+  {
+   "hash": "0x5eaf69ed70c3231bd9f9fa3f80ffef0379470c3ef48f68656655cad581b20516",
+   "chainId": "0x29d103d8",
+   "from": "0x080489a21ffd5c67179f32b2833b0309b56a1bec",
+   "nonce": "0x1126b",
+   "nonceKeys": [],
+   "frames": [
+    {
+     "mode": "0x4",
+     "flags": "0x0",
+     "executionGas": "0xbb8",
+     "stateGas": "0x0",
+     "value": "0x0",
+     "data": "0x00000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000697e5cdfb3f98c9805b4b3262b9ffb93d537d84d0debd30e41996d98aac6802b"
+    },
+    {
+     "mode": "0x1",
+     "flags": "0x3",
+     "executionGas": "0xc350",
+     "stateGas": "0x0",
+     "value": "0x0",
+     "data": "0x"
+    },
+    {
+     "mode": "0x2",
+     "flags": "0x0",
+     "target": "0x5b86cc7e4fc695c51cc67d16fff4773e28e663c1",
+     "executionGas": "0xc350",
+     "stateGas": "0x0",
+     "value": "0x3819858d5",
+     "data": "0x"
+    }
+   ],
+   "signatures": [],
+   "maxFee": "0xae43ce77ce800",
+   "maxPriorityFeePerGas": "0x77359400",
+   "blobVersionedHashes": []
+  }
+ ]
+}

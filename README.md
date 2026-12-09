@@ -23,7 +23,8 @@ QRAC.me gives you a smart account whose only owner is a post-quantum key. You cr
 | Network | Status | How a transaction gets on-chain |
 |---|---|---|
 | Sepolia (and any EVM chain today) | **Live** | You sign the action with a one-time post-quantum key. Any wallet (Brave, MetaMask) delivers it and pays the gas, with no power over the account. |
-| EIP-8141 post-quantum test networks (Daisugi, hegota-devnet-0) | **In progress** | Native frame transactions: the account verifies its own post-quantum signature and pays its own gas, with no ECDSA anywhere. Versions with and without EIP-8250 keyed nonces. |
+| Daisugi devnet (EIP-8141 with EIP-8250 keyed nonces) | **Live** (test network) | Native frame transactions: the account verifies its own post-quantum signature and pays its own gas, with no ECDSA anywhere. Evidence: [deployments/701563864.md](deployments/701563864.md). |
+| hegota-devnet-0 (EIP-8141 with proof frames, no EIP-8250) | **In progress** | The same idea on the network closest to the Hegota upgrade. |
 | EIP-8141 devnet, November 2026 | **Legacy** (offline) | The first working frame-transaction version, kept for reference in [legacy/erc8421-devnet-2026-11](legacy/erc8421-devnet-2026-11/README.md). |
 
 ## Roadmap

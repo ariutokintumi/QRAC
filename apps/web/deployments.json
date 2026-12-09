@@ -19,5 +19,14 @@
   "stakingRegistry": "0xd51c04d7a0b01124e84de152f4e56d9eecb22d2f",
   "note": "Legacy: November 2026 devnet, now offline. Evidence: legacy/erc8421-devnet-2026-11/deployments/1337.md",
   "altMempoolRpcMiner": "https://altmempool.forshtat.com/rpc"
+ },
+ "701563864": {
+  "name": "Daisugi devnet",
+  "profile": "frame-sig-8250",
+  "rpc": "https://rpc.daisugi-devnet-0.ethpandaops.io",
+  "explorer": "https://explorer.daisugi.fyi",
+  "verifier": "0x8AdF0e9Ef0739a4D502B54E5a44a834F96a82485",
+  "frameImplementation": "0xb5683737d311F71b7a78d0eC59ab09bCCB044fab",
+  "frameFactory": "0x96F12dA4773144d23cb5ECea18C97921f11DaE1D"
  }
 }
