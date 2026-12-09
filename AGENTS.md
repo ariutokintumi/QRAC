@@ -19,13 +19,14 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `contracts/QRACAccount.sol` | The account: authorization message, one-time key and nonce tracking, rotation, cancel, batched calls |
 | `contracts/QRACFactory.sol` | ERC-1167 clones via CREATE2, salt derived from the public key |
 | `contracts/test/` | Mocks and gas benchmarks used by the Python tests |
+| `contracts/hegota/` | Drafts for hegota-devnet-0 (EIP-8141 PROOF frames, no EIP-8250): LMS claim verifier and account logic, not deployed |
 | `apps/web/` | The wallet: static HTML, CSS and ES modules, no build step. Keys, signatures and the journal stay in the browser |
 | `apps/web/js/` | `lms.js`, `lms-worker.js` (key trees in a Web Worker), `derive.js`, `bip39.js`, `sha256.js`, `encoding.js` (authorization encoding), `journal.js` (one-time key journal), `app.js` (Dev mode, Sepolia), `frametx-sig.js` (EIP-8141 + EIP-8250 codec), `daisugi-app.js` (Daisugi page), `user-mode.js` (User mode), `selftest.js` |
 | `apps/web/vendor/` | Pinned third-party code (ethers 6.13.4) with hashes |
 | `apps/web/daisugi/` | The Daisugi devnet page: accounts that check their own signature, pay their own gas and create themselves |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
 | `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `evm.py` (solc + local EVM) |
-| `tools/tests/` | 128 tests: RFC 8554 vectors, derivation, LMS on-chain, every account behaviour, the frame transaction codec, the Daisugi sponsor |
+| `tools/tests/` | 142 tests: RFC 8554 vectors, derivation, LMS on-chain, every account behaviour, the frame transaction codec, the Daisugi sponsor, the hegota-devnet-0 drafts |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |
 | `deployments/` | Deployed addresses and transactions per chain |
