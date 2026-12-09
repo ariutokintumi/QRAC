@@ -1,18 +1,19 @@
 # QRAC.me
 
-> Post-quantum wallet for Ethereum that runs 100% in the browser, with smart accounts whose only owner is a hash-based post-quantum key (LMS, RFC 8554), and an open SDK in progress. Testnets only, not audited, MIT licensed. Born at ETHGlobal in November 2026. Built and maintained by Germán Abal ([@ariutokintumi](https://x.com/ariutokintumi), ariutokintumi.eth).
+> Post-quantum wallet for Ethereum that runs 100% in the browser, with smart accounts whose only owner is a hash-based post-quantum key (LMS, RFC 8554), and an open SDK in progress. Testnets only, not audited, MIT licensed. Born at ETHGlobal Mumbai 2026 (https://ethglobal.com/showcase/qrac-me-byztf) in November 2026. Built and maintained by Germán Abal ([@ariutokintumi](https://x.com/ariutokintumi), ariutokintumi.eth).
 
 Key facts:
 
 - A 24-word BIP-39 seed derives LMS key trees (H10/W4: 1,024 one-time keys, 2,508-byte signatures). The tree root is the account's public key.
 - The account verifies every action on-chain with a shared LMS verifier (172k to 220k gas). No ECDSA key, deployer or admin can move its funds.
 - One-time keys are never reused: a local journal reserves each key before signing and never releases it, and the account refuses a key it has seen.
-- On Sepolia any wallet (Brave, MetaMask) relays the signed action and pays gas. On EIP-8141 networks the account validates its own frame transaction and pays its own gas; this works today on the Daisugi devnet (EIP-8141 with EIP-8250), and a version for hegota-devnet-0 is in progress.
-- The site is static: no server, no backend, no custody, no third-party code at runtime, strict Content-Security-Policy.
+- On Sepolia any wallet (Brave, MetaMask) relays the signed action and pays gas. On EIP-8141 networks the account validates its own frame transaction and pays its own gas; this works today on the Daisugi devnet (EIP-8141 with EIP-8250), where a new account even creates itself with its first transaction, and a version for hegota-devnet-0 is in progress.
+- The wallet runs in the browser: the seed, key trees and the journal never leave it, and signing happens there. Static pages, no custody, no third-party code at runtime, strict Content-Security-Policy. The Daisugi page reaches the devnet through a same-origin relay, and a sponsor sends 0.1 devnet ETH to each new account (an ordinary transfer that gives it no rights over the account).
 
 ## Site
 
 - [Wallet](https://qrac.me/): User mode (simple wallet) and Dev mode (every step), Sepolia
+- [Daisugi devnet page](https://qrac.me/daisugi/): post-quantum frame transactions; the account checks its own signature, pays its own gas and creates itself
 - [Browser self-test](https://qrac.me/test.html): checks SHA-256, LMS, BIP-39, key derivation and encodings against the Python references
 - [Legacy EIP-8141 devnet page](https://qrac.me/legacy/): the November 2026 frame-transaction version (network offline)
 
@@ -22,6 +23,7 @@ Key facts:
 - [AGENTS.md](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/AGENTS.md): code layout, commands and the rules a change must not break
 - [Test guide](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/docs/TEST-GUIDE.md): step by step, with expected results
 - [Sepolia deployments](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/deployments/11155111.md): contract addresses and transactions
+- [Daisugi deployments](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/deployments/701563864.md): contracts, the first post-quantum frame transactions, attacks, self-created accounts
 - [Legacy frame-transaction version](https://raw.githubusercontent.com/ariutokintumi/QRAC/main/legacy/erc8421-devnet-2026-11/README.md)
 - [Source code](https://github.com/ariutokintumi/QRAC)
 

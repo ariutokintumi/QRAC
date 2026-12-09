@@ -1,9 +1,11 @@
 // QRAC.me User mode: a minimal, wallet-style UI over the same logic as Dev mode (window.QRACAPI on the Sepolia
-// page, window.QRACFAPI on the frame-transaction page). Pure frontend: one site, a body class switches the views.
+// page, window.QRACDAPI on the Daisugi page, window.QRACFAPI on the legacy frame-transaction page). Pure frontend: one
+// site, a body class switches the views.
 import * as E from './eth.js';
 
-const PAGE = document.body.dataset.page; // 'sepolia' | 'frame' (the legacy page, one folder down)
-const UP = PAGE === 'frame' ? '../' : '';
+const PAGE = document.body.dataset.page; // 'sepolia' | 'daisugi' | 'frame' (the last two one folder down)
+const UP = PAGE === 'sepolia' ? '' : '../';
+const API_NAME = { sepolia: 'QRACAPI', daisugi: 'QRACDAPI', frame: 'QRACFAPI' }[PAGE] || 'QRACAPI';
 const MODE_KEY = 'qrac.v1.uimode';
 const DEFAULT_TO = '0x8943545177806ED17B9F23F0a21ee5948eCaa776';
 let API = null;
@@ -62,8 +64,9 @@ function shell() {
       <div class="ua-top">
         <div class="ua-brand"><img src="${UP}assets/brand/logo-192.png" alt=""><span>QRAC<b>.me</b></span></div>
         <div class="ua-net">
-          <a href="${UP}index.html" class="${PAGE === 'sepolia' ? 'on' : ''}">Today · Sepolia</a>
-          <a href="${UP}legacy/" class="${PAGE === 'frame' ? 'on' : ''}">Legacy · Nov 2026</a>
+          <a href="${UP}index.html" class="${PAGE === 'sepolia' ? 'on' : ''}">Sepolia</a>
+          <a href="${UP}daisugi/" class="${PAGE === 'daisugi' ? 'on' : ''}">PQ devnet</a>
+          <a href="${UP}legacy/" class="${PAGE === 'frame' ? 'on' : ''}">Legacy</a>
         </div>
       </div>
       <div id="uaView"><p class="ua-empty">Loading…</p></div>
@@ -187,9 +190,11 @@ function viewCreateSepolia(st, note = '', prog = null) {
 
 function activityHtml(log, explorerTx) {
   const rows = log.slice(0, 5).map((e) => {
-    const cls = { confirmed: 'ok', reverted: 'bad', rejected: 'bad', aborted: 'bad', burned: 'bad' }[e.status] || 'warn';
+    const cls = { confirmed: 'ok', reverted: 'bad', rejected: 'bad', aborted: 'bad', burned: 'bad', failed: 'bad', expired: 'bad' }[e.status] || 'warn';
     const what = (e.summary || '').replace(/ to (0x[0-9a-fA-F]{40})/, (m, a) => ` to ${short(a)}`);
-    const link = e.txHash && explorerTx(e.txHash) ? ` · <a href="${explorerTx(e.txHash)}" target="_blank">view</a>` : '';
+    const onChain = !['rejected', 'expired', 'burned', 'aborted'].includes(e.status); // never reached a block: nothing to view
+    const url = onChain && e.txHash ? explorerTx(e.txHash) : '';
+    const link = url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">view</a>` : '';
     return `<div class="row"><span class="what">${esc(what)}</span><span class="st ${cls}">${esc(e.status)}${link}</span></div>`;
   }).join('');
   return `<div class="ua-activity"><h3>Activity</h3>${rows || '<p class="ua-empty">No activity yet.</p>'}</div>`;
@@ -423,23 +428,207 @@ function panelFrame(p, st, note = '') {
   }
 }
 
+// ------------------------------------------------------------------------------------------- Daisugi (PQ devnet)
+
+async function renderDaisugi() {
+  if (!renderDaisugi.picked) {
+    renderDaisugi.picked = true;
+    const s0 = await API.state();
+    if (!s0.account && s0.accounts.length) {
+      const sorted = s0.accounts.slice().sort((x, y) => y.accountIndex - x.accountIndex);
+      await API.selectIndex((sorted.find((x) => x.activated) || sorted[0]).accountIndex);
+    }
+  }
+  const st = await API.state();
+  if (!st.relayOk) {
+    view().innerHTML = `${steps(1)}<h1>Daisugi is not reachable</h1>
+      <p>This page talks to the Daisugi devnet through this site's relay, and the relay is not answering right now.
+        Try again in a while.</p>`;
+    return;
+  }
+  if (!st.hasSeed) return viewKey();
+  if (st.locked) return viewLockedDaisugi(st);
+  if (!st.account || !st.activated) return viewCreateDaisugi(st);
+  return viewWalletDaisugi(st);
+}
+
+function viewLockedDaisugi(st) {
+  view().innerHTML = `${steps(2)}
+    <h1>This account needs your journal</h1>
+    <p>Account #${Number(st.account.accountIndex)} of your key already has activity on Daisugi that this browser has
+      never seen, maybe from another device. So that a one-time key is never used twice, this browser will not sign for
+      it until you import your latest journal.</p>
+    <button class="ua-btn" id="uaNextD">Use a new account instead</button>
+    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>`;
+  document.getElementById('uaNextD').onclick = (ev) => withBusy(ev.currentTarget, async () => { await API.useNextIndex(); await render(); });
+  document.getElementById('uaJournalD').onclick = () => setMode('dev');
+}
+
+function viewCreateDaisugi(st, note = '', prog = null, extra = '') {
+  view().innerHTML = `${steps(2)}
+    <h1>Create your account</h1>
+    <p>On Daisugi, the Ethereum Foundation's post-quantum devnet, your account checks its own post-quantum signature,
+      pays its own gas and even creates itself. No wallet, no ECDSA key.</p>
+    ${prog ? progress(prog) : `<button class="ua-btn" id="uaCreateD">Create my account</button>
+      <p class="ua-note">Builds your keys in this browser, adds 0.1 devnet ETH from QRAC.me, and sends your account's
+        first transaction, which creates it.</p>`}
+    ${extra}${note}`;
+  const b = document.getElementById('uaCreateD');
+  if (b) b.onclick = (ev) => withBusy(ev.currentTarget, () => createDaisugi(st));
+}
+
+async function createDaisugi(st) {
+  const items = [
+    { t: 'Generating 1,024 one-time keys' },
+    { t: 'Your account address' },
+    { t: 'Adding 0.1 devnet ETH' },
+    { t: 'Your account creates itself' },
+  ];
+  let cur = 0;
+  let hash = null;
+  let address = st.address;
+  let last = 0;
+  const draw = (force = true) => {
+    if (!force && Date.now() - last < 200) return;
+    last = Date.now();
+    viewCreateDaisugi(st, '', items);
+  };
+  const run = (k, sub) => { cur = k; items[k].s = 'run'; if (sub !== undefined) items[k].sub = sub; draw(); };
+  try {
+    await API.create((step, info) => {
+      if (step === 'keys') run(0);
+      if (step === 'keys-progress') { items[0].sub = `${Math.round(info * 100)}%`; draw(false); }
+      if (step === 'address') { address = info; items[0].s = 'ok'; items[0].sub = ''; items[1].s = 'ok'; items[1].sub = `${short(info)} · it exists before the account does`; draw(); }
+      if (step === 'waiting') run(3, `a previous transaction (one-time key #${info.leaf}) is still in flight…`);
+      if (step === 'fund') run(2);
+      if (step === 'pow') { items[2].sub = 'a small proof of work in your browser…'; draw(); }
+      if (step === 'request') { items[2].sub = 'asking the QRAC.me sponsor…'; draw(); }
+      if (step === 'sent') { items[2].sub = 'sent, waiting for the next blocks…'; draw(); }
+      if (step === 'funded') { items[2].s = 'ok'; items[2].sub = info ? 'from the QRAC.me sponsor' : 'already funded'; draw(); }
+      if (step === 'activate') run(3);
+      if (step === 'signed') { hash = info.hash; items[3].sub = `one-time key #${info.leaf} · ${info.sigBytes.toLocaleString()}-byte LMS signature · 0 ECDSA`; draw(); }
+      if (step === 'submitted') { items[3].sub += ' · accepted by the public mempool'; draw(); }
+      if (step === 'confirmed') {
+        items[3].s = 'ok';
+        items[3].sub = `created in block ${Number(info.receipt.blockNumber)} · it paid its own gas · <a href="${API.explorerTx(hash)}" target="_blank" rel="noopener">view on the explorer</a>`;
+        draw();
+      }
+      if (step === 'failed') { items[3].s = 'bad'; items[3].sub = 'included, but the account was not created'; draw(); }
+      if (step === 'done') { items.forEach((it) => { it.s = 'ok'; }); draw(); }
+    });
+    setTimeout(() => { render(); }, 4000);
+  } catch (e) {
+    items[cur].s = 'bad';
+    let extra = '';
+    if (cur === 2 && address) {
+      extra = `<div class="ua-panel"><label>Fund it from the devnet faucet instead</label>
+        <div class="ua-big-addr">${esc(address)}</div>
+        <button class="ua-btn ghost" id="uaCopyD">Copy address</button>
+        ${st.faucet ? `<a class="ua-btn ghost" href="${esc(st.faucet)}" target="_blank" rel="noopener">Open the Daisugi faucet</a>` : ''}
+        <button class="ua-btn" id="uaContinueD">Continue</button>
+        <p class="ua-note">Paste the address in the faucet, wait for the funds, then continue. Your account creates itself from them.</p></div>`;
+    }
+    if (!extra) extra = '<button class="ua-btn" id="uaContinueD">Try again</button>';
+    viewCreateDaisugi(st, errorBox(e), items, extra);
+    const c = document.getElementById('uaCopyD');
+    if (c) c.onclick = (ev) => copy(address, ev.currentTarget);
+    const k = document.getElementById('uaContinueD');
+    if (k) k.onclick = (ev) => withBusy(ev.currentTarget, () => createDaisugi(st));
+  }
+}
+
+function viewWalletDaisugi(st) {
+  const badges = `<span class="ua-badge">Post-quantum protected</span><span class="ua-badge p">Zero ECDSA</span>
+    <span class="ua-badge v">Pays its own gas</span><span class="ua-badge">Created itself</span>
+    <span class="ua-badge v">${st.keysLeft ?? '?'} one-time keys left</span>`;
+  const pending = st.inFlight
+    ? `<p class="ua-note">A transaction is in flight (one-time key #${Number(st.inFlight.leaf)}). A new one can be signed once it is included or expires.</p>`
+    : '';
+  view().innerHTML = walletHead(st.balance, st.address, badges) + pending + activityHtml(st.log, API.explorerTx);
+  bindWalletHead(st.address, (p) => panelDaisugi(p, st));
+}
+
+function panelDaisugi(p, st, note = '') {
+  const el = document.getElementById('uaPanel');
+  if (p === 'receive') {
+    el.innerHTML = `<div class="ua-panel"><label>Your account address (Daisugi devnet, chain 701563864)</label><div class="ua-big-addr">${esc(st.address)}</div>
+      <button class="ua-btn ghost" id="uaCopy">Copy address</button></div>`;
+    document.getElementById('uaCopy').onclick = (ev) => copy(st.address, ev.currentTarget);
+  } else if (p === 'fund') {
+    el.innerHTML = `<div class="ua-panel"><label>Add devnet ETH</label>
+      <p class="ua-note">Paste your address in the Daisugi faucet, or send devnet ETH to it from anywhere.</p>
+      <div class="ua-big-addr">${esc(st.address)}</div>
+      <button class="ua-btn ghost" id="uaCopy">Copy address</button>
+      ${st.faucet ? `<a class="ua-btn ghost" href="${esc(st.faucet)}" target="_blank" rel="noopener">Open the Daisugi faucet</a>` : ''}</div>`;
+    document.getElementById('uaCopy').onclick = (ev) => copy(st.address, ev.currentTarget);
+  } else if (p === 'send') {
+    el.innerHTML = `<div class="ua-panel"><label>To</label><input id="uaTo" value="${DEFAULT_TO}">
+      <label>Amount (ETH)</label><input id="uaAmt" value="0.000001">
+      <button class="ua-btn" id="uaSendD">Sign and send</button>
+      <p class="ua-note">No wallet: the transaction carries only your post-quantum signature, and your account pays the gas.</p>
+      ${note}<div id="uaSendProg"></div></div>`;
+    document.getElementById('uaSendD').onclick = (ev) => withBusy(ev.currentTarget, async () => {
+      const items = [
+        { t: 'Checking it (simulation and balance)' },
+        { t: 'Signing with a one-time post-quantum key' },
+        { t: 'Public mempool' },
+        { t: 'On chain' },
+      ];
+      const prog = document.getElementById('uaSendProg');
+      const draw = () => { prog.innerHTML = progress(items); };
+      let i = 0;
+      let hash = null;
+      const run = (k) => { i = k; items[k].s = 'run'; draw(); };
+      try {
+        run(0);
+        const plan = await API.prepareSend({ to: document.getElementById('uaTo').value, amount: document.getElementById('uaAmt').value });
+        items[0].s = 'ok';
+        items[0].sub = `gas budget up to ${eth(plan.maxFee, 6)} ETH, only what is used is charged`;
+        run(1);
+        await API.signAndSend(plan, (step, info) => {
+          if (step === 'signed') {
+            hash = info.hash;
+            items[1].s = 'ok';
+            items[1].sub = `one-time key #${info.leaf} · ${info.sigBytes.toLocaleString()}-byte LMS signature · 0 ECDSA`;
+            run(2);
+          }
+          if (step === 'submitted') { items[2].s = 'ok'; items[2].sub = 'accepted: the pool ran your account\'s post-quantum check'; run(3); }
+          if (step === 'rejected') { items[2].s = 'bad'; items[2].sub = esc(info); draw(); }
+          if (step === 'confirmed' || step === 'failed') {
+            items[3].s = step === 'confirmed' ? 'ok' : 'bad';
+            items[3].sub = `${step === 'failed' ? 'included, but the transfer failed (gas was paid) · ' : ''}block ${Number(info.receipt.blockNumber)} · <a href="${API.explorerTx(hash)}" target="_blank" rel="noopener">view on the explorer</a>`;
+            draw();
+          }
+        });
+        setTimeout(() => { panel = null; render(); }, 6000);
+      } catch (e) {
+        items[i].s = 'bad';
+        draw();
+        prog.insertAdjacentHTML('beforeend', errorBox(e));
+      }
+    });
+  }
+}
+
 // ------------------------------------------------------------------------------------------- render loop
 
 async function render() {
   if (getMode() !== 'user' || !API) return;
   try {
-    if (PAGE === 'frame') await renderFrame(); else await renderSepolia();
+    if (PAGE === 'frame') await renderFrame();
+    else if (PAGE === 'daisugi') await renderDaisugi();
+    else await renderSepolia();
   } catch (e) {
     view().innerHTML = errorBox(e);
   }
 }
 
 function boot() {
-  API = PAGE === 'frame' ? window.QRACFAPI : window.QRACAPI;
+  API = window[API_NAME];
   render();
 }
 
 shell();
 apply(getMode());
-if ((PAGE === 'frame' && window.QRACFAPI) || (PAGE !== 'frame' && window.QRACAPI)) boot();
+if (window[API_NAME]) boot();
 else window.addEventListener('qrac:ready', boot, { once: true });

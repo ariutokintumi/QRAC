@@ -27,6 +27,14 @@
   "explorer": "https://explorer.daisugi.fyi",
   "verifier": "0x8AdF0e9Ef0739a4D502B54E5a44a834F96a82485",
   "frameImplementation": "0xb5683737d311F71b7a78d0eC59ab09bCCB044fab",
-  "frameFactory": "0x96F12dA4773144d23cb5ECea18C97921f11DaE1D"
+  "frameFactory": "0x96F12dA4773144d23cb5ECea18C97921f11DaE1D",
+  "relay": "/rpc/daisugi",
+  "sponsor": "/api/daisugi/fund",
+  "faucet": "https://faucet.daisugi-devnet-0.ethpandaops.io",
+  "referenceAccount": {
+   "address": "0x16A0031273f597Ae3bfBdb78C06b7b4316fc15F0",
+   "usedNonceKey": "3",
+   "note": "first QRAC account; nonce key 3 was used by tx 0x844a2d7d (health check of the EIP-8250 nonce manager reading)"
+  }
  }
 }

@@ -127,6 +127,46 @@ async function run() {
       && ftx.frameNonceKey(nk.epoch, nk.leaf).toString() === nk.key,
     `${getBytes(fx.frametx.raw).length} bytes`);
 
+  // Daisugi devnet codec (profile frame-sig-8250: EIP-8141 + EIP-8250)
+  const dz = await (await fetch('test/daisugi-vectors.json')).json();
+  const F = await import('./frametx-sig.js');
+  const toTx = (t) => ({
+    chainId: BigInt(t.chainId), sender: t.sender, nonceKeys: t.nonceKeys == null ? null : t.nonceKeys.map(BigInt),
+    nonce: BigInt(t.nonce), frames: t.frames.map((f) => F.frame(f.mode, f.flags, f.target, f.execution, f.state, f.value, f.data)),
+    signatures: t.signatures, maxFee: BigInt(t.maxFee), maxPriorityFeePerGas: BigInt(t.maxPriorityFeePerGas),
+  });
+  let cOk = true;
+  let bOk = true;
+  for (const c of dz.cases) {
+    const tx = toTx(c.tx);
+    const signed = F.withSignature(tx, 0, c.signedSignature);
+    cOk &&= F.raw(tx) === c.raw && F.sigHash(tx) === c.sigHash && F.frameMessage(F.sigHash(tx)) === c.frameMessage
+      && F.raw(signed) === c.signedRaw && F.txHash(signed) === c.signedTxHash && F.sigHash(signed) === c.signedSigHash;
+    // The builders produce the same transaction as Python from the same inputs.
+    const bd = c.builder;
+    const actions = tx.frames.filter((f) => f.mode === F.MODE.SENDER);
+    const built = bd.fn === 'qracTx'
+      ? F.qracTx({ chainId: dz.chainId, account: c.tx.sender, epoch: bd.epoch, leaf: bd.leaf, actions,
+        signatureLength: bd.signatureLength, maxFee: bd.maxFee, maxPriorityFeePerGas: bd.maxPriorityFeePerGas,
+        deadline: bd.deadline, ...(bd.verifyGas ? { verifyGas: BigInt(bd.verifyGas), verifyStateGas: BigInt(bd.verifyStateGas) } : {}) })
+      : F.selfDeployTx({ chainId: dz.chainId, account: c.tx.sender, factory: bd.factory, publicKey: bd.publicKey, leaf: bd.leaf,
+        actions, signatureLength: bd.signatureLength, maxFee: bd.maxFee, maxPriorityFeePerGas: bd.maxPriorityFeePerGas,
+        deadline: bd.deadline });
+    bOk &&= F.raw(built) === c.raw;
+  }
+  report('Daisugi frame transaction codec identical to Python (raw, signature hash, tx hash, signed message)', cOk,
+    `${dz.cases.length} transactions, with and without a deploy frame`);
+  report('Daisugi transaction builders (send, self-deploy) identical to Python', bOk);
+  let lOk = true;
+  for (const t of dz.live) lOk &&= F.txHash(F.fromRpc(t.rpc)) === t.hash;
+  report('Daisugi live transactions rebuilt byte for byte', lOk, `${dz.live.length} transactions from the chain`);
+  const p = dz.predict;
+  report('Daisugi account address (CREATE2 clone) and EIP-8250 nonce keys identical to Python',
+    F.predictAddress(p.factory, p.implementation, p.publicKey) === p.address
+      && dz.nonceKeys.every((k) => F.frameNonceKey(k.epoch, k.leaf).toString() === k.key)
+      && F.nonceSlot(dz.nonceSlot.sender, BigInt(dz.nonceSlot.key)) === dz.nonceSlot.slot
+      && F.FRAME_DOMAIN === dz.frameDomain && F.VALIDATE_SELECTOR === dz.validateSelector);
+
   summary.textContent = failed === 0 ? `All ${passed} checks passed` : `${failed} of ${passed + failed} checks FAILED`;
   summary.className = 'pill ' + (failed === 0 ? 'ok' : 'bad');
   window.QRAC_SELFTEST = { passed, failed };

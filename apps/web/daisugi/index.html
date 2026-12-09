@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>QRAC.me · Daisugi (post-quantum devnet)</title>
+  <link rel="icon" type="image/png" href="../assets/brand/favicon-32.png">
+  <link rel="stylesheet" href="../css/styles.css">
+  <link rel="stylesheet" href="../css/user.css">
+  <script src="../js/pre-mode.js"></script>
+</head>
+<body data-page="daisugi">
+<main class="wrap dev-only">
+  <header class="top">
+    <div class="brand"><img src="../assets/brand/logo-192.png" alt=""><b>QRAC.me</b><span class="muted">Post-quantum authorization for Ethereum accounts</span></div>
+    <div class="row">
+      <span id="netPill" class="pill">Daisugi: checking…</span>
+      <a class="small" href="../test.html" target="_blank">Self-test</a>
+    </div>
+  </header>
+
+  <nav class="modes">
+    <a href="../index.html">Current Ethereum · Sepolia</a>
+    <a href="./" class="active">Post-quantum devnet · Daisugi (live)</a>
+    <a href="../legacy/">Legacy · EIP-8141 devnet (Nov 2026, offline)</a>
+  </nav>
+
+  <div class="banner"><b>Daisugi devnet (chain 701563864)</b>, the Ethereum Foundation's post-quantum devnet with EIP-8141
+    frame transactions and EIP-8250 keyed nonces. Here the account checks its own post-quantum signature, pays its own
+    gas and even creates itself with its first transaction. No wallet extension and no ECDSA key control it.
+    Your 24 words, key trees and journal stay in this browser, and signing happens here. Reads and transactions go
+    through this site's relay to the devnet RPC. New accounts get 0.1 devnet ETH from the QRAC.me sponsor: an ordinary devnet transfer that gives it no
+    rights over the account. Test network only, not audited.</div>
+
+  <section class="panel">
+    <h2>Network</h2>
+    <dl class="kv" id="dNet"><dt>Relay</dt><dd class="muted">checking…</dd></dl>
+    <dl class="kv" id="dSeed"></dl>
+  </section>
+
+  <section class="panel">
+    <h2>1 · Your Daisugi account</h2>
+    <div class="grid">
+      <div><label for="dIndex">Account number (derivation index on chain 701563864)</label><input id="dIndex" type="number" min="0" value="0"></div>
+    </div>
+    <div class="row">
+      <button id="btnDTree">Generate key tree and address</button>
+      <button id="btnDNext" class="secondary">Use the next unused account number</button>
+    </div>
+    <div class="progress hidden" id="dProgress"><div></div></div>
+    <dl class="kv" id="dAcct"></dl>
+    <div class="row">
+      <button id="btnDSponsor" class="secondary">Get 0.1 devnet ETH (QRAC.me sponsor)</button>
+      <a id="dFaucet" class="pill clickable" href="#" target="_blank" rel="noopener">Devnet faucet</a>
+      <button id="btnDCopy" class="secondary">Copy address</button>
+      <button id="btnDActivate" class="secondary">Create the account (review)</button>
+      <button id="btnDRefresh" class="secondary">Refresh</button>
+    </div>
+    <p class="small muted">The address exists before the account: it is computed from your post-quantum public key
+      (CREATE2 of the factory's clone). Fund it, and its first transaction deploys it through the factory, checks your
+      signature and pays the gas from those funds.</p>
+  </section>
+
+  <section class="panel">
+    <h2>2 · Send a post-quantum frame transaction</h2>
+    <div class="grid">
+      <div><label for="dTo">Recipient</label><input id="dTo" value="0x8943545177806ED17B9F23F0a21ee5948eCaa776"></div>
+      <div><label for="dAmount">Amount (ETH)</label><input id="dAmount" value="0.000001"></div>
+      <div><label for="dData">Data (optional, hex)</label><input id="dData" value="0x"></div>
+    </div>
+    <div class="row"><button id="btnDReview">Review</button></div>
+    <div id="dReview"></div>
+    <div class="row hidden" id="dSendRow"><button id="btnDSend">Sign with a one-time key and send</button></div>
+    <div id="dResult"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Activity (this browser's journal, chain 701563864)</h2>
+    <div class="row"><button id="btnDSettle" class="secondary">Check pending transactions</button></div>
+    <div class="table-wrap"><table id="dActivity"></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>Journal</h2>
+    <p class="small muted">The journal records which one-time keys this browser has used. It holds no secrets. Using the
+      same 24 words on another device? Import your latest journal there first, so no one-time key is ever reused.</p>
+    <div class="row">
+      <button id="btnDJournal" class="secondary">Download journal</button>
+      <label class="m0"><input type="file" id="dJournalFile" accept=".json" class="hidden"><span class="pill clickable">Import journal…</span></label>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+  <footer class="site-foot">QRAC.me · Open source (MIT) · <a href="https://github.com/ariutokintumi/QRAC" target="_blank" rel="noopener">GitHub</a> · Built by <a href="https://x.com/ariutokintumi" target="_blank" rel="noopener">Germán Abal (@ariutokintumi)</a> · Born at <a href="https://ethglobal.com/showcase/qrac-me-byztf" target="_blank" rel="noopener">ETHGlobal Mumbai 2026</a></footer>
+</main>
+<script type="module" src="../js/daisugi-app.js"></script>
+<script type="module" src="../js/user-mode.js"></script>
+</body>
+</html>
