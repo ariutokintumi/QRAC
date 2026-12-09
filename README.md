@@ -4,7 +4,7 @@
 
 A post-quantum wallet for Ethereum that runs 100% in your browser, and an open SDK (in progress) so any wallet, dApp or agent can add post-quantum accounts.
 
-Website: **[qrac.me](https://qrac.me)** · Born at [ETHGlobal](https://ethglobal.com/showcase/qrac-me-byztf) in November 2026.
+Website: **[qrac.me](https://qrac.me)** · Born at [ETHGlobal Mumbai 2026](https://ethglobal.com/showcase/qrac-me-byztf) in November 2026.
 
 Testnets only. Not audited.
 
@@ -23,7 +23,7 @@ QRAC.me gives you a smart account whose only owner is a post-quantum key. You cr
 | Network | Status | How a transaction gets on-chain |
 |---|---|---|
 | Sepolia (and any EVM chain today) | **Live** | You sign the action with a one-time post-quantum key. Any wallet (Brave, MetaMask) delivers it and pays the gas, with no power over the account. |
-| Daisugi devnet (EIP-8141 with EIP-8250 keyed nonces) | **Live** (test network) | Native frame transactions: the account verifies its own post-quantum signature and pays its own gas, with no ECDSA anywhere. Evidence: [deployments/701563864.md](deployments/701563864.md). |
+| Daisugi devnet (EIP-8141 with EIP-8250 keyed nonces) | **Live** (test network), in the browser at [qrac.me/daisugi](https://qrac.me/daisugi/) | Native frame transactions: the account verifies its own post-quantum signature and pays its own gas, and a new account creates itself with its first transaction. No ECDSA anywhere in the account. Evidence: [deployments/701563864.md](deployments/701563864.md). |
 | hegota-devnet-0 (EIP-8141 with proof frames, no EIP-8250) | **In progress** | The same idea on the network closest to the Hegota upgrade. |
 | EIP-8141 devnet, November 2026 | **Legacy** (offline) | The first working frame-transaction version, kept for reference in [legacy/erc8421-devnet-2026-11](legacy/erc8421-devnet-2026-11/README.md). |
 
