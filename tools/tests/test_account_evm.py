@@ -407,6 +407,19 @@ class Lifecycle(AccountTestBase):
         self.assert_fails("WrongNonce", *a)
         self.assertEqual(self.nonce(), 1)
 
+    def test_trailing_calldata_is_ignored(self):
+        """The web page appends a 16-byte mark of the browser after the ABI data of a restoring action (to tell its own
+        delivery from a twin's). The account must execute it exactly as without the mark, also through a clone."""
+        cancel = self.authorize(auth.KIND_CANCEL, b"", nonce=0)
+        q = int.from_bytes(cancel[2][:4], "big")
+        r = self.chain.transact(self.account, self.submit_data(*cancel) + bytes(range(16)), sender=self.relayer)
+        self.assertEqual(r.status, 1)
+        self.assertEqual(self.nonce(), 1)
+        self.assertTrue(self.leaf_used(0, q))
+        # the same bytes with another mark are the same authorization: refused as used
+        r = self.chain.transact(self.account, self.submit_data(*cancel) + bytes(16), sender=self.other)
+        self.assertEqual(r.status, 0)
+
     def test_cancel_consumes_nonce(self):
         pending = self.authorize(auth.KIND_EXECUTE, self.transfer_payload(self.recipient, ETH))
         cancel = self.authorize(auth.KIND_CANCEL, b"", nonce=0)

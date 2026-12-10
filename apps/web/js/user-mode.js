@@ -108,7 +108,7 @@ function viewKey(note = '') {
       nothing a quantum computer can break.</p>
     <button class="ua-btn" id="uaNewKey">Create my key</button>
     <label class="ua-link">I already have a key file<input type="file" id="uaKeyFile" accept=".json,.txt"></label>
-    <p class="ua-note">A secret file downloads. Keep it safe: with it (and your journal) you can restore your account anywhere.</p>
+    <p class="ua-note">A secret file downloads. Keep it safe: with it you can restore your account anywhere.</p>
     ${note}`;
   document.getElementById('uaNewKey').onclick = (ev) => withBusy(ev.currentTarget, async () => {
     try { await API.newSeed(); await render(); } catch (e) { viewKey(errorBox(e)); }
@@ -223,24 +223,107 @@ function bindWalletHead(address, onPanel) {
   if (panel) onPanel(panel);
 }
 
+function selectSepolia(st, minted) {
+  const a = st.account;
+  return minted.length > 1
+    ? `<select class="ua-select" id="uaAcct">${minted.map((m) => `<option value="${esc(m.id)}" ${m.id === a.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.locked ? ' (locked)' : ''}</option>`).join('')}</select>`
+    : '';
+}
+function bindSelectSepolia() {
+  const sel = document.getElementById('uaAcct');
+  if (sel) sel.onchange = async () => { panel = null; try { await API.selectAccount(sel.value); } finally { render(); } };
+}
+
 function viewWalletSepolia(st, minted) {
   const a = st.account;
-  const select = minted.length > 1
-    ? `<select class="ua-select" id="uaAcct">${minted.map((m) => `<option value="${m.id}" ${m.id === a.id ? 'selected' : ''}>Account #${m.accountIndex} · ${short(m.address)}</option>`).join('')}</select>`
-    : '';
-  const badges = `<span class="ua-badge">Post-quantum protected</span><span class="ua-badge v">${st.keysLeft ?? '?'} one-time keys left</span>
-    ${a.locked ? '<span class="ua-badge warn">Signing locked: import your journal (Dev mode)</span>' : ''}`;
-  view().innerHTML = walletHead(st.balance, a.address, badges, select) + activityHtml(st.log, API.explorerTx);
-  const sel = document.getElementById('uaAcct');
-  if (sel) sel.onchange = async () => { await API.selectAccount(sel.value); render(); };
+  if (st.bound && !st.bound.ok) return viewNotOwnSepolia(st, minted);
+  if (!st.bound) { // the node did not answer the check: nothing is shown as yours until it does
+    view().innerHTML = `${selectSepolia(st, minted)}<h1>Checking your account</h1>
+      <p>This page could not confirm right now that account #${Number(a.accountIndex)} belongs to your key (the network did not
+        answer). Nothing is shown or sent until it does.</p><button class="ua-btn" id="uaRetry">Try again</button>`;
+    bindSelectSepolia();
+    document.getElementById('uaRetry').onclick = (ev) => withBusy(ev.currentTarget, () => render());
+    return;
+  }
+  if (a.locked) return viewLockedSepolia(st, minted);
+  const badges = `<span class="ua-badge">Post-quantum protected</span><span class="ua-badge v">${st.keysLeft ?? '?'} one-time keys left</span>`;
+  view().innerHTML = walletHead(st.balance, a.address, badges, selectSepolia(st, minted)) + activityHtml(st.log, API.explorerTx);
+  bindSelectSepolia();
   bindWalletHead(a.address, (p) => panelSepolia(p, st));
+}
+
+/** A journal record whose address this seed's key does not control (an edited journal, finding M-01): never shown as yours. */
+function viewNotOwnSepolia(st, minted) {
+  view().innerHTML = `${selectSepolia(st, minted)}<h1>Not your account</h1>
+    <p>This browser's journal lists an account #${Number(st.account.accountIndex)} that your 24-word key does not control.
+      The journal may have been edited. Its address is not shown here, and nothing can be sent to it from this page.</p>
+    <div class="ua-error">${esc(st.bound.why)}</div>`;
+  bindSelectSepolia();
+}
+
+/** An account with activity this browser has not seen (another device, an old backup): restore it from the chain. */
+function viewLockedSepolia(st, minted) {
+  const a = st.account;
+  const restoring = a.lockKind === 'restoring';
+  view().innerHTML = `${selectSepolia(st, minted)}${steps(3)}
+    <h1>${restoring ? 'Restoring your account' : 'Welcome back'}</h1>
+    <p>${restoring
+    ? 'Your account is being restored: this browser signed the restoring action and waits for it to be confirmed on Sepolia.'
+    : `Account #${Number(a.accountIndex)} of your key has activity on Sepolia that this browser has not seen, maybe from
+      another device or an older journal. So that a one-time key is never used twice, this browser will not sign for it
+      until you restore it from the chain. Your funds are safe meanwhile.`}</p>
+    ${a.restorePending && !restoring ? `<div class="ua-error">A restore started in this browser did not go through. Restore
+      again here before you sign from any other device: its signature may be public.</div>` : ''}
+    <button class="ua-btn" id="uaRestore">${restoring ? 'Check again' : 'Restore it from the chain'}</button>
+    <p class="ua-note">Only if no other browser or device is still sending from it. The one-time keys the chain shows as
+      used, and 64 more for safety, are retired for good, and your wallet delivers a small restoring action (it pays the
+      gas, like a transfer).</p>
+    <div id="uaRestoreNote"></div>`;
+  bindSelectSepolia();
+  document.getElementById('uaRestore').onclick = (ev) => withBusy(ev.currentTarget, async () => {
+    const note = document.getElementById('uaRestoreNote');
+    if (restoring) { // check only: never signs anything new
+      try {
+        const r = await API.checkRestore();
+        if (r.state === 'waiting') note.innerHTML = '<p class="ua-note">Still waiting for it to be included. Check again in a minute.</p>';
+        else await render();
+      } catch (e) { note.innerHTML = errorBox(e); }
+      return;
+    }
+    if (!confirm(API.restoreConfirmText)) return;
+    const items = [{ t: 'Reading which one-time keys the chain shows as used', s: 'run' }, { t: 'Signing the restoring action' },
+      { t: 'Delivering it', sub: 'confirm in your wallet' }, { t: 'Confirmed on Sepolia' }];
+    const draw = () => { note.innerHTML = progress(items); };
+    draw();
+    try {
+      const r = await API.restore((step, info) => {
+        if (step === 'signed') {
+          items[0].s = 'ok';
+          items[0].sub = info.last >= 0 ? `last used: #${Number(info.last)}` : 'none';
+          items[1].s = 'ok';
+          items[1].sub = `one-time key #${Number(info.leaf)}`;
+          items[2].s = 'run';
+          draw();
+        }
+      });
+      items.forEach((it) => { it.s = 'ok'; });
+      if (!r.ok) items[3].s = 'bad';
+      draw();
+      setTimeout(() => { render(); }, 1500);
+    } catch (e) {
+      const i = items.findIndex((it) => it.s === 'run');
+      if (i >= 0) items[i].s = 'bad';
+      draw();
+      note.insertAdjacentHTML('beforeend', errorBox(e));
+    }
+  });
 }
 
 function panelSepolia(p, st, note = '') {
   const el = document.getElementById('uaPanel');
   const a = st.account;
   if (p === 'receive') {
-    el.innerHTML = `<div class="ua-panel"><label>Your account address (Sepolia)</label><div class="ua-big-addr">${a.address}</div>
+    el.innerHTML = `<div class="ua-panel"><label>Your account address (Sepolia)</label><div class="ua-big-addr">${esc(a.address)}</div>
       <button class="ua-btn ghost" id="uaCopy">Copy address</button>
       <p class="ua-note">Send Sepolia ETH or tokens here. Only your post-quantum key can move them.</p></div>`;
     document.getElementById('uaCopy').onclick = (ev) => copy(a.address, ev.currentTarget);
@@ -496,16 +579,16 @@ function viewLockedDaisugi(st) {
     ? '<p class="ua-note">Did you send those funds yourself? Dev mode can unlock it after you confirm.</p>' : '';
   const canRestore = st.lockKind !== 'unexpected-funds' && st.onChain;
   view().innerHTML = `${accountSelect(st)}${steps(2)}
-    <h1>${canRestore ? 'Welcome back' : 'This account needs your journal'}</h1>
+    <h1>${canRestore ? 'Welcome back' : 'This account is locked'}</h1>
     <p>${why} So that a one-time key is never used twice, this browser will not sign for it until you
-      ${canRestore ? 'restore it from the chain, or import' : 'import'} the latest journal of the other device (Dev mode,
-      Journal). Your funds are safe meanwhile.</p>
+      restore it from the chain${canRestore ? '' : ', which works once the other device has created it'}. Your funds
+      are safe meanwhile.</p>
     ${canRestore ? `<button class="ua-btn" id="uaRestoreD">Restore it from the chain</button>
       <p class="ua-note">Only if no other browser or device is still sending from it. The one-time keys the chain shows
         as used, and 64 more for safety, are retired for good, and the account sends itself a small restoring transaction
         (it pays its gas, about 0.001 devnet ETH).</p>` : ''}
     <button class="ua-btn ${canRestore ? 'ghost' : ''}" id="uaNextD">Use a different account</button>
-    <a class="ua-link" id="uaJournalD">Import my journal (Dev mode)</a>${own}${otherKey(st)}<div id="uaRestoreNote"></div>`;
+    ${own}${otherKey(st)}<div id="uaRestoreNote"></div>`;
   bindAccountSelect();
   bindOtherKey();
   const rb = document.getElementById('uaRestoreD');
@@ -535,7 +618,6 @@ function viewLockedDaisugi(st) {
     }
   });
   document.getElementById('uaNextD').onclick = (ev) => withBusy(ev.currentTarget, async () => { await API.useNextIndex(); await render(); });
-  document.getElementById('uaJournalD').onclick = () => setMode('dev');
 }
 
 function viewCreateDaisugi(st, note = '', prog = null, extra = '') {

@@ -11,6 +11,20 @@ const LMS_TYPE = lms.LMS_SHA256_M32_H10;
 const OTS_TYPE = lms.LMOTS_SHA256_N32_W4;
 const CAPACITY = 1024;
 const EXPLORERS = { '11155111': 'https://sepolia.etherscan.io' };
+// Never sign a one-time key more than MAX_AHEAD keys past the last one the chain shows as used (finding A-01). A browser
+// without the latest journal then restores from the chain: it skips to key last + MAX_AHEAD + 1, which no page can have
+// signed, and signs there a CANCEL whose bytes depend only on the chain state (LMS signatures are deterministic), so
+// restoring twice from the same state signs the same message twice, never two different ones.
+const MAX_AHEAD = 64;
+const RESTORE_GAP = MAX_AHEAD;
+const USED_LEAVES_SLOT = 4n; // storage slot of QRACAccount._usedLeaves: key (epoch << 32) | word, 256 keys per word
+const NOT_SIGNED = ['reserved', 'aborted', 'burned'];
+const LOCK_TEXT = 'Restore it from the chain to continue (Status panel), or use another account number.';
+const RESTORE_CONFIRM = 'Restore this account from the chain?\n\nDo it only if no other browser or device is still '
+  + 'signing for it. The chain shows which one-time keys were used; those, and 64 more for safety, are retired for '
+  + 'good, and your wallet delivers a small restoring action (a CANCEL of the current nonce; the wallet pays the gas). '
+  + 'Nothing else is signed until it is confirmed, so no one-time key is ever used twice.\n\nIf it does not go through, '
+  + 'restore again from this same browser before signing from any other device.';
 
 const ERC20_ABI = [
   'function transfer(address to, uint256 amount) returns (bool)',
@@ -26,7 +40,7 @@ const S = {
   provider: null, signer: null, submitter: null, chainId: null, mode: null,
   art: {}, accountIface: null,
   current: null, batch: [], pending: null, signed: null,
-  trees: new Map(), settings: J.loadSettings(),
+  trees: new Map(), bound: new Map(), settings: J.loadSettings(),
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -72,13 +86,16 @@ function short(a) {
 function esc(s) {
   return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
+// Journal fields can come from an imported file: only well-formed hashes and addresses reach the page as links.
 function txLink(hash) {
+  if (!/^0x[0-9a-fA-F]{64}$/.test(String(hash))) return '';
   const base = EXPLORERS[S.chainId];
-  return base ? `<a href="${base}/tx/${hash}" target="_blank">${short(hash)}</a>` : `<code>${short(hash)}</code>`;
+  return base ? `<a href="${base}/tx/${hash}" target="_blank" rel="noopener">${short(hash)}</a>` : `<code>${short(hash)}</code>`;
 }
 function addrLink(a) {
+  if (!/^0x[0-9a-fA-F]{40}$/.test(String(a))) return `<code>${esc(a)}</code>`;
   const base = EXPLORERS[S.chainId];
-  return base ? `<a href="${base}/address/${a}" target="_blank"><code>${a}</code></a>` : `<code>${a}</code>`;
+  return base ? `<a href="${base}/address/${a}" target="_blank" rel="noopener"><code>${a}</code></a>` : `<code>${a}</code>`;
 }
 function jsonable(header) {
   return Object.fromEntries(Object.entries(header).map(([k, v]) => [k, typeof v === 'bigint' ? v.toString() : v]));
@@ -126,6 +143,7 @@ function renderWords(el, mnemonic) {
 async function loadSeed(m) {
   S.mnemonic = m;
   S.trees.clear(); // trees of the previous seed must never be reused
+  S.bound.clear();
   S.bip39Seed = await mnemonicToSeed(m);
   $('seedFp').textContent = E.keccak256(S.bip39Seed).slice(0, 18);
   $('seedNone').classList.add('hidden');
@@ -166,7 +184,7 @@ $('btnShowImport').onclick = () => $('importBox').classList.toggle('hidden');
 $('btnImportSeed').onclick = () => guard('Import', async () => {
   await useSeed($('importWords').value, 'Seed imported from typed words');
   $('importWords').value = '';
-  log('For accounts with past activity, also import your latest journal before signing.');
+  log('Accounts with past activity are locked until you restore them from the chain (Account tab, Status).');
 });
 async function importSeedFile(f) {
   const text = (await f.text()).trim();
@@ -177,7 +195,7 @@ async function importSeedFile(f) {
     m = data.mnemonic;
   }
   await useSeed(m, `Seed imported from ${f.name}`);
-  log('For accounts with past activity, also import your latest journal before signing.');
+  log('Accounts with past activity are locked until you restore them from the chain (Account tab, Status).');
 }
 $('fileSeed').onchange = (ev) => guard('Import seed file', async () => {
   const f = ev.target.files[0];
@@ -342,7 +360,11 @@ async function updatePredicted() {
     return;
   }
   const f = factoryContract();
-  const pk = a.trees[0].publicKey;
+  const pk = (await getTree(S.chainId, a.accountIndex, 0)).publicKey; // from the seed, never from the journal (M-01)
+  if (pk.toLowerCase() !== String(a.trees?.[0]?.publicKey).toLowerCase()) {
+    el.textContent = 'this journal record is not of the 24-word key loaded: no address shown';
+    return;
+  }
   const [addr, minted] = await Promise.all([f.predictAddress(pk), f.isMinted(pk)]);
   const balance = await S.provider.getBalance(addr);
   el.innerHTML = `${addrLink(addr)} ${minted ? '<span class="pill ok">minted</span>' : '<span class="pill warn">not minted yet</span>'}
@@ -396,7 +418,7 @@ function renderAccountSelect() {
   const list = Object.values(j.accounts).filter((a) => a.chainId === S.chainId).sort((a, b) => a.accountIndex - b.accountIndex);
   const sel = $('acctSelect');
   sel.innerHTML = list.length
-    ? list.map((a) => `<option value="${a.id}">#${a.accountIndex} · ${a.address ? short(a.address) : 'not deployed yet'}</option>`).join('')
+    ? list.map((a) => `<option value="${esc(a.id)}">#${Number(a.accountIndex)} · ${a.address ? esc(short(a.address)) : 'not deployed yet'}${a.locked ? ' (locked)' : ''}</option>`).join('')
     : '<option value="">(none yet)</option>';
   if (S.current && list.some((a) => a.id === S.current)) sel.value = S.current;
   else S.current = list[0]?.id || null;
@@ -411,13 +433,13 @@ function renderAccountSelect() {
 $('acctSelect').onchange = () => {
   S.current = $('acctSelect').value || null;
   renderAccountSelect();
-  refresh();
+  refresh().catch((e) => log('Refresh failed: ' + explain(e)));
 };
 
 async function genTree(idx) {
   requireConnected();
   requireSeed();
-  if (!Number.isInteger(idx) || idx < 0) throw new Error('account number must be 0 or more');
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx > 0xffffffff) throw new Error('account number must be a whole number from 0 to 4294967295');
   const id = J.accountId(S.chainId, idx);
   $('treeStatus').textContent = 'Building 1,024 one-time keys in a background worker…';
   const tree = await getTree(S.chainId, idx, 0, $('treeProgress'));
@@ -445,103 +467,532 @@ $('btnDeployAccount').onclick = () => guard('Deploy account', async () => {
   if (!a) throw new Error('generate a key tree first');
   const verifier = S.settings.verifiers?.[S.chainId];
   if (!verifier) throw new Error('set or deploy the shared verifier first (Setup tab)');
+  const pk = (await getTree(S.chainId, a.accountIndex, 0, $('treeProgress'))).publicKey;
+  if (pk.toLowerCase() !== String(a.trees?.[0]?.publicKey).toLowerCase()) throw new Error('this journal record is not of the 24-word key loaded');
+  // one key tree, one account: two contracts accepting the same keys would see one key sign two messages
+  if (a.address && (await checkBinding(a)).ok) throw new Error(`account #${a.accountIndex} already has an account (${a.address}): use another number`);
+  if (factoryAddress() && (await factoryContract().isMinted(pk))) {
+    throw new Error(`account #${a.accountIndex} of this key already has a factory account: use another number`);
+  }
   const f = new E.ContractFactory(S.art.QRACAccount.abi, S.art.QRACAccount.bytecode, S.signer);
   log('Deploying QRACAccount… confirm in your wallet. The deploying wallet gets no rights over it.');
-  const c = await f.deploy(verifier, a.trees[0].publicKey);
+  const c = await f.deploy(verifier, pk);
   await c.waitForDeployment();
-  await attach(await c.getAddress());
+  const address = await c.getAddress();
+  recordStandalone(address);
+  await attach(address, { createdHere: true });
 });
+
+/** Standalone accounts this browser deployed, or that the user confirmed in Dev mode (finding M-01, F-3). */
+function recordStandalone(address) {
+  const list = S.settings.standalone?.[S.chainId] || [];
+  S.settings.standalone = { ...(S.settings.standalone || {}), [S.chainId]: [...new Set([...list, address.toLowerCase()])] };
+  J.saveSettings(S.settings);
+  S.bound.clear();
+}
+const isRecordedStandalone = (address) => !!(S.settings.standalone?.[S.chainId] || []).includes(String(address).toLowerCase());
 
 async function mintCurrent() {
   requireConnected();
+  requireSeed();
   const a = currentAccount();
   if (!a) throw new Error('generate a key tree first');
-  const pk = a.trees[0].publicKey;
+  const pk = (await getTree(S.chainId, a.accountIndex, 0, $('treeProgress'))).publicKey; // from the seed (M-01)
+  if (pk.toLowerCase() !== String(a.trees?.[0]?.publicKey).toLowerCase()) throw new Error('this journal record is not of the 24-word key loaded');
   const f = factoryContract(S.signer);
   const predicted = await f.predictAddress(pk);
+  if (a.address && E.getAddress(a.address) !== E.getAddress(predicted) && (await checkBinding(a)).ok) {
+    throw new Error(`account #${a.accountIndex} already has a standalone account (${a.address}): use another number`);
+  }
+  let createdHere = false;
   if (!(await f.isMinted(pk))) {
     log('Minting your QRAC.me account… confirm in your wallet. The minting wallet gets no rights over it.');
     const tx = await f.mint(pk);
     const r = await tx.wait();
+    createdHere = r.status === 1;
     log(`Minted ${predicted} in block ${r.blockNumber}, gas used ${r.gasUsed} (tx ${tx.hash}).`);
   } else {
-    log(`Account ${predicted} was already minted; attaching.`);
+    log(`Account ${predicted} was already minted (not by this browser); attaching.`);
   }
-  await attach(predicted);
+  await attach(predicted, { createdHere });
   return predicted;
+}
+
+// ---------------------------------------------------------------------------------------------
+// key safety on chain (finding A-01): which keys the chain shows as used, locks, restore
+// ---------------------------------------------------------------------------------------------
+
+/** One-time keys of `epoch` the account marks as used, read from its storage (4 words of 256 bits) at one block. */
+async function usedLeaves(address, epoch, blockTag = 'latest') {
+  const coder = E.AbiCoder.defaultAbiCoder();
+  const words = await Promise.all([0n, 1n, 2n, 3n].map((w) => S.provider.getStorage(address,
+    E.keccak256(coder.encode(['uint256', 'uint256'], [(BigInt(epoch) << 32n) | w, USED_LEAVES_SLOT])), blockTag)));
+  const used = [];
+  words.forEach((v, w) => {
+    const bits = BigInt(v);
+    for (let i = 0; i < 256; i++) if ((bits >> BigInt(i)) & 1n) used.push(w * 256 + i);
+  });
+  const last = used.length ? used[used.length - 1] : -1;
+  // the storage layout is the contract's: cross-check with the contract's own views (a wrong slot, or a node answering
+  // zero, must not read as "no key used"): a set bit must be used, and at epoch 0 every nonce step used one key
+  const c = accountContract(address);
+  const fine = last >= 0 ? await c.isLeafUsed(epoch, last, { blockTag })
+    : Number(epoch) !== 0 || (await c.nonce({ blockTag })) === 0n;
+  if (!fine) throw new Error('the account\'s storage does not read as expected: refusing to sign');
+  return { used, last };
+}
+
+async function lockAccount(a, reason, kind = 'unknown-activity') {
+  await J.withJournal((j) => {
+    const acct = j.accounts[a.id];
+    if (!acct || (acct.locked && acct.lockKind !== 'restoring')) return; // keep the first reason
+    [acct.locked, acct.lockKind] = [reason, kind];
+  });
+  log(`Account #${a.accountIndex} locked: ${reason}`);
+}
+
+/**
+ * The account must be the one this seed's key creates (finding M-01): the factory's clone for the epoch-0 key derived
+ * from the seed, or a standalone account this browser deployed (or the user confirmed in Dev mode) that installed that
+ * key and runs the key of the seed for its current epoch. Anyone can deploy the account code with someone else's public
+ * key, so code and key alone never make an account the user's. The journal's copy of the address or key never counts.
+ */
+async function checkBinding(a) {
+  const key = `${S.chainId}|${a.id}|${a.address}|${factoryAddress()}`;
+  if (S.bound.has(key)) return S.bound.get(key);
+  const pk0 = (await getTree(S.chainId, a.accountIndex, 0, $('treeProgress'))).publicKey;
+  let res;
+  if (String(a.trees?.[0]?.publicKey).toLowerCase() !== pk0.toLowerCase()) {
+    res = { ok: false, why: 'this journal record is not of the 24-word key loaded (another key for this account number)' };
+  } else if (!a.address) {
+    res = { ok: false, why: 'the account is not deployed yet' };
+  } else if (factoryAddress() && E.getAddress(await factoryContract().predictAddress(pk0)) === E.getAddress(a.address)) {
+    res = { ok: true, how: 'factory account' };
+  } else if (isRecordedStandalone(a.address)) {
+    const c = accountContract(a.address);
+    const code = await S.provider.getCode(a.address);
+    const [used0, ep, pk] = code === '0x' ? [false, null, null]
+      : await Promise.all([c.keyFingerprintUsed(E.keccak256(pk0)), c.epoch(), c.publicKey()]); // a node error is thrown, not cached
+    const seedPk = ep === null ? null : (await getTree(S.chainId, a.accountIndex, Number(ep), $('treeProgress'))).publicKey;
+    res = used0 && pk && seedPk && pk.toLowerCase() === seedPk.toLowerCase()
+      ? { ok: true, how: 'standalone account' }
+      : { ok: false, why: `the standalone account ${a.address} does not run this seed's keys` };
+  } else {
+    res = { ok: false, why: `the address ${a.address} is not this key's factory account. If you deployed it yourself, attach it in Dev mode (Account tab) and confirm` };
+  }
+  S.bound.set(key, res);
+  return res;
+}
+
+/** This browser signed a rotation into `ep`, and one of its rotations is the one that landed (its key is marked used). */
+async function ownRotation(a, ep) {
+  const rots = J.loadJournal().log.filter((e) => e.accountId === a.id && !e.imported && e.kind === enc.KIND.ROTATE
+    && e.epoch === ep - 1 && e.signature && !NOT_SIGNED.includes(e.status));
+  for (const rot of rots) if (await accountContract(a.address).isLeafUsed(ep - 1, rot.leaf)) return true;
+  return false;
+}
+
+/**
+ * Before reserving a key: the chain must show no key at or past it as used (else another device is ahead), and the
+ * last used key must be at most MAX_AHEAD keys behind (that is what makes restoring safe). Either way: lock.
+ */
+async function checkAhead(a, epoch, leaf) {
+  const { used } = await usedLeaves(a.address, epoch);
+  const ahead = used.filter((l) => l >= leaf);
+  if (ahead.length) {
+    await lockAccount(a, `one-time keys from #${ahead[0]} on (epoch ${epoch}) were used by another browser or device. ${LOCK_TEXT}`);
+    throw new Error('another browser or device used this account ahead of this one: restore it from the chain');
+  }
+  if (leaf < MAX_AHEAD || used.some((l) => l >= leaf - MAX_AHEAD)) return;
+  await lockAccount(a, `${MAX_AHEAD} one-time keys in a row were spent without a confirmed action. ${LOCK_TEXT}`);
+  throw new Error(`${MAX_AHEAD} one-time keys in a row were spent without a confirmed action: restore the account from the chain`);
+}
+
+/**
+ * Restore an account whose journal is behind or lost (another browser, an old backup). Every page signs at most
+ * MAX_AHEAD keys past the last one used on chain, so keys up to last + MAX_AHEAD may hold signatures that never landed:
+ * they are retired. Key last + MAX_AHEAD + 1 signs the restoring action: a CANCEL of the current nonce (a ROTATE to the
+ * next key tree when that key is one of the last 8, kept for rotations), open to any submitter and with no expiry, so
+ * its bytes depend only on the chain state (account, epoch, nonce, key). The account unlocks only when a delivery that
+ * carries this browser's own tag is confirmed: a twin browser restoring at the same time, even with the same wallet,
+ * stays locked.
+ *
+ * Limit of the account contract (a sequential nonce, no key floor): a restoring action that does not land (another
+ * device used the nonce first) leaves a signature of its key that the chain does not show. Another device that keeps
+ * signing reaches that key after about 64 actions. So a restore that did not go through must be finished from the same
+ * browser before any other device signs again; the page says so and keeps saying it until a restore lands.
+ */
+async function restoreFromChain(onStep = () => {}) {
+  requireConnected();
+  requireSeed();
+  let a = requireAttached();
+  if (a.lockKind === 'restoring') {
+    await settleRestore(a);
+    a = currentAccount();
+    const pending = J.loadJournal().log.find((e) => e.id === a.restoreId && e.txHash);
+    if (!a.locked) return { ok: true, settled: true, leaf: pending?.leaf, last: pending?.last }; // confirmed meanwhile
+    if (a.lockKind === 'restoring' && pending && pending.status === 'submitted'
+      && !(await S.provider.getTransactionReceipt(pending.txHash)) && (await S.provider.getTransaction(pending.txHash))) {
+      throw new Error('the restoring action is still waiting to be included: check again in a minute');
+    }
+  }
+  const bind = await checkBinding(a);
+  if (!bind.ok) throw new Error(bind.why);
+  const blk = await S.provider.getBlock('latest');
+  if (S.mode !== 'local' && Math.abs(Number(blk.timestamp) - Date.now() / 1000) > 120) {
+    throw new Error('the network view is not fresh (a node behind, or this computer\'s clock is off): try again in a minute');
+  }
+  const tag = blk.number;
+  const c = accountContract(a.address);
+  const [epochBn, nonceBn, pk] = await Promise.all([c.epoch({ blockTag: tag }), c.nonce({ blockTag: tag }), c.publicKey({ blockTag: tag })]);
+  const ep = Number(epochBn);
+  onStep('scan');
+  const { last } = await usedLeaves(a.address, ep, tag);
+  if ((await S.provider.getBlockNumber()) < tag) throw new Error('the network view went backwards during the scan: try again');
+  const leaf = last + 1 + RESTORE_GAP;
+  if (leaf >= CAPACITY) {
+    throw new Error(`no one-time key of this key tree is left past the safety gap (last used #${last}): this account cannot be restored safely; use another account number`);
+  }
+  const tree = await getTree(S.chainId, a.accountIndex, ep, $('treeProgress'));
+  if (tree.publicKey.toLowerCase() !== pk.toLowerCase()) throw new Error(`the account's key (epoch ${ep}) is not this seed's`);
+  if (await c.isLeafUsed(ep, leaf, { blockTag: tag })) throw new Error('the account\'s storage does not read as expected: refusing to sign');
+  // the last keys of a tree are kept for rotations: a restore that lands there rotates to the next tree instead
+  const rotate = leaf >= CAPACITY - J.RENEWAL_RESERVE;
+  const next = rotate ? await getTree(S.chainId, a.accountIndex, ep + 1, $('treeProgress')) : null;
+  const kind = rotate ? enc.KIND.ROTATE : enc.KIND.CANCEL;
+  const payload = rotate ? enc.rotatePayload(next.publicKey, ep + 1) : '0x';
+  const header = { epoch: ep, nonce: nonceBn.toString(), kind, allowedSubmitter: E.ZeroAddress, validAfter: 0, validUntil: 0 };
+  const message = enc.authorizationMessage(S.chainId, a.address, header, leaf, payload);
+  const remote = await c.authorizationMessage(enc.headerTuple(header), leaf, payload);
+  if (remote.toLowerCase() !== message.toLowerCase()) throw new Error('local encoding differs from the contract: refusing to sign');
+  const id = `${a.id}:${ep}:${leaf}`;
+  // a signature of this browser with the same key for another message (or past it) must never get a twin
+  const conflict = (j) => j.log.find((e) => e.accountId === a.id && e.epoch === ep && e.leaf >= leaf && !NOT_SIGNED.includes(e.status)
+    && !(e.anchor && e.id === id && e.message === message));
+  if (conflict(J.loadJournal())) {
+    throw new Error(`this browser already holds a signature of one-time key #${leaf} or later for another message (the `
+      + 'account\'s nonce moved without a newer key being used). Restoring unblocks once any action of an up-to-date device '
+      + 'lands; or use another account number');
+  }
+  const sig = lms.sign({ lmsType: LMS_TYPE, otsType: OTS_TYPE, I: tree.I, seed: tree.seed, T: tree.T }, leaf, E.getBytes(message));
+  if (!lms.verify(E.getBytes(tree.publicKey), E.getBytes(message), sig)) throw new Error('self-verification failed');
+  const signature = E.hexlify(sig);
+  const at = new Date().toISOString();
+  await J.withJournal((j) => {
+    const acct = j.accounts[a.id];
+    if (!acct || acct.address !== a.address || String(acct.trees?.[0]?.publicKey).toLowerCase() !== String(a.trees?.[0]?.publicKey).toLowerCase()) {
+      throw new Error('this account changed in another tab: try again');
+    }
+    if (conflict(j)) throw new Error('this browser signed one-time keys at or past the restore point');
+    // the seed's own keys, whatever an imported file wrote for these epochs (counters only move forward)
+    acct.trees[ep] = { ...(acct.trees[ep] || { nextLeaf: 0 }), I: E.hexlify(tree.I), publicKey: tree.publicKey };
+    acct.trees[ep].nextLeaf = Math.max(acct.trees[ep].nextLeaf, leaf + 1);
+    if (rotate) acct.trees[ep + 1] = { ...(acct.trees[ep + 1] || { nextLeaf: 0 }), I: E.hexlify(next.I), publicKey: next.publicKey };
+    acct.currentEpoch = ep;
+    acct.locked = 'restoring from the chain: waiting for the restoring action to be confirmed';
+    acct.lockKind = 'restoring';
+    acct.restoreId = id;
+    acct.restorePending = { leaf, epoch: ep, at };
+    // the entry is always written from what was just computed: an entry with this id from an imported file (another
+    // device's account, payload or delivery mark) is never reused; only this browser's own mark is kept on a re-send
+    const prior = j.log.find((e) => e.id === id);
+    const ownTag = prior && prior.anchor && !prior.imported && prior.message === message ? prior.tag : null;
+    j.log = j.log.filter((e) => e.id !== id);
+    j.log.push({ id, accountId: a.id, chainId: S.chainId, account: a.address, epoch: ep, leaf, kind, nonce: header.nonce,
+      header: jsonable(header), payload, anchor: true, last, status: 'signed', message, signature, signedBlock: tag,
+      tag: ownTag || E.hexlify(E.randomBytes(16)), // marks this browser's deliveries (calldata suffix the contract ignores)
+      summary: `restore from the chain: keys up to #${leaf - 1} retired, restoring ${rotate ? `ROTATE to key epoch ${ep + 1}` : 'CANCEL'} with key #${leaf}`,
+      createdAt: at });
+  });
+  log(`Account #${a.accountIndex}: restoring ${rotate ? 'ROTATE' : 'CANCEL'} signed with one-time key #${leaf} (last used on chain: #${last}).`);
+  onStep('signed', { leaf, last });
+  const entry = J.loadJournal().log.find((e) => e.id === id);
+  try {
+    await submitAuthorization(entry, entry.id);
+  } catch (e) {
+    if (J.loadJournal().accounts[a.id]?.lockKind === 'restoring' && J.loadJournal().log.find((x) => x.id === id)?.status !== 'submitted') {
+      await failRestore(a, `the restoring action did not go through (${explain(e)})`);
+    }
+    await refresh().catch(() => {});
+    throw e;
+  }
+  const done = J.loadJournal().accounts[a.id];
+  return { ok: !done.locked, leaf, last };
+}
+
+/**
+ * The restoring action failed or was overtaken: back to the restore lock (restoring again skips further). Its signature
+ * may be public, so the account keeps a warning until a restore of this browser lands (see restoreFromChain).
+ */
+async function failRestore(a, why) {
+  await J.withJournal((j) => {
+    const acct = j.accounts[a.id];
+    if (acct?.lockKind === 'restoring') {
+      acct.locked = `${why}. Restore again from this browser before signing from any other device: the restoring `
+        + `signature of one-time key #${acct.restorePending?.leaf ?? '?'} may be public, and another device could reach that key. ${LOCK_TEXT}`;
+      acct.lockKind = 'unknown-activity';
+    }
+  });
+  log(`Account #${a.accountIndex}: ${why}.`);
+}
+
+/** The anchor landed through a transaction that carries this browser's tag (its own, or a copy someone delivered). */
+async function landedWithMyTag(entry, fromBlock) {
+  if (!entry.tag || entry.imported) return null;
+  if (!(await accountContract(entry.account).isLeafUsed(entry.epoch, entry.leaf))) return null; // the anchor never landed
+  const ev = S.accountIface.getEvent('AuthorizationUsed');
+  const start = Math.max(0, Math.min(Number(entry.signedBlock ?? fromBlock), fromBlock) - 5);
+  // a copy that landed did so before this browser's delivery reverted: the range ends at that block
+  const logs = await S.provider.getLogs({
+    address: entry.account, fromBlock: start, toBlock: fromBlock,
+    topics: [ev.topicHash, E.zeroPadValue(E.toBeHex(BigInt(entry.nonce)), 32), E.zeroPadValue(E.toBeHex(entry.epoch), 32)],
+  });
+  for (const l of logs) {
+    // the authorization that landed must be this anchor (its key), not any action of that nonce wrapped with the mark
+    const parsed = S.accountIface.parseLog(l);
+    if (!parsed || BigInt(parsed.args.leaf) !== BigInt(entry.leaf) || Number(parsed.args.kind) !== Number(entry.kind)) continue;
+    const tx = await S.provider.getTransaction(l.transactionHash);
+    if (tx && String(tx.data).toLowerCase().endsWith(entry.tag.slice(2).toLowerCase())
+      && (await accountContract(entry.account).isLeafUsed(entry.epoch, entry.leaf))) {
+      return S.provider.getTransactionReceipt(l.transactionHash);
+    }
+  }
+  return null;
+}
+
+/** A restore whose delivery this browser sent: settle it from its receipt (the page may have closed meanwhile). */
+async function settleRestore(a) {
+  if (a.lockKind !== 'restoring' || !a.restoreId) return;
+  const e = J.loadJournal().log.find((x) => x.id === a.restoreId && !x.imported);
+  if (!e || e.status !== 'submitted' || !e.txHash) return;
+  const r = await S.provider.getTransactionReceipt(e.txHash);
+  if (!r) return;
+  if (r.status === 1) { await confirmed(e, r); return; }
+  let mine = null;
+  let note = 'reverted on-chain';
+  try { mine = await landedWithMyTag(e, r.blockNumber); } catch (err) { // fail closed: restore again (65 keys more)
+    note = `reverted on-chain; whether a copy of it landed could not be checked (${explain(err)})`;
+  }
+  if (mine?.status === 1) { await confirmed(e, mine); return; }
+  await J.updateEntry(e.id, { status: 'reverted', note });
+  await failRestore(a, 'the restoring action reverted on-chain (another action used the nonce first)');
+}
+
+/** Settle a pending restore without signing anything: confirmed, still waiting, or not included (then restore again). */
+async function checkRestore() {
+  requireConnected();
+  let a = requireAttached();
+  if (a.lockKind !== 'restoring') return { state: a.locked ? 'locked' : 'unlocked' };
+  await settleRestore(a);
+  a = currentAccount();
+  if (a.lockKind !== 'restoring') return { state: a.locked ? 'locked' : 'unlocked' };
+  const e = J.loadJournal().log.find((x) => x.id === a.restoreId);
+  if (e?.txHash && ((await S.provider.getTransactionReceipt(e.txHash))?.status === 1 || (await S.provider.getTransaction(e.txHash)))) {
+    return { state: 'waiting' }; // not mined yet, or mined and not readable from this node yet
+  }
+  await failRestore(a, 'the restoring action was not included');
+  return { state: 'locked' };
+}
+
+/** Own deliveries still 'submitted' (the page closed, or the node gave no answer): settle them from their receipts. */
+async function settleSubmitted(a) {
+  const open = J.loadJournal().log.filter((e) => e.accountId === a.id && !e.imported && !e.anchor && e.status === 'submitted' && e.txHash);
+  for (const e of open) {
+    const r = await S.provider.getTransactionReceipt(e.txHash).catch(() => null);
+    if (!r) continue;
+    if (r.status === 1) await confirmed(e, r);
+    else await J.updateEntry(e.id, { status: 'reverted', note: 'reverted on-chain' });
+  }
+}
+
+/** A delivery of this browser was confirmed: record it; a rotation moves the epoch; a restore unlocks the account. */
+async function confirmed(entry, r) {
+  const cur = J.loadJournal().log.find((x) => x.id === entry.id);
+  if (cur?.anchor) {
+    // only a transaction with this browser's tag counts: a twin's identical restoring action does not unlock this one
+    const tx = await S.provider.getTransaction(r.hash);
+    if (!tx) throw new Error('the restoring transaction is not readable from this node yet: press Refresh in a minute');
+    if (cur.imported || !cur.tag || !String(tx.data).toLowerCase().endsWith(cur.tag.slice(2).toLowerCase())) {
+      await J.updateEntry(entry.id, { status: 'superseded', note: 'the restoring action landed without this browser\'s mark' });
+      await failRestore(J.loadJournal().accounts[cur.accountId], 'the restoring action landed without this browser\'s mark '
+        + '(another browser delivered it first, or the wallet wraps transactions: restoring needs an ordinary wallet account)');
+      return cur;
+    }
+  }
+  const e = await J.updateEntry(entry.id, { status: 'confirmed', gasUsed: String(r.gasUsed), block: r.blockNumber, txHash: r.hash });
+  if (e.kind === enc.KIND.ROTATE) {
+    await J.withJournal((j) => { j.accounts[e.accountId].currentEpoch = Math.max(j.accounts[e.accountId].currentEpoch || 0, e.epoch + 1); });
+    log(`Rotation confirmed: now using key epoch ${e.epoch + 1}.`);
+  }
+  if (e.anchor) {
+    await J.withJournal((j) => {
+      const acct = j.accounts[e.accountId];
+      if (acct.lockKind === 'restoring' && acct.restoreId === e.id) {
+        [acct.locked, acct.lockKind] = [null, null];
+        delete acct.restorePending;
+      }
+    });
+    log(`Restored from the chain: the restoring action with key #${e.leaf} is confirmed. Signing is available again.`);
+  }
+  return e;
 }
 $('btnMint').onclick = () => guard('Mint', mintCurrent);
 
-async function attach(address) {
+/**
+ * Attach a deployed account to the selected journal record. It must be this seed's account (M-01). It is locked when
+ * this browser did not create it and never used it, when the chain is at a key epoch this browser did not rotate to,
+ * or when the chain shows keys at or past this browser's next key as used: another device may hold signatures this
+ * journal does not know (A-01). Restoring from the chain unlocks it.
+ */
+async function attach(address, { createdHere = false, askStandalone = false } = {}) {
   requireConnected();
   requireSeed();
   const a = currentAccount();
   if (!a) throw new Error('generate (or select) the matching local account first');
   address = E.getAddress(address);
   if ((await S.provider.getCode(address)) === '0x') throw new Error('no contract at that address');
+  if (a.address && E.getAddress(a.address) !== address && (await checkBinding(a)).ok) {
+    throw new Error(`account #${a.accountIndex} already has an account (${a.address}): one key tree serves one account only`);
+  }
+  const pk0 = (await getTree(S.chainId, a.accountIndex, 0, $('treeProgress'))).publicKey;
+  const clone = factoryAddress() && E.getAddress(await factoryContract().predictAddress(pk0)) === address;
+  if (!clone && factoryAddress() && (await factoryContract().isMinted(pk0))) {
+    throw new Error(`account #${a.accountIndex} of this key already has a factory account: a second account with the same one-time keys is refused`);
+  }
+  if (!clone && !isRecordedStandalone(address) && askStandalone) {
+    const verifier = await accountContract(address).verifier().catch(() => '?');
+    if (!confirm(`${address} is not the factory account of this key. Attach it only if YOU deployed it from this seed.
+
+`
+      + `Anyone can deploy the account code with your public key and a verifier of their choice (this one uses ${verifier}). `
+      + 'Funds sent to such an account may be lost. Did you deploy it yourself?')) return;
+    recordStandalone(address);
+  }
+  const bind = await checkBinding({ ...a, address });
+  if (!bind.ok) throw new Error(`refusing to attach ${address}: ${bind.why}`);
   const c = accountContract(address);
-  const [pk, epoch, nonce] = await Promise.all([c.publicKey(), c.epoch(), c.nonce()]);
+  const [pk, epoch] = await Promise.all([c.publicKey(), c.epoch()]);
   const ep = Number(epoch);
   const tree = await getTree(S.chainId, a.accountIndex, ep, $('treeProgress'));
   if (pk.toLowerCase() !== tree.publicKey.toLowerCase()) {
     throw new Error(`this contract is not controlled by your seed's account #${a.accountIndex} (epoch ${ep})`);
   }
+  const { used } = await usedLeaves(address, ep);
+  const rotatedHere = ep > (a.currentEpoch || 0) && (await ownRotation({ ...a, address }, ep));
+  let reason = null;
   await J.withJournal((j) => {
     const acc = j.accounts[a.id];
     acc.address = address;
-    acc.trees[ep] ??= { I: E.hexlify(tree.I), publicKey: tree.publicKey, nextLeaf: 0 };
-    acc.currentEpoch = Math.max(acc.currentEpoch, ep);
-    const known = j.log.some((e) => e.accountId === a.id);
-    if ((nonce > 0n || ep > 0) && !known) {
-      acc.locked = 'the account has on-chain activity that this browser\'s journal does not know about. Import your latest journal (Manage tab).';
+    acc.trees[ep] = { ...(acc.trees[ep] || { nextLeaf: 0 }), I: E.hexlify(tree.I), publicKey: tree.publicKey }; // the seed's key
+    if (createdHere) acc.createdHere = true; // created by this browser: attaching it again later is not a stranger's
+    const known = acc.createdHere || j.log.some((e) => e.accountId === a.id && !e.imported);
+    if (ep !== (acc.currentEpoch || 0)) {
+      if (rotatedHere) acc.currentEpoch = ep;
+      else reason = `the account is at key epoch ${ep} on chain, a rotation this browser did not make. ${LOCK_TEXT}`;
     }
+    if (!reason && !createdHere && !known) {
+      reason = `this account was created by another browser or device, which may hold signatures this browser does not know. ${LOCK_TEXT}`;
+    }
+    if (!reason && used.some((l) => l >= acc.trees[ep].nextLeaf)) {
+      reason = `the chain shows one-time keys of this account used past this browser's journal. ${LOCK_TEXT}`;
+    }
+    if (reason && !acc.locked) [acc.locked, acc.lockKind] = [reason, 'unknown-activity'];
   });
-  log(`Attached QRAC.me account ${address}`);
+  log(`Attached QRAC.me account ${address}${reason ? ` (locked: ${reason})` : ''}`);
   renderAccountSelect();
   await refresh();
 }
-$('btnAttach').onclick = () => guard('Attach', () => attach($('attachAddr').value.trim()));
+$('btnAttach').onclick = () => guard('Attach', () => attach($('attachAddr').value.trim(), { askStandalone: true }));
 
 async function refresh() {
-  const a = currentAccount();
+  let a = currentAccount();
   if (!S.provider || !a) {
     $('acctInfo').innerHTML = '<dt>Account</dt><dd class="muted">none selected</dd>';
+    $('btnRestore').classList.add('hidden');
     return;
   }
+  $('btnRestore').classList.add('hidden');
   if (!a.address) {
-    $('acctInfo').innerHTML = `<dt>Account</dt><dd>#${a.accountIndex} · key tree ready, not deployed yet</dd>`;
+    $('acctInfo').innerHTML = `<dt>Account</dt><dd>#${Number(a.accountIndex)} · key tree ready, not deployed yet</dd>`;
     return;
   }
+  // M-01: an address the seed's key does not control is never shown as the user's account
+  let bind;
+  try {
+    bind = S.bip39Seed ? await checkBinding(a) : { ok: false, why: 'load the 24-word seed to check this account', unknown: true };
+  } catch (e) {
+    bind = { ok: false, why: `could not check this account right now (${explain(e)}): press Refresh`, unknown: true };
+  }
+  if (!bind.ok) {
+    const pill = bind.unknown ? '<span class="pill warn">not checked</span>' : '<span class="pill bad">not your account</span>';
+    $('acctInfo').innerHTML = `<dt>Account</dt><dd>#${Number(a.accountIndex)} · ${pill} ${esc(bind.why)}</dd>`;
+    $('predictedAddr').textContent = '';
+    $('tokenTable').innerHTML = '';
+    return;
+  }
+  if (a.locked && !a.lockKind) { // locked by the previous version, whose way out (importing a journal) no longer unlocks
+    await J.withJournal((j) => {
+      const acct = j.accounts[a.id];
+      if (acct.locked && !acct.lockKind) {
+        acct.locked = `this browser saw activity of this account it did not know about. ${LOCK_TEXT}`;
+        acct.lockKind = 'unknown-activity';
+      }
+    });
+    a = currentAccount();
+  }
+  await settleRestore(a).catch((e) => log(`Restore check: ${explain(e)}`));
+  await settleSubmitted(a).catch((e) => log(`Pending actions check: ${explain(e)}`));
   const c = accountContract(a.address);
   const [bal, epoch, nonce, verifier, pk] = await Promise.all([
     S.provider.getBalance(a.address), c.epoch(), c.nonce(), c.verifier(), c.publicKey(),
   ]);
   const ep = Number(epoch);
-  // adopt a rotation that landed on-chain
-  if (ep > a.currentEpoch && a.trees[ep] && a.trees[ep].publicKey.toLowerCase() === pk.toLowerCase()) {
-    await J.withJournal((j) => { j.accounts[a.id].currentEpoch = ep; });
-    a.currentEpoch = ep;
+  if (ep !== (currentAccount().currentEpoch || 0)) {
+    // only a rotation this browser signed, and the one that landed, is adopted (A-01); any other means another device
+    if (ep > (currentAccount().currentEpoch || 0) && (await ownRotation(a, ep)) && currentAccount().trees[ep]) {
+      await J.withJournal((j) => { j.accounts[a.id].currentEpoch = ep; });
+    } else {
+      await lockAccount(a, `the account is at key epoch ${ep} on chain, a rotation this browser did not make. ${LOCK_TEXT}`);
+    }
   }
+  if (ep === (currentAccount().currentEpoch || 0)) {
+    const { used } = await usedLeaves(a.address, ep);
+    const next = J.loadJournal().accounts[a.id].trees[ep]?.nextLeaf ?? 0;
+    const ahead = used.filter((l) => l >= next);
+    if (ahead.length) await lockAccount(a, `the chain shows one-time key #${ahead[0]} used, past this browser's journal (another browser or device). ${LOCK_TEXT}`);
+  }
+  a = currentAccount();
   const t = a.trees[a.currentEpoch];
   const left = Math.max(0, CAPACITY - J.RENEWAL_RESERVE - (t?.nextLeaf || 0));
-  const pkOk = t && t.publicKey.toLowerCase() === pk.toLowerCase();
+  const seedPk = (await getTree(S.chainId, a.accountIndex, ep, $('treeProgress'))).publicKey; // the seed's, not the journal's
+  const pkOk = seedPk.toLowerCase() === pk.toLowerCase();
   $('acctInfo').innerHTML = `
-    <dt>Account address</dt><dd>${addrLink(a.address)}</dd>
+    <dt>Account address</dt><dd>${addrLink(a.address)} <span class="small muted">(${esc(bind.how)} of your key)</span></dd>
     <dt>Balance</dt><dd>${E.formatEther(bal)} ETH</dd>
     <dt>Key epoch (on-chain)</dt><dd>${ep}${ep !== a.currentEpoch ? ' <span class="pill bad">differs from local journal</span>' : ''}</dd>
     <dt>Action nonce</dt><dd>${nonce}</dd>
-    <dt>One-time keys left</dt><dd>${left} for actions + ${J.RENEWAL_RESERVE} reserved for rotation (next key #${t?.nextLeaf ?? '?'})</dd>
-    <dt>Public key matches seed</dt><dd>${pkOk ? '<span class="pill ok">yes</span>' : '<span class="pill bad">NO</span>'}</dd>
+    <dt>One-time keys left</dt><dd>${left} for actions + ${J.RENEWAL_RESERVE} reserved for rotation (next key #${Number(t?.nextLeaf ?? NaN)})${(t?.nextLeaf ?? 0) >= 940 ? ' <span class="pill warn">rotate soon</span> past key #958 this account can no longer be restored from the chain' : ''}</dd>
+    <dt>Public key matches seed</dt><dd>${pkOk ? '<span class="pill ok">yes</span>' : '<span class="pill bad">NO</span>'} (epoch ${ep})</dd>
+    ${a.restorePending && a.lockKind !== 'restoring' ? `<dt>Restore</dt><dd><span class="pill warn">not finished</span> A restore started in this browser did not go through. Finish it here before any other device signs for this account.</dd>` : ''}
     <dt>Signing</dt><dd>${a.locked ? `<span class="pill bad">locked</span> ${esc(a.locked)}` : '<span class="pill ok">available</span>'}</dd>
     <dt>Verifier</dt><dd>${addrLink(verifier)}</dd>`;
+  $('btnRestore').classList.toggle('hidden', !a.locked);
   // step 2 showed this line before the account existed; keep it current once it is on chain
   $('predictedAddr').innerHTML = `${addrLink(a.address)} <span class="pill ok">on chain</span>
     <span class="small muted">· balance ${E.formatEther(bal)} ETH</span>`;
   await renderTokens(a);
 }
 $('btnRefresh').onclick = () => guard('Refresh', refresh);
+$('btnRestore').onclick = () => guard('Restore', async () => {
+  if (!confirm(RESTORE_CONFIRM)) return;
+  const r = await restoreFromChain();
+  log(r.ok ? `Restored: one-time key #${r.leaf ?? '?'} signed the restoring action.` : 'Restore sent: not confirmed yet.');
+});
 async function fundCurrent(amount) {
+  requireSeed();
   const a = requireAttached();
+  const bind = await checkBinding(a);
+  if (!bind.ok) throw new Error(`not funding ${a.address}: ${bind.why}`);
   const tx = await S.signer.sendTransaction({ to: a.address, value: E.parseEther(amount || '0') });
   log(`Funding tx ${tx.hash}`);
   await tx.wait();
@@ -642,7 +1093,7 @@ async function buildHeader(kind) {
   if (a.locked) throw new Error('signing is locked: ' + a.locked);
   const c = accountContract(a.address);
   const [epoch, nonce] = await Promise.all([c.epoch(), c.nonce()]);
-  if (Number(epoch) !== a.currentEpoch) throw new Error(`on-chain epoch ${epoch} differs from the local journal (${a.currentEpoch}); import your latest journal`);
+  if (Number(epoch) !== a.currentEpoch) throw new Error(`on-chain epoch ${epoch} differs from the local journal (${a.currentEpoch}); restore the account from the chain`);
   const policy = $('submitPolicy').value;
   let allowedSubmitter = E.ZeroAddress;
   if (policy === 'connected') allowedSubmitter = S.submitter;
@@ -660,11 +1111,13 @@ async function prepare(kind, payload, summary, calls = []) {
   const remote = await c.authorizationMessage(enc.headerTuple(header), candidate, payload);
   if (local.toLowerCase() !== remote.toLowerCase()) throw new Error('local encoding differs from the contract: refusing to sign');
   const sims = [];
+  let simError = null;
   for (const call of calls) {
     try {
       await S.provider.call({ from: a.address, to: call.target, value: call.value, data: call.data });
       sims.push('<span class="pill ok">simulated OK</span>');
     } catch (e) {
+      simError ??= explain(e);
       sims.push(`<span class="pill warn">simulation reverted: ${esc(explain(e))}</span>`);
     }
   }
@@ -685,6 +1138,7 @@ async function prepare(kind, payload, summary, calls = []) {
   $('signedPanel').classList.add('hidden');
   showTab('compose');
   $('reviewPanel').scrollIntoView({ behavior: 'smooth' });
+  return { simOk: !simError, simError };
 }
 
 $('btnReview').onclick = () => guard('Review', async () => {
@@ -702,23 +1156,31 @@ async function signPending() {
   const p = S.pending;
   if (!p) throw new Error('nothing to sign');
   const a = J.loadJournal().accounts[p.accountId];
+  if (a.locked) throw new Error('signing is locked for this account: ' + a.locked);
   const epoch = p.header.epoch;
-  // 0) the tree must be this account's: same public key (another seed may be loaded now)
+  // 0) the tree must be this account's: same public key (another seed may be loaded now), and the account the seed's
   const tree0 = await getTree(S.chainId, a.accountIndex, epoch, $('treeProgress'));
   if (tree0.publicKey.toLowerCase() !== String(a.trees?.[epoch]?.publicKey || '').toLowerCase()) {
     throw new Error('this account belongs to another 24-word key than the one loaded: load that key to sign for it');
   }
-  // 1) reserve and persist the leaf BEFORE signing
+  const bind = await checkBinding(a);
+  if (!bind.ok) throw new Error(bind.why);
+  // 1) never sign past what the chain allows (A-01): checked before reserving, so a refusal burns no key
+  const leaf = a.trees[epoch].nextLeaf;
+  await checkAhead(a, epoch, leaf);
+  // 2) reserve and persist the leaf BEFORE signing
   const entry = await J.reserveLeaf(a.id, epoch, p.kind, CAPACITY, {
     chainId: S.chainId, account: p.account, nonce: p.header.nonce, header: jsonable(p.header),
     payload: p.payload, summary: p.summary,
   });
   try {
+    if (entry.leaf !== leaf) throw new Error('another tab signed for this account meanwhile: review again');
     const message = enc.authorizationMessage(S.chainId, p.account, p.header, entry.leaf, p.payload);
     // 2) on-chain guard: never sign with a leaf the contract already saw
     if (await accountContract(p.account).isLeafUsed(epoch, entry.leaf)) {
       await J.updateEntry(entry.id, { status: 'burned', note: 'leaf already used on-chain (journal was behind)' });
-      throw new Error(`one-time key #${entry.leaf} was already used on-chain: your journal is out of date. Import the latest journal.`);
+      await lockAccount(a, `one-time key #${entry.leaf} was used on chain by another browser or device. ${LOCK_TEXT}`);
+      throw new Error(`one-time key #${entry.leaf} was already used on-chain: this journal is behind the chain. Restore the account from the chain.`);
     }
     // 3) sign and self-verify
     const tree = await getTree(S.chainId, a.accountIndex, epoch);
@@ -766,28 +1228,50 @@ async function submitAuthorization({ account, header, payload, signature }, entr
   const c = accountContract(account, S.signer);
   const args = [enc.headerTuple(header), payload, signature];
   await c.submit.staticCall(...args); // fail early with a decoded reason, without spending gas
-  const tx = await c.submit(...args);
+  // a restoring action carries this browser's tag after the ABI data (the contract ignores trailing bytes): a twin
+  // browser's identical action then has other bytes, even sent from the same wallet
+  const tag = entryId ? J.loadJournal().log.find((x) => x.id === entryId && x.anchor && !x.imported)?.tag : null;
+  const tx = tag
+    ? await S.signer.sendTransaction({ to: account, data: c.interface.encodeFunctionData('submit', args) + tag.slice(2) })
+    : await c.submit(...args);
   log(`Submitted by ${S.submitter}: tx ${tx.hash}`);
   if (entryId) await J.updateEntry(entryId, { status: 'submitted', txHash: tx.hash, submitter: S.submitter });
+  let r;
   try {
-    const r = await tx.wait();
-    log(`Confirmed in block ${r.blockNumber}, gas used ${r.gasUsed}.`);
-    if (entryId) {
-      const e = await J.updateEntry(entryId, { status: 'confirmed', gasUsed: r.gasUsed.toString(), block: r.blockNumber });
-      if (e.kind === enc.KIND.ROTATE) {
-        await J.withJournal((j) => { j.accounts[e.accountId].currentEpoch = e.epoch + 1; });
-        log(`Rotation confirmed: now using key epoch ${e.epoch + 1}.`);
+    r = await tx.wait();
+  } catch (e) {
+    // the wallet sped it up: the same transaction with a higher fee counts as this one (finding B-04)
+    if (e?.code === 'TRANSACTION_REPLACED' && e.reason === 'repriced' && e.receipt?.status === 1) {
+      r = e.receipt;
+    } else if (!(e?.code === 'CALL_EXCEPTION' || e?.code === 'TRANSACTION_REPLACED' || e?.receipt)) {
+      // no verdict (a node or network error): it may still land; Refresh settles it from its receipt
+      if (entryId) await J.updateEntry(entryId, { note: `no receipt yet: ${explain(e)}` });
+      throw new Error(`no receipt yet (${explain(e)}): press Refresh in a minute (it settles from the chain)`);
+    } else {
+      // A mined revert carries no reason; re-simulate now to explain it (e.g. another action used the nonce first).
+      let why = e?.code === 'TRANSACTION_REPLACED' ? `replaced in the wallet (${e.reason})` : explain(e);
+      try { await c.submit.staticCall(...args); } catch (e2) { why = `did not go through; re-simulating now gives ${explain(e2)}`; }
+      if (entryId) {
+        const ent = J.loadJournal().log.find((x) => x.id === entryId);
+        const mine = ent?.anchor ? await landedWithMyTag(ent, e?.receipt?.blockNumber ?? (await S.provider.getBlockNumber())) : null;
+        if (mine?.status === 1) {
+          r = mine; // someone delivered this browser's own restoring transaction first
+        } else {
+          await J.updateEntry(entryId, { status: 'reverted', note: why });
+          if (ent?.anchor) await failRestore(J.loadJournal().accounts[ent.accountId], 'the restoring action did not go through');
+          await refresh().catch(() => {});
+          throw new Error(why);
+        }
+      } else {
+        await refresh().catch(() => {});
+        throw new Error(why);
       }
     }
-  } catch (e) {
-    // A mined revert carries no reason; re-simulate now to explain it (e.g. another action used the nonce first).
-    let why = explain(e);
-    try { await c.submit.staticCall(...args); } catch (e2) { why = `reverted on-chain; re-simulating now gives ${explain(e2)}`; }
-    if (entryId) await J.updateEntry(entryId, { status: 'reverted', note: why });
-    await refresh();
-    throw new Error(why);
+    if (entryId && r.hash !== tx.hash) await J.updateEntry(entryId, { txHash: r.hash });
   }
-  await refresh();
+  log(`Confirmed in block ${r.blockNumber}, gas used ${r.gasUsed}.`);
+  if (entryId) await confirmed({ id: entryId }, r);
+  await refresh().catch((e) => log(`Refresh after the delivery failed: ${explain(e)}`));
 }
 
 $('btnSubmit').onclick = () => guard('Submit', async () => {
@@ -810,7 +1294,7 @@ $('btnSubmitImported').onclick = () => guard('Submit pasted authorization', asyn
   const data = JSON.parse($('authImport').value);
   if (data.qrac !== 'authorization-v1') throw new Error('not a QRAC.me authorization');
   if (String(data.chainId) !== S.chainId) throw new Error(`authorization is for chain ${data.chainId}, connected to ${S.chainId}`);
-  const own = J.loadJournal().log.find((x) => x.account === data.account && x.signature === data.signature);
+  const own = J.loadJournal().log.find((x) => !x.imported && x.account === data.account && x.signature === data.signature);
   await submitAuthorization(data, own?.id);
 });
 
@@ -827,7 +1311,7 @@ $('btnRotate').onclick = () => guard('Rotation', async () => {
   const next = a.currentEpoch + 1;
   const tree = await getTree(S.chainId, a.accountIndex, next, $('rotProgress'));
   await J.withJournal((j) => {
-    j.accounts[a.id].trees[next] ??= { I: E.hexlify(tree.I), publicKey: tree.publicKey, nextLeaf: 0 };
+    j.accounts[a.id].trees[next] = { ...(j.accounts[a.id].trees[next] || { nextLeaf: 0 }), I: E.hexlify(tree.I), publicKey: tree.publicKey };
   });
   await prepare(enc.KIND.ROTATE, enc.rotatePayload(tree.publicKey, next), `rotate to key epoch ${next} (new public key ${tree.publicKey.slice(0, 18)}…)`);
 });
@@ -838,9 +1322,11 @@ $('btnDownloadJournal').onclick = () => J.downloadJournal();
 $('fileJournal').onchange = (ev) => guard('Import journal', async () => {
   const f = ev.target.files[0];
   if (!f) return;
-  await J.importJournal(JSON.parse(await f.text()));
   ev.target.value = '';
-  log('Journal imported and merged (key counters only move forward).');
+  const locked = await J.importJournal(JSON.parse(await f.text()));
+  log('Journal imported and merged (key counters only move forward). Importing never unlocks an account: it shows '
+    + 'history only.' + (locked.length ? ` Locked, because the file shows activity of another device: ${locked.join(', ')}. `
+    + 'Restore them from the chain before signing here.' : ''));
   renderAccountSelect();
   await refresh();
 });
@@ -863,10 +1349,10 @@ async function renderActivity() {
   $('activityTable').innerHTML = `<tr><th>When</th><th>Key</th><th>Nonce</th><th>Action</th><th>Status</th><th>Tx</th></tr>` +
     list.map((e) => {
       let st = e.status;
-      if (st === 'signed' && nonce !== null && BigInt(e.nonce) < nonce) st = 'superseded (nonce used by another action)';
+      if (st === 'signed' && nonce !== null && /^\d+$/.test(String(e.nonce)) && BigInt(e.nonce) < nonce) st = 'superseded (nonce used by another action)';
       const cls = { confirmed: 'ok', reverted: 'bad', aborted: 'bad', burned: 'bad' }[e.status] || 'warn';
-      return `<tr><td class="small">${new Date(e.createdAt).toLocaleString()}</td><td>#${e.leaf} (ep ${e.epoch})</td>
-        <td>${e.nonce}</td><td>${enc.KIND_NAME[e.kind] || e.kind}: ${esc(e.summary || '')}</td>
+      return `<tr><td class="small">${esc(new Date(e.createdAt).toLocaleString())}</td><td>#${Number(e.leaf)} (ep ${Number(e.epoch)})</td>
+        <td>${esc(e.nonce ?? '')}</td><td>${enc.KIND_NAME[e.kind] || esc(e.kind)}: ${esc(e.summary || '')}</td>
         <td><span class="pill ${cls}">${esc(st)}</span>${e.note ? `<div class="small muted">${esc(e.note)}</div>` : ''}</td>
         <td>${e.txHash ? txLink(e.txHash) : ''}</td></tr>`;
     }).join('');
@@ -906,9 +1392,11 @@ async function renderActivity() {
       let balance = null;
       if (S.provider && a?.address) balance = await S.provider.getBalance(a.address).catch(() => null);
       const t = a?.trees?.[a.currentEpoch];
+      let bound = null;
+      if (S.provider && S.chainId && S.bip39Seed && a?.address) bound = await checkBinding(a).catch(() => null); // a node error is not a verdict
       return {
         hasSeed: !!S.bip39Seed, connected: !!(S.provider && S.chainId), chainId: S.chainId, submitter: S.submitter,
-        hasWallet: !!window.ethereum, factory: factoryAddress(), account: a, accounts, balance,
+        hasWallet: !!window.ethereum, factory: factoryAddress(), account: a, accounts, balance, bound,
         keysLeft: t ? Math.max(0, CAPACITY - J.RENEWAL_RESERVE - t.nextLeaf) : null,
         log: j.log.filter((e) => a && e.accountId === a.id).slice().reverse(),
       };
@@ -925,13 +1413,21 @@ async function renderActivity() {
     },
     selectAccount: async (id) => { S.current = id; renderAccountSelect(); await refresh(); },
     genTree, mintCurrent, fundCurrent, refresh, explain,
+    restore: (onStep) => restoreFromChain(onStep),
+    checkRestore,
+    restoreConfirmText: RESTORE_CONFIRM,
     /** Send ETH from the current account: review (encoding checked against the contract), sign, submit. */
     sendEth: async (to, amountEth, onStep = () => {}) => {
       const target = E.getAddress(to);
       const value = E.parseEther(String(amountEth));
       const call = { target, value, data: '0x', checkReturn: false, label: `Send ${E.formatEther(value)} ETH to ${target}` };
       onStep('review');
-      await prepare(enc.KIND.EXECUTE, enc.executePayload([call]), call.label, [call]);
+      // B-03: a transfer that cannot work is refused before a one-time key is spent on it
+      const from = requireAttached();
+      const bal = await S.provider.getBalance(from.address);
+      if (bal < value) throw new Error(`the account holds ${E.formatEther(bal)} ETH, less than ${E.formatEther(value)}: nothing was signed`);
+      const review = await prepare(enc.KIND.EXECUTE, enc.executePayload([call]), call.label, [call]);
+      if (!review.simOk) throw new Error(`this transfer would fail (${review.simError}): nothing was signed`);
       onStep('sign');
       const entry = await signPending();
       S.pending = null;

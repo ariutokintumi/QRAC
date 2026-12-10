@@ -4,6 +4,7 @@ import { loadWordlist, entropyToMnemonic, mnemonicToEntropy, mnemonicToSeed } fr
 import { deriveTree } from './derive.js';
 import { executePayload, rotatePayload, authorizationMessage } from './encoding.js';
 import { hexlify, getBytes } from './eth.js';
+import { mergeJournal, validateJournal, IMPORT_LOCK } from './journal.js';
 
 const rows = document.getElementById('rows');
 const summary = document.getElementById('summary');
@@ -169,6 +170,51 @@ async function run() {
       && dz.nonceKeys.every((k) => F.frameNonceKey(k.epoch, k.leaf).toString() === k.key)
       && F.nonceSlot(dz.nonceSlot.sender, BigInt(dz.nonceSlot.key)) === dz.nonceSlot.slot
       && F.FRAME_DOMAIN === dz.frameDomain && F.VALIDATE_SELECTOR === dz.validateSelector);
+
+  // Journal import rules (in memory: this browser's own journal is not touched)
+  const pkA = '0x0000000600000003' + 'aa'.repeat(16) + 'bb'.repeat(32);
+  const pkB = '0x0000000600000003' + 'cc'.repeat(16) + 'dd'.repeat(32);
+  const acct = (n, pk, nextLeaf, extra = {}) => ({ id: `11155111:${n}`, chainId: '11155111', accountIndex: n, address: null,
+    currentEpoch: 0, trees: { 0: { I: '0x' + pk.slice(18, 50), publicKey: pk, nextLeaf } }, locked: null, ...extra });
+  const entry = (n, leaf, status = 'confirmed') => ({ id: `11155111:${n}:0:${leaf}`, accountId: `11155111:${n}`, epoch: 0, leaf,
+    kind: 1, status, nonce: String(leaf), createdAt: '2026-12-10T00:00:00Z' });
+  const mine = () => ({ version: 1, accounts: { '11155111:0': acct(0, pkA, 2, { address: '0x' + '11'.repeat(20) }) },
+    log: [entry(0, 0), entry(0, 1)] });
+  const refuses = (data) => { try { validateJournal(data); return false; } catch { return true; } };
+  const vOk = refuses({ version: 1, accounts: { x: acct(0, pkA, 0) }, log: [] })
+    && refuses({ ...mine(), log: [{ ...entry(0, 2), nonce: '<b>2</b>' }] })
+    && refuses({ ...mine(), log: [entry(0, 2), entry(0, 2)] })
+    && refuses({ ...mine(), log: [{ ...entry(0, 2), id: 'x1' }] })
+    && refuses({ ...mine(), accounts: { '11155111:4294967298': acct(4294967298, pkA, 0) } })
+    && refuses({ ...mine(), log: [{ ...entry(0, 2), txHash: 'javascript:alert(1)' }] })
+    && refuses({ ...mine(), log: [entry(5, 0)] }) // an entry whose account the file does not list
+    && !refuses({ ...mine(), log: [{ ...entry(0, 2), status: 'not mined', nonce: 'n/a' }] }) // legacy page wording
+    && !refuses(mine());
+  report('Journal import refuses malformed files (ids, numbers, hashes, HTML)', vOk);
+  let jOk = true;
+  const own = mine();
+  jOk &&= mergeJournal(own, mine()).length === 0 && !own.accounts['11155111:0'].locked; // its own backup: nothing new
+  const stale = mine();
+  stale.accounts['11155111:0'].locked = 'activity this browser does not know';
+  const newer = mine();
+  newer.accounts['11155111:0'].trees[0].nextLeaf = 3;
+  newer.log.push(entry(0, 2, 'signed'));
+  mergeJournal(stale, newer); // a file that knows more never lifts a lock
+  jOk &&= stale.accounts['11155111:0'].locked === IMPORT_LOCK && stale.accounts['11155111:0'].trees[0].nextLeaf === 3;
+  const active = mine();
+  jOk &&= mergeJournal(active, newer).join() === '11155111:0' && active.accounts['11155111:0'].lockKind === 'unknown-activity';
+  const fresh = { version: 1, accounts: {}, log: [] };
+  mergeJournal(fresh, mine()); // another device's account, new to this browser
+  jOk &&= fresh.accounts['11155111:0'].locked === IMPORT_LOCK && fresh.log.every((e) => e.imported === true);
+  const bare = { version: 1, accounts: { '11155111:0': acct(0, pkA, 0) }, log: [] }; // a key tree, no address yet
+  mergeJournal(bare, { version: 1, accounts: { '11155111:0': acct(0, pkA, 0, { address: '0x' + '11'.repeat(20) }) }, log: [] });
+  jOk &&= bare.accounts['11155111:0'].lockKind === 'unknown-activity'; // the other device deployed it: it may have signed
+  let other = false;
+  try { mergeJournal(mine(), { version: 1, accounts: { '11155111:0': acct(0, pkB, 5) }, log: [] }); } catch { other = true; }
+  let moved = false;
+  try { mergeJournal(mine(), { version: 1, accounts: { '11155111:0': acct(0, pkA, 2, { address: '0x' + '22'.repeat(20) }) }, log: [] }); } catch { moved = true; }
+  report('Journal import never unlocks, and locks on activity of another device', jOk && other && moved,
+    'own backup, newer file, new account, another key, another address');
 
   summary.textContent = failed === 0 ? `All ${passed} checks passed` : `${failed} of ${passed + failed} checks FAILED`;
   summary.className = 'pill ' + (failed === 0 ? 'ok' : 'bad');

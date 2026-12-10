@@ -8,6 +8,12 @@
 // one-time key is never shared between accounts. Mirrors tools/qrac/derive.py.
 
 function ctxBytes(label, chainId, accountIndex, epoch) {
+  // DataView would silently wrap out-of-range values (account 2^32 + 2 would get the tree of account 2)
+  const id = BigInt(chainId);
+  if (id < 0n || id >= 2n ** 64n) throw new Error('chain id out of range');
+  for (const [name, v] of [['account number', accountIndex], ['key epoch', epoch]]) {
+    if (!Number.isSafeInteger(v) || v < 0 || v > 0xffffffff) throw new Error(`${name} must be a whole number from 0 to 4294967295`);
+  }
   const tag = new TextEncoder().encode('QRAC/v1/' + label);
   const out = new Uint8Array(tag.length + 1 + 16);
   out.set(tag, 0);

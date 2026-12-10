@@ -83,50 +83,142 @@ export async function updateEntry(id, patch) {
   });
 }
 
+// An imported journal is a snapshot of another browser or device (or an old backup of this one). Nothing can tell
+// whether it is that device's latest state: after the export, that device may have signed with keys the file does not
+// show. So importing never lifts a lock, and a file that shows activity this browser does not know locks the account.
+// Only restoring from the chain unlocks it: it skips past every key another device could have signed.
+export const IMPORT_LOCK = 'the imported journal shows activity of another browser or device, which may have signed '
+  + 'more after the file was saved. Restore the account from the chain before signing here.';
+
+const U32 = 0xffffffff;
+const isUint = (n, max) => Number.isSafeInteger(n) && n >= 0 && n <= max;
+const isHex = (s, bytes) => typeof s === 'string' && new RegExp(`^0x[0-9a-fA-F]{${bytes * 2}}$`).test(s);
+
+/** Shape checks of an imported journal. The whole file is refused when anything does not fit: it may come from anywhere. */
+export function validateJournal(data) {
+  if (!data || typeof data !== 'object' || data.version !== 1 || !data.accounts || typeof data.accounts !== 'object'
+    || Array.isArray(data.accounts)) {
+    throw new Error('not a QRAC journal (version 1)');
+  }
+  const bad = (what) => { throw new Error(`malformed journal: ${String(what).slice(0, 80)}`); };
+  for (const [id, a] of Object.entries(data.accounts)) {
+    if (!a || typeof a !== 'object') bad(`account ${id}`);
+    if (!/^\d{1,20}$/.test(String(a.chainId)) || !isUint(a.accountIndex, U32) || a.id !== id
+      || id !== `${a.chainId}:${a.accountIndex}`) bad(`account ${id}: its id must be chain:number`);
+    if (a.address != null && !isHex(a.address, 20)) bad(`account ${id}: address`);
+    if (a.currentEpoch != null && !isUint(a.currentEpoch, U32)) bad(`account ${id}: key epoch`);
+    if (!a.trees || typeof a.trees !== 'object' || !a.trees[0]) bad(`account ${id}: key trees`);
+    for (const [ep, t] of Object.entries(a.trees)) {
+      if (!/^\d{1,10}$/.test(ep) || !isUint(Number(ep), U32) || !t || typeof t !== 'object') bad(`account ${id}: key tree ${ep}`);
+      if (!isUint(t.nextLeaf, 1024)) bad(`account ${id}: key counter of epoch ${ep}`); // a tree has 1,024 keys
+      if (!isHex(t.publicKey, 56)) bad(`account ${id}: public key of epoch ${ep}`);
+      if (t.I != null && !isHex(t.I, 16)) bad(`account ${id}: key identifier of epoch ${ep}`);
+    }
+    if (a.locked != null && typeof a.locked !== 'string') bad(`account ${id}: lock`);
+  }
+  if (data.log != null && !Array.isArray(data.log)) bad('log');
+  const ids = new Set();
+  for (const e of data.log || []) {
+    if (!e || typeof e !== 'object' || typeof e.accountId !== 'string' || !/^\d{1,20}:\d{1,10}$/.test(e.accountId)) bad('log entry');
+    if (!data.accounts[e.accountId]) bad(`log entry ${e.id}: its account is not in the file`);
+    if (!isUint(e.epoch, U32) || !isUint(e.leaf, 1023) || e.id !== `${e.accountId}:${e.epoch}:${e.leaf}` || ids.has(e.id)) {
+      bad(`log entry ${e.id}: its id must be account:epoch:key, once`);
+    }
+    ids.add(e.id);
+    if (![1, 2, 3].includes(e.kind)) bad(`log entry ${e.id}: kind`);
+    // short plain words only (the legacy frame page wrote 'not mined' and nonce 'n/a'); pages escape them anyway
+    if (typeof e.status !== 'string' || !/^[a-z][a-z -]{0,23}$/.test(e.status)) bad(`log entry ${e.id}: status`);
+    if (e.txHash != null && !isHex(e.txHash, 32)) bad(`log entry ${e.id}: transaction hash`);
+    if (e.nonce != null && !/^[\w./:-]{1,40}$/.test(String(e.nonce))) bad(`log entry ${e.id}: nonce`);
+    if (e.createdAt != null && Number.isNaN(Date.parse(e.createdAt))) bad(`log entry ${e.id}: date`);
+    for (const k of ['summary', 'note', 'message', 'signature', 'payload', 'raw']) {
+      if (e[k] != null && typeof e[k] !== 'string') bad(`log entry ${e.id}: ${k}`);
+    }
+  }
+}
+
 /**
- * Merge an imported journal: union of entries, nextLeaf = max(local, imported). Never moves backwards. An account of
- * another key (another public key for the same chain and number) is refused, and a lock is lifted only when the file
- * knows more than this browser (a higher nextLeaf or entries this browser did not have).
+ * Merge an imported journal into `j` (in memory; no storage). Union of entries; key counters only move forward. An
+ * account of another key (another public key or address for the same chain and number) refuses the whole file. Locks
+ * are never lifted; an account the file shows activity for that this browser did not know is locked (see IMPORT_LOCK).
+ * Returns the ids of the accounts this import locked.
  */
-export async function importJournal(data) {
-  if (!data || data.version !== 1 || !data.accounts) throw new Error('not a QRAC journal (version 1)');
-  return withJournal((j) => {
-    const known = new Set(j.log.map((e) => e.id));
-    for (const [id, inc] of Object.entries(data.accounts)) {
-      const cur = j.accounts[id];
-      for (const t of Object.values(inc?.trees || {})) {
-        if (!Number.isInteger(t?.nextLeaf) || t.nextLeaf < 0) throw new Error(`malformed journal: account ${id}`);
-      }
-      if (!cur) {
-        j.accounts[id] = { ...inc, locked: null };
-        continue;
-      }
-      for (const [ep, t] of Object.entries(inc.trees || {})) {
-        if (!Number.isInteger(t?.nextLeaf) || t.nextLeaf < 0) throw new Error(`malformed journal: account ${id}`);
+export function mergeJournal(j, data) {
+  validateJournal(data);
+  const incoming = data.log || [];
+  const known = new Set(j.log.map((e) => e.id));
+  const locked = [];
+  const lock = (acct) => {
+    // a restore of this browser in flight stays: only its own tagged delivery can end it, and another device's
+    // activity makes that delivery fail (the nonce moves), which locks the account again
+    if (acct.lockKind === 'restoring') return;
+    if (!acct.locked) locked.push(acct.id);
+    acct.locked = IMPORT_LOCK;
+    acct.lockKind = 'unknown-activity';
+  };
+  for (const [id, inc] of Object.entries(data.accounts)) { // first every refusal, before anything changes
+    const cur = j.accounts[id];
+    if (cur) {
+      for (const [ep, t] of Object.entries(inc.trees)) {
         const mine = cur.trees?.[ep];
-        if (mine?.publicKey && t?.publicKey && mine.publicKey.toLowerCase() !== t.publicKey.toLowerCase()) {
+        if (mine?.publicKey && mine.publicKey.toLowerCase() !== t.publicKey.toLowerCase()) {
           throw new Error(`the journal's account ${id} belongs to another 24-word key: load that key first`);
         }
       }
-      const knewMore = Object.entries(inc.trees || {}).some(([ep, t]) => (cur.trees?.[ep]?.nextLeaf ?? -1) < t.nextLeaf)
-        || (data.log || []).some((e) => e.accountId === id && !known.has(e.id));
-      if (inc.address && !cur.address) cur.address = inc.address;
-      cur.currentEpoch = Math.max(cur.currentEpoch || 0, inc.currentEpoch || 0);
-      for (const [ep, t] of Object.entries(inc.trees || {})) {
-        if (!cur.trees[ep]) cur.trees[ep] = { ...t };
-        else cur.trees[ep].nextLeaf = Math.max(cur.trees[ep].nextLeaf, t.nextLeaf);
+      if (inc.address && cur.address && inc.address.toLowerCase() !== cur.address.toLowerCase()) {
+        throw new Error(`the journal's account ${id} has another address than this browser's (${cur.address}): refusing the file`);
       }
-      if (knewMore) { cur.locked = null; cur.lockKind = null; } // the file knows signatures this browser did not
     }
-    const ids = new Set(j.log.map((e) => e.id));
-    for (const e of data.log || []) if (!ids.has(e.id)) j.log.push(e);
-    // Any leaf seen in the log is burned, whatever the trees say.
-    for (const e of j.log) {
-      const t = j.accounts[e.accountId]?.trees?.[e.epoch];
-      if (t && t.nextLeaf <= e.leaf) t.nextLeaf = e.leaf + 1;
+  }
+  for (const [id, inc] of Object.entries(data.accounts)) {
+    const cur = j.accounts[id];
+    const theirs = incoming.filter((e) => e.accountId === id);
+    if (!cur) {
+      // An account with no activity in the file: the Daisugi page rebuilds its record from the seed, with its own chain
+      // checks; a Sepolia account not deployed yet has nothing to protect. Anything else is another device's account.
+      if (!theirs.length && inc.frame) continue;
+      const fresh = {
+        ...inc, trees: Object.fromEntries(Object.entries(inc.trees).map(([ep, t]) => [ep, { ...t }])),
+        currentEpoch: inc.trees[inc.currentEpoch ?? 0] ? (inc.currentEpoch ?? 0) : 0, locked: null, lockKind: null,
+      };
+      for (const k of ['createdHere', 'restoreId', 'restorePending', 'standalone']) delete fresh[k]; // another device's facts
+      j.accounts[id] = fresh;
+      if (theirs.length || inc.address) lock(fresh);
+      continue;
     }
-    return j;
-  });
+    const knewMore = Object.entries(inc.trees).some(([ep, t]) => (cur.trees?.[ep]?.nextLeaf ?? 0) < t.nextLeaf)
+      || theirs.some((e) => !known.has(e.id));
+    if (inc.address && !cur.address) { // the other device deployed or attached it: it may have signed with it
+      cur.address = inc.address;
+      lock(cur);
+    }
+    cur.trees ??= {};
+    for (const [ep, t] of Object.entries(inc.trees)) {
+      if (!cur.trees[ep]) cur.trees[ep] = { ...t };
+      else cur.trees[ep].nextLeaf = Math.max(cur.trees[ep].nextLeaf, t.nextLeaf);
+    }
+    if (knewMore) lock(cur);
+  }
+  for (const e of incoming) {
+    if (known.has(e.id)) continue;
+    // history only: never counted as this browser's own activity, never in flight or re-sent from here
+    const copy = { ...e, imported: true };
+    delete copy.tag; // a delivery mark belongs to the browser that made it
+    j.log.push(copy);
+    known.add(e.id);
+  }
+  // Any leaf seen in the log is burned, whatever the trees say.
+  for (const e of j.log) {
+    const t = j.accounts[e.accountId]?.trees?.[e.epoch];
+    if (t && Number.isInteger(e.leaf) && t.nextLeaf <= e.leaf) t.nextLeaf = e.leaf + 1;
+  }
+  return locked;
+}
+
+/** Import a journal file into this browser's journal, under the cross-tab lock. Returns the ids it locked. */
+export async function importJournal(data) {
+  validateJournal(data);
+  return withJournal((j) => mergeJournal(j, data));
 }
 
 export function exportJournalBlob() {

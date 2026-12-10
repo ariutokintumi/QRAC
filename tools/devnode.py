@@ -169,6 +169,13 @@ class DevNode:
             return hex(t.get_balance(to_checksum_address(params[0])))
         if method == "eth_getCode":
             return t.get_code(to_checksum_address(params[0]))
+        if method == "eth_getStorageAt":
+            block = params[2] if len(params) > 2 else "latest"
+            if isinstance(block, str) and block.startswith("0x"):
+                block = int(block, 16)
+            value = t.get_storage_at(to_checksum_address(params[0]), hex(int(params[1], 16)), block)
+            value = int(value, 16) if isinstance(value, str) else int.from_bytes(value, "big") if isinstance(value, bytes) else int(value)
+            return "0x" + value.to_bytes(32, "big").hex()
         if method == "eth_getTransactionCount":
             return hex(t.get_nonce(to_checksum_address(params[0])))
         if method == "eth_gasPrice":

@@ -10,7 +10,7 @@
 //    transaction's deadline and a last read of its nonce key shows it unused, no new transaction is signed. A retry
 //    re-sends the same bytes, never a new signature for the same key.
 //  - An account whose address already has code or funds when this browser first sees it is locked (read only) until
-//    the latest journal is imported: another device may hold signatures this journal does not know about.
+//    it is restored from the chain: another device may hold signatures this journal does not know about.
 //  - Success means every SENDER frame succeeded, not only the transaction status.
 import * as E from './eth.js';
 import { mnemonicToSeed, loadWordlist, generateMnemonic, mnemonicToEntropy, normalizeMnemonic } from './bip39.js';
@@ -43,11 +43,11 @@ const NO_DEADLINE = (2n ** 63n).toString();
 const SCAN_ACCOUNTS = 20;
 const BLOCKING = ['signed', 'submitted', 'rejected'];
 const LOCK_TEXT = 'this address already has on-chain activity (code or funds) that this browser\'s journal does not know about. '
-  + 'Import your latest journal, or use a new account number.';
+  + 'Restore it from the chain, or use a new account number.';
 const FUNDS_LOCK_TEXT = 'this account is not created yet, and its address received funds that this browser did not ask '
   + 'for. Another device with the same 24 words may be creating it, and may already hold a signature made with the '
-  + 'one-time key this browser would use next. Import that device\'s latest journal to continue. If you sent those '
-  + 'funds yourself, Dev mode can unlock it.';
+  + 'one-time key this browser would use next. Once that device creates it, restore it from the chain here; or use '
+  + 'a new account number. If you sent those funds yourself, Dev mode can unlock it.';
 
 const RESTORE_CONFIRM = 'Restore this account from the chain?\n\nDo it only if no other browser or device is still '
   + 'sending a transaction from it. The chain shows which one-time keys were used; those, and 64 more for safety, are '
@@ -182,7 +182,7 @@ async function normalizeRecords() {
   }
   const mine = {};
   for (const i of idxs) {
-    if (Number.isSafeInteger(i) && i >= 0) mine[i] = E.hexlify((await deriveTree(S.seed64, BigInt(CHAIN), i, 0)).I).toLowerCase();
+    if (Number.isSafeInteger(i) && i >= 0 && i <= 0xffffffff) mine[i] = E.hexlify((await deriveTree(S.seed64, BigInt(CHAIN), i, 0)).I).toLowerCase();
   }
   const sid = seedId();
   const Iof = (x) => String(x?.trees?.[0]?.I || '').toLowerCase();
@@ -307,7 +307,7 @@ function selectIndex(idx) {
 /**
  * Key tree, address and journal record of account `idx`. The address is computed here (CREATE2 of the factory's
  * ERC-1167 clone) and must match the factory's own answer. A record created for an address that already has code or
- * funds is locked until the latest journal is imported.
+ * funds is locked until it is restored from the chain.
  */
 async function prepareAccount(idx, onProgress) {
   if (!Number.isSafeInteger(idx) || idx < 0 || idx > 0xffffffff) throw new Error('the account number must be a whole number from 0');
@@ -371,13 +371,14 @@ async function markActivated(a, via) {
 /**
  * The account has code on chain but this journal never saw it created. If no creating transaction of ours could have
  * landed, another device with the same seed created it, and may hold signatures this journal does not know: lock.
- * Importing the latest journal clears the lock, and it is not set again (the account stays `activated`).
+ * Restoring from the chain clears the lock (importing a journal never does), and it is not set again (the account stays
+ * `activated`).
  */
 async function adoptDeployed(a) {
   await J.withJournal((j) => {
     const acct = j.accounts[a.id];
     if (acct.activated && acct.activated.genesis === S.genesis) return;
-    const ours = j.log.some((e) => e.accountId === a.id && e.deploy && ['signed', 'submitted', 'confirmed', 'failed'].includes(e.status));
+    const ours = j.log.some((e) => e.accountId === a.id && !e.imported && e.deploy && ['signed', 'submitted', 'confirmed', 'failed'].includes(e.status));
     acct.activated = { genesis: S.genesis, via: 'code on chain', at: new Date().toISOString() };
     if (!ours) [acct.locked, acct.lockKind] = [LOCK_TEXT, 'unknown-activity'];
   });
@@ -404,8 +405,8 @@ async function lockFunds(a, why) {
 
 /**
  * The account is not on chain, holds funds, and this browser never asked for them nor signed a creating transaction:
- * another device with the same seed may be creating it with the same next one-time key. Lock until its journal is
- * imported (or, in Dev mode, the user confirms they sent the funds).
+ * another device with the same seed may be creating it with the same next one-time key. Lock until it is restored from
+ * the chain once created (or, in Dev mode, the user confirms they sent the funds).
  */
 async function checkUnexpectedFunds(a, code, balance) {
   if (code !== '0x' || !balance) return false;
@@ -415,7 +416,7 @@ async function checkUnexpectedFunds(a, code, balance) {
     const fe = acct?.fundingExpected;
     const expected = fe && !(fe.via === 'sponsor' && !fe.tx); // a sponsor request that never got an answer does not count
     if (!acct || acct.locked || expected || (acct.activated && acct.activated.genesis === S.genesis)) return;
-    if (j.log.some((e) => e.accountId === a.id && e.deploy && ['signed', 'submitted', 'confirmed', 'failed'].includes(e.status))) return;
+    if (j.log.some((e) => e.accountId === a.id && !e.imported && e.deploy && ['signed', 'submitted', 'confirmed', 'failed'].includes(e.status))) return;
     [acct.locked, acct.lockKind, locked] = [FUNDS_LOCK_TEXT, 'unexpected-funds', true];
   });
   if (locked) log(`Account ${a.address} locked: ${FUNDS_LOCK_TEXT}`);
@@ -426,7 +427,7 @@ async function checkUnexpectedFunds(a, code, balance) {
 async function unlockOwnFunds(a) {
   await J.withJournal((j) => {
     const acct = j.accounts[a.id];
-    if (acct?.lockKind !== 'unexpected-funds' || !acct.locked) throw new Error('this lock can only be lifted by importing the journal');
+    if (acct?.lockKind !== 'unexpected-funds' || !acct.locked) throw new Error('this lock can only be lifted by restoring the account from the chain');
     acct.locked = null;
     acct.lockKind = null;
     acct.fundingExpected = { via: 'unlocked by the user (own funds)', at: new Date().toISOString() };
@@ -474,7 +475,7 @@ async function restoreFromChain(a, onStep = () => {}) {
   const NOT_SIGNED = ['reserved', 'burned', 'aborted'];
   const signedPast = (j) => j.log.some((e) => e.accountId === a.id && e.leaf >= leaf && !NOT_SIGNED.includes(e.status) && !(e.anchor && e.leaf === leaf));
   if (signedPast(J.loadJournal())) {
-    throw new Error('this browser signed one-time keys past the restore point: it does not need restoring; import the latest journal of the other device');
+    throw new Error('this browser signed one-time keys past the restore point: it does not need restoring');
   }
   let tx = F.anchorTx(CHAIN, a.address, leaf, SIG_LEN);
   const balance = await getBalance(a.address);
@@ -493,7 +494,8 @@ async function restoreFromChain(a, onStep = () => {}) {
   const key = F.frameNonceKey(0, leaf);
   const id = `${a.id}:0:${leaf}`;
   const at = new Date().toISOString();
-  const mine = J.loadJournal().log.find((e) => e.id === id && e.anchor);
+  // only this browser's own anchor counts: an anchor entry imported from another device's journal is a twin's
+  const mine = J.loadJournal().log.find((e) => e.id === id && e.anchor && !e.imported);
   if (!mine && (await rpc('eth_getTransactionByHash', [hash]).catch(() => null))) {
     // the same restoring transaction is already out, sent by another browser: adopting it would make two twins
     throw new Error('another browser is restoring this account right now: wait until its restoring transaction is included, then restore again here');
@@ -510,8 +512,9 @@ async function restoreFromChain(a, onStep = () => {}) {
     acct.lockKind = null;
     acct.activated = { genesis: S.genesis, via: 'restored from the chain', at };
     const prior = j.log.find((e) => e.id === id);
-    if (prior && !prior.anchor) j.log = j.log.filter((e) => e.id !== id); // an unsigned reservation of that key: replace it
-    if (!prior || !prior.anchor) {
+    // an unsigned reservation of that key, or another device's anchor from an imported journal: replace it
+    if (prior && (!prior.anchor || prior.imported)) j.log = j.log.filter((e) => e.id !== id);
+    if (!prior || !prior.anchor || prior.imported) {
       j.log.push({ id, accountId: a.id, epoch: 0, leaf, kind: 1, frame: true, chainId: CHAIN, account: a.address, anchor: true, last,
         status: 'signed', raw, txHash: hash, sigHash: hsig, nonceKey: key.toString(), deadline: NO_DEADLINE,
         modes: tx.frames.map((f) => f.mode), deploy: false, createdAt: at, signedAt: at,
@@ -526,7 +529,7 @@ async function restoreFromChain(a, onStep = () => {}) {
 
 /**
  * The accounts of this seed on Daisugi: account numbers from 0 up, while their address has code or funds. Registers
- * each one (an account with activity this browser does not know is locked until restored or its journal imported).
+ * each one (an account with activity this browser does not know is locked until it is restored from the chain).
  * Selects the first one found, or the first free number.
  */
 async function findAccounts(onStep) {
@@ -559,7 +562,8 @@ async function lockAccount(a, reason) {
 // ------------------------------------------------------------------------------------------- journal transitions
 
 const isStaleReserved = (e) => e.status === 'reserved' && Date.now() - Date.parse(e.createdAt) > STALE_RESERVED_MS;
-const inFlight = (a, j = J.loadJournal()) => j.log.find((e) => e.accountId === a.id
+// Entries imported from another device's journal are history only: never in flight here, never re-sent from here.
+const inFlight = (a, j = J.loadJournal()) => j.log.find((e) => e.accountId === a.id && !e.imported
   && (BLOCKING.includes(e.status) || (e.status === 'reserved' && !isStaleReserved(e))));
 
 function inFlightText(e) {
@@ -637,10 +641,10 @@ async function finish(a, e, r) {
 async function settle(a) {
   if (!a) return;
   const j = J.loadJournal();
-  for (const e of j.log.filter((x) => x.accountId === a.id && isStaleReserved(x) && !x.raw)) {
+  for (const e of j.log.filter((x) => x.accountId === a.id && !x.imported && isStaleReserved(x) && !x.raw)) {
     await transition(e.id, ['reserved'], { status: 'burned', note: 'reserved but never signed; this one-time key is retired' });
   }
-  const open = J.loadJournal().log.filter((x) => x.accountId === a.id && BLOCKING.includes(x.status));
+  const open = J.loadJournal().log.filter((x) => x.accountId === a.id && !x.imported && BLOCKING.includes(x.status));
   if (!open.length) return;
   const h = await head();
   for (const e of open) {
@@ -658,7 +662,7 @@ async function settle(a) {
         log(`One-time key #${e.leaf}: its transaction expired unused.`);
       } else if (seq != null && h.timestamp > BigInt(e.deadline) + 900n) {
         // Its nonce key is used, yet our transaction has no receipt 15 minutes after its deadline: another device
-        // may have signed with the same one-time key. Stop signing until the latest journal is imported.
+        // may have signed with the same one-time key. Stop signing until the account is restored from the chain.
         await transition(e.id, BLOCKING, { status: 'unknown', raw: null,
           note: 'its one-time key was used on chain by a transaction this browser cannot find' });
         await lockAccount(a, 'one of its one-time keys was used on chain by a transaction this browser did not send. ' + LOCK_TEXT);
@@ -820,7 +824,7 @@ async function checkAhead(a, leaf) {
   const ahead = await usedLeaves(a.address, 'latest', leaf, Math.min(leaf + 3 * MAX_AHEAD - 1, CAPACITY - 1));
   if (ahead.size) {
     await lockAccount(a, `one-time keys from #${Math.min(...ahead)} on were used by another device. ${LOCK_TEXT}`);
-    throw new Error('another device used this account ahead of this browser: import its journal or restore from the chain');
+    throw new Error('another device used this account ahead of this browser: restore it from the chain');
   }
   if (leaf < MAX_AHEAD) return;
   const recent = await usedLeaves(a.address, 'latest', leaf - MAX_AHEAD, leaf - 1);
@@ -842,7 +846,7 @@ async function signAndSend(plan, onStep = () => {}) {
     if (entry.leaf !== planned) await checkAhead(a, entry.leaf); // another tab reserved in between: check this key too
     if ((await nonceSeq(a.address, key)) !== 0n) {
       await lockAccount(a, `one-time key #${entry.leaf} was already used on chain by another device. ${LOCK_TEXT}`);
-      throw new Error(`one-time key #${entry.leaf} was already used on chain: import your latest journal`);
+      throw new Error(`one-time key #${entry.leaf} was already used on chain: restore the account from the chain`);
     }
     let tx = plan.build(entry.leaf, plan.maxFee);
     const h = F.sigHash(tx);
@@ -858,7 +862,7 @@ async function signAndSend(plan, onStep = () => {}) {
     await J.withJournal((j) => {
       const cur = j.log.find((x) => x.id === entry.id);
       if (cur?.status !== 'reserved' || isStaleReserved(cur)) throw new Error('this one-time key reservation expired before signing; review again');
-      const other = j.log.find((x) => x.accountId === a.id && x.id !== entry.id && BLOCKING.includes(x.status));
+      const other = j.log.find((x) => x.accountId === a.id && !x.imported && x.id !== entry.id && BLOCKING.includes(x.status));
       if (other) throw new Error(inFlightText(other));
       Object.assign(cur, { status: 'signed', raw, txHash: hash, sigHash: h, nonceKey: key.toString(), signedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString() });
@@ -1066,7 +1070,7 @@ function bindDev() {
     if (!a) return;
     const ok = confirm('Unlock only if YOU sent the funds now at this address (from this browser, the faucet or another '
       + 'wallet of yours), and no other device with these 24 words has signed for this account.\n\nIf another device '
-      + 'might have signed, cancel and import its latest journal instead: using a one-time key twice breaks the '
+      + 'might have signed, cancel and restore the account from the chain once it exists: using a one-time key twice breaks the '
       + 'account\'s post-quantum security.');
     if (!ok) return;
     await unlockOwnFunds(a);
@@ -1108,9 +1112,10 @@ function bindDev() {
   $('dJournalFile').onchange = (ev) => guard('Import journal', async () => {
     const f = ev.target.files[0];
     if (!f) return;
-    await J.importJournal(JSON.parse(await f.text())); // refuses another key's accounts; unlocks only if it knew more
+    const locked = await J.importJournal(JSON.parse(await f.text())); // refuses another key's accounts; never unlocks
     await normalizeRecords();
-    log('Journal imported: one-time keys only move forward; a lock stays unless the file knew more than this browser.');
+    log('Journal imported: one-time keys only move forward, and importing never unlocks an account.'
+      + (locked.length ? ` Locked, because the file shows activity of another device: ${locked.join(', ')}. Restore them from the chain.` : ''));
     await refresh();
   });
 }

@@ -26,7 +26,7 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `apps/web/daisugi/` | The Daisugi devnet page: accounts that check their own signature, pay their own gas and create themselves |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
 | `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `evm.py` (solc + local EVM) |
-| `tools/tests/` | 142 tests: RFC 8554 vectors, derivation, LMS on-chain, every account behaviour, the frame transaction codec, the Daisugi sponsor, the hegota-devnet-0 drafts |
+| `tools/tests/` | 145 tests: RFC 8554 vectors, derivation, LMS on-chain, every account behaviour, the frame transaction codec, the Daisugi sponsor, the hegota-devnet-0 drafts |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |
 | `deployments/` | Deployed addresses and transactions per chain |
@@ -40,7 +40,7 @@ From the repository root (Windows paths shown; use `/` elsewhere):
 .venv\Scripts\python tools/run_tests.py            # all Python and EVM tests (about 2 minutes)
 .venv\Scripts\python tools/build_web_artifacts.py  # after changing a contract
 .venv\Scripts\python tools/gen_web_fixtures.py     # after changing a Python reference or an encoding
-py -m http.server 8080 --directory apps/web        # local site; open /test.html for the 16 browser checks
+py -m http.server 8080 --directory apps/web        # local site; open /test.html for the 18 browser checks
 .venv\Scripts\python tools/daisugi_sponsor.py dev  # local site with the Daisugi relay and sponsor on port 8093
 .venv\Scripts\python tools/devnode.py              # local chain plus the site on port 8545
 ```

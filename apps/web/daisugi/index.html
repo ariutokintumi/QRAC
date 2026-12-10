@@ -42,7 +42,7 @@
       <label class="m0"><input type="file" id="dSeedFile" accept=".json,.txt" class="hidden"><span class="pill clickable">Import seed file…</span></label>
     </div>
     <p class="small muted">Importing a seed looks for its accounts on Daisugi. An account used from another browser is
-      locked here until you import that browser's journal, or restore it from the chain.</p>
+      locked here until you restore it from the chain.</p>
   </section>
 
   <section class="panel">
@@ -91,8 +91,9 @@
 
   <section class="panel">
     <h2>Journal</h2>
-    <p class="small muted">The journal records which one-time keys this browser has used. It holds no secrets. Using the
-      same 24 words on another device? Import your latest journal there first, so no one-time key is ever reused.</p>
+    <p class="small muted">The journal records which one-time keys this browser has used. It holds no secrets. Importing
+      one shows its history; it never unlocks an account, and activity of another device in it locks the account until
+      it is restored from the chain. Using the same 24 words on another device? Restore the account there from the chain.</p>
     <div class="row">
       <button id="btnDJournal" class="secondary">Download journal</button>
       <label class="m0"><input type="file" id="dJournalFile" accept=".json" class="hidden"><span class="pill clickable">Import journal…</span></label>

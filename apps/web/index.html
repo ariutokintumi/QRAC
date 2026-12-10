@@ -57,7 +57,7 @@
           <label for="importWords">24 words separated by spaces</label>
           <textarea id="importWords" rows="3" autocomplete="off" spellcheck="false"></textarea>
           <p class="small muted">Importing words alone does not enable signing for accounts that already have
-            activity: also import your latest journal (Manage tab) so one-time keys are never reused.</p>
+            activity: restore them from the chain (Account tab, Status) so one-time keys are never reused.</p>
           <div class="row"><button id="btnImportSeed">Import</button></div>
         </div>
       </div>
@@ -70,7 +70,7 @@
           <button id="btnForgetSeed" class="danger">Forget seed</button>
         </div>
         <p class="small muted">The seed file is SECRET (whoever has it controls your QRAC.me accounts). To continue in
-          another browser you need the seed file <b>and</b> the latest journal (Manage tab).</p>
+          another browser, import the seed file there and restore each account from the chain.</p>
         <div class="words hidden" id="revealWords"></div>
       </div>
     </section>
@@ -159,6 +159,7 @@
       <dl class="kv" id="acctInfo"><dt>Account</dt><dd class="muted">none selected</dd></dl>
       <div class="row">
         <button id="btnRefresh" class="secondary">Refresh</button>
+        <button id="btnRestore" class="hidden">Restore from the chain</button>
         <input id="fundAmount" value="0.02" class="w110" aria-label="ETH amount to fund">
         <button id="btnFund" class="secondary">Fund the account with this ETH from the connected wallet</button>
       </div>
@@ -263,6 +264,9 @@
     </section>
     <section class="panel">
       <h2>Journal and authorizations</h2>
+      <p class="small muted">The journal records which one-time keys this browser used. Importing one shows its history;
+        it never unlocks an account, and activity of another device in it locks the account until it is restored from
+        the chain.</p>
       <label><input type="checkbox" id="chkAutoDownload"> Download the journal after every signature</label>
       <div class="row">
         <button id="btnDownloadJournal" class="secondary">Download journal</button>

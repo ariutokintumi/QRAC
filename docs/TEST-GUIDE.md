@@ -16,7 +16,7 @@ Open http://localhost:8080. The site opens in **User mode**, a simple wallet. Th
 
 ## 1. Self-test (30 seconds)
 
-Open `/test.html`. You should see "All 16 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encoding exactly like the Python references.
+Open `/test.html`. You should see "All 18 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encoding exactly like the Python references, and that importing a journal follows the key-safety rules (malformed files are refused, an import never unlocks an account, and activity of another device locks it).
 
 ## 2. User mode (the simple wallet)
 
@@ -65,7 +65,7 @@ This shows that an ECDSA wallet only delivers and pays, and that the account onl
 The site is static (the `apps/web` folder). Browser data is kept per site, so on qrac.me the seed and the journal start empty even if you used the local version before.
 
 - New seed: Sepolia page, Setup, "Create new seed".
-- To keep using your existing accounts: Setup, "Import seed file…" (your `qrac-seed-….json`), then Manage, "Import journal…" (your latest `qrac-journal-….json`).
+- To keep using your existing accounts: Setup, "Import seed file…" (your `qrac-seed-….json`). An account with activity this browser has not seen is locked; "Restore from the chain" (Account tab, Status) unlocks it. It skips the 64 one-time keys after the last one the chain shows as used, and your wallet delivers a small restoring action (a CANCEL of the current nonce). Importing a journal (Manage) shows its history but never unlocks an account.
 - On the Sepolia page choose "Browser wallet". "Local dev node" only works with `tools/devnode.py`.
 
 ## 6. Automated tests
@@ -74,7 +74,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 101 tests, OK. They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, and the factory rules.
+Expected: 145 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 drafts.
 
 ## Evidence
 
