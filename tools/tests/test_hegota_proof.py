@@ -278,32 +278,33 @@ class NetworkBuildTest(unittest.TestCase):
     """The network build: QRACProofAccount reaches TXPARAM / HASCLAIM / APPROVE through the QRACFrameOps Yul helper.
 
     The local EVM does not know those opcodes, so the helper is also compiled with stand-ins of the same stack shape that
-    reveal the operand order (NOT for TXPARAM, SUB SUB for HASCLAIM, a RETURN of the scope for APPROVE), and the
-    account runs against a Solidity mock with the helper's calldata interface.
+    reveal the operand order (NOT for TXPARAM, SUB SUB for HASCLAIM, a RETURN of the scope for APPROVE, a RETURN of the
+    delegate for SETSELFDELEGATE), and the account runs against a Solidity mock with the helper's calldata interface.
     """
 
-    STAND_INS = {'hex"b0"': 'hex"19"', 'hex"b4"': 'hex"0303"', 'hex"aa"': 'hex"50505f5260205ff3"'}
+    STAND_INS = {'hex"b0"': 'hex"19"', 'hex"b4"': 'hex"0303"', 'hex"aa"': 'hex"50505f5260205ff3"',
+                 'hex"a7"': 'hex"5f5260205ff3"'}
 
     @classmethod
     def setUpClass(cls):
         cls.real = compile_yul("hegota/QRACFrameOps.yul")
         cls.stand_in = compile_yul("hegota/QRACFrameOps.yul", cls.STAND_INS)
-        c = compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACProofAccount.sol",
-                              "hegota/test/QRACFrameOpsMock.sol")
+        c = compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACFrameOpsClient.sol",
+                              "hegota/QRACProofAccount.sol", "hegota/test/QRACFrameOpsMock.sol")
         cls.account_bin = c["QRACProofAccount"]["bin"]
         cls.account_size = c["QRACProofAccount"]["runtime_size"]
         cls.mock_bin = c["QRACFrameOpsMock"]["bin"]
         cls.verifier_bin = compile_contracts("hegota/QRACLMSClaimVerifier.sol")["QRACLMSClaimVerifier"]["bin"]
         cls.pk = bytes.fromhex("0000000600000003") + bytes(range(16)) + bytes([5]) * 32
 
-    def test_helper_has_the_three_opcodes_and_nothing_else_risky(self):
+    def test_helper_has_the_four_opcodes_and_nothing_else_risky(self):
         code = bytes.fromhex(self.real["runtime"])
         used = list(opcodes(code + b"\x00\x00"))  # Yul output has no CBOR metadata: a zero length suffix
-        for op in (0xB0, 0xB4, 0xAA):
+        for op in (0xB0, 0xB4, 0xAA, 0xA7):
             self.assertEqual(used.count(op), 1, hex(op))
         risky = {0x54, 0x55, 0x5C, 0x5D, 0xF0, 0xF1, 0xF2, 0xF4, 0xF5, 0xFA, 0xFF, *range(0xA0, 0xA5)}
         self.assertFalse(set(used) & risky, sorted(hex(o) for o in set(used) & risky))
-        self.assertLess(len(code), 120)
+        self.assertLess(len(code), 140)
 
     def test_helper_operand_order(self):
         chain = Chain()
@@ -313,7 +314,8 @@ class NetworkBuildTest(unittest.TestCase):
         # HASCLAIM pops verifier, key, msg: verifier - key - msg = 1000 - 100 - 10
         self.assertEqual(int.from_bytes(chain.call(ops, word(1, 1000, 100, 10)), "big"), 890)
         self.assertEqual(int.from_bytes(chain.call(ops, word(2, 3)), "big"), 3)  # APPROVE gets the scope third
-        for bad in (word(0), word(0, 8, 1), word(1, 1, 2), word(2), word(3, 0), b""):
+        self.assertEqual(int.from_bytes(chain.call(ops, word(3, 0xABCD)), "big"), 0xABCD)  # SETSELFDELEGATE: the delegate
+        for bad in (word(0), word(0, 8, 1), word(1, 1, 2), word(2), word(3), word(3, 1, 2), word(4, 0), b""):
             self.assertEqual(chain.transact(ops, bad).status, 0, bad.hex())
 
     def test_network_account_validates_through_the_helper(self):

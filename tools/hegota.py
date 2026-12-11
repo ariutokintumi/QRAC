@@ -4,14 +4,20 @@ The LMS signature travels in a PROOF frame checked by QRACLMSClaimVerifier; the 
 in its VERIFY frame when HASCLAIM finds that claim over the transaction's signature hash. Draft tooling, ready for the
 launch: nothing here has run against the live network yet.
 
-    .venv\\Scripts\\python tools/hegota.py [--rpc URL] <command>
+    .venv\\Scripts\\python tools/hegota.py [--rpc URL] [--state NAME] <command>
 
 Commands (in order):
-    init        create a throwaway EOA and a QRAC LMS key                        (state in .devnet/hegota/, git-ignored)
-    status      node, chain id, addresses, balances, account nonce and key window, journal
-    deploy      deploy QRACFrameOps (opcode helper), QRACLMSClaimVerifier and a QRACProofAccount, then fund the account
-    send        PQ-signed frame transaction from the account (--dry-run builds and prints it without spending a key)
-    inspect     decode a raw type 0x06 transaction and print its hashes and gas
+    init           create a throwaway EOA and a QRAC LMS key                     (state in .devnet/hegota/, git-ignored)
+    status         node, chain id, addresses, balances, account nonce and key window, journal
+    deploy         deploy QRACFrameOps (opcode helper), QRACLMSClaimVerifier and a QRACProofAccount, then fund it
+    send           PQ-signed frame transaction from the account (--dry-run builds and prints it without spending a key)
+    deploy-wallet  deploy QRACDelegateWallet, the code an existing EOA delegates to (EIP-7851)
+    migrate        create a second throwaway EOA, fund it, and move it to the wallet with a new LMS key: one frame
+                   transaction signed by its ECDSA key turns ECDSA off for good and keeps its address (state
+                   .devnet/hegota/migrated.json); then `--state migrated send` sends from it with LMS
+    inspect        decode a raw type 0x06 transaction and print its hashes and gas
+
+--state NAME picks the state file .devnet/hegota/NAME.json (default: state).
 
 One-time keys: the account accepts four keys per account nonce, and four burnt keys at one nonce lock it for good. So
 `send` builds and checks everything before it reserves a key, keeps the signed bytes, and re-sends those same bytes for
@@ -54,9 +60,9 @@ PRIORITY_FEE = 2 * 10**9
 EXPIRY_SECONDS = 600
 STATE_DIR = os.path.join(ROOT, ".devnet", "hegota")
 STATE = os.path.join(STATE_DIR, "state.json")
-LOCK = os.path.join(STATE_DIR, "send.lock")
 LMS_TYPE, OTS_TYPE = lms.LMS_SHA256_M32_H10, lms.LMOTS_SHA256_N32_W4
 # Never deploy or send on a chain with real funds.
+OPCODES = (("txparam", "b0"), ("hasclaim", "b4"), ("approve", "aa"), ("setselfdelegate", "a7"))
 PUBLIC_CHAINS = {1, 10, 56, 100, 137, 250, 324, 1101, 5000, 8453, 34443, 42161, 42170, 43114, 59144, 81457, 534352,
                  7777777}
 
@@ -88,46 +94,78 @@ def rpc(method, params=None):
     return out["result"]
 
 
-def load():
-    if not os.path.exists(STATE):
-        sys.exit("no hegota state: run `init` first")
-    with open(STATE, encoding="utf-8") as f:
-        return json.load(f)
+def rel(path):
+    """A path relative to the repository, for messages (as is when it is on another drive)."""
+    try:
+        return os.path.relpath(path, ROOT)
+    except ValueError:
+        return path
+
+
+def state_path(name):
+    if not name.replace("-", "").replace("_", "").isalnum():
+        sys.exit(f"bad state name: {name}")
+    return os.path.join(STATE_DIR, f"{name}.json")
+
+
+def load(path=None):
+    path = path or STATE
+    if not os.path.exists(path):
+        sys.exit(f"no hegota state {rel(path)}: run `init` (or `migrate`) first")
+    with open(path, encoding="utf-8") as f:
+        s = json.load(f)
+    s["_path"] = path
+    return s
 
 
 def save(s):
-    """Write the state durably: the journal must be on disk before any signature leaves this process."""
+    """Write the state durably: the journal must be on disk before any signature leaves this process. Refuses to drop
+    a journal entry of the same key tree that is on disk but not in memory (another command wrote it meanwhile)."""
+    path = s.get("_path", STATE)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            disk = json.load(f)
+        if disk.get("public_key") == s.get("public_key"):
+            mine = {(e.get("q"), e.get("nonce")) for e in s.get("journal", [])}
+            lost = sorted({e.get("q") for e in disk.get("journal", []) if (e.get("q"), e.get("nonce")) not in mine})
+            if lost:
+                raise SystemExit(f"not saved: {rel(path)} has journal entries (keys {lost}) that this command did not "
+                                 "load; another command wrote it meanwhile. Run the command again.")
     os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = STATE + ".tmp"
+    tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({k: v for k, v in s.items() if not k.startswith("_")}, f, indent=1)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, STATE)
+    os.replace(tmp, path)
 
 
-def archive_state(tag):
-    """Keep a copy of the current state (keys and journal) before anything replaces it."""
-    if os.path.exists(STATE):
-        dst = os.path.join(STATE_DIR, f"state.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.{tag}.json")
-        shutil.copy2(STATE, dst)
-        print("previous state kept in", os.path.relpath(dst, ROOT))
+def archive_state(tag, path=None):
+    """Keep a copy of a state file (keys and journal) before anything replaces it."""
+    path = path or STATE
+    if os.path.exists(path):
+        name = os.path.basename(path)[:-len(".json")]
+        dst = os.path.join(STATE_DIR, f"{name}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.{tag}.json")
+        shutil.copy2(path, dst)
+        print("previous state kept in", rel(dst))
 
 
 @contextmanager
-def state_lock():
-    """One `send` at a time: two processes reading the same journal could pick the same key."""
+def state_lock(path=None):
+    """One signing command per state file at a time: two processes reading the same journal could pick the same key."""
+    lock = (path or STATE)[:-len(".json")] + ".lock"
     os.makedirs(STATE_DIR, exist_ok=True)
     try:
-        fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        sys.exit("another `send` is running, or one crashed: if none is running, delete .devnet/hegota/send.lock")
+        sys.exit(f"another command is signing with this state, or one crashed: if none is running, delete "
+                 f"{rel(lock)}")
     try:
         os.write(fd, str(os.getpid()).encode())
         yield
     finally:
         os.close(fd)
-        os.remove(LOCK)
+        os.remove(lock)
 
 
 def wei(eth: str) -> int:
@@ -263,10 +301,18 @@ def plan_send(journal, nonce, window, now, new_key=False, last_key=False):
     return ("sign", free[0], len(free) > 1, outbid)
 
 
+def locked(command):
+    """Run a command that writes the main state file under its lock (one writer at a time)."""
+    def run(a):
+        with state_lock():
+            return command(a)
+    return run
+
+
 def opcode_helper(a):
-    """QRACFrameOps compiled with the opcode numbers given (default: the spec's at 4ac9c0fd)."""
+    """QRACFrameOps compiled with the opcode numbers given (default: EIP-8141 at 4ac9c0fd, EIP-7851 at 7620737a)."""
     swap = {}
-    for name, default in (("txparam", "b0"), ("hasclaim", "b4"), ("approve", "aa")):
+    for name, default in OPCODES:
         value = getattr(a, name, None)
         if value and value.lower() != default:
             swap[f'hex"{default}"'] = f'hex"{value.lower()}"'
@@ -358,10 +404,16 @@ def broadcast(s, entry):
         sys.exit("a frame failed: the nonce and the key are consumed, but its action did not happen")
 
 
-def describe(tx, steps=None):
+def warn_tree_end(relative_nonce):
+    if relative_nonce >= 240:
+        print(f"WARNING relative nonce {relative_nonce} of 255: this key tree is nearly used up. Rotate to a new tree "
+              "(rotateLms) before it ends; this tool cannot rotate yet.")
+
+
+def describe(tx, steps=None, claim_index=0):
     print(f"  frames      {', '.join(('DEFAULT', 'VERIFY', 'SENDER', 'PROOF')[f.mode] for f in tx.frames)}")
     if steps is not None:
-        print(f"  claim       {steps} hash-chain steps, PROOF frame limit {tx.frames[0].execution_gas:,} gas")
+        print(f"  claim       {steps} hash-chain steps, PROOF frame limit {tx.frames[claim_index].execution_gas:,} gas")
     print(f"  gas         intrinsic {tx.intrinsic_gas():,}, floor {tx.floor_gas():,}, max {tx.max_gas():,}")
     print(f"  max fee     {tx.max_fee / 1e18:.6f} ETH | sig hash 0x{tx.sig_hash().hex()}")
     if not tx.fits_public_mempool():
@@ -373,6 +425,8 @@ def describe(tx, steps=None):
 
 def cmd_init(a):
     if os.path.exists(STATE):
+        if "migrated" in load():
+            sys.exit("this is a migrated EOA's state: its LMS key is its only key, never replace it")
         if not a.force:
             sys.exit("state exists (.devnet/hegota/state.json); use --force to start over")
         archive_state("before-init")
@@ -391,19 +445,24 @@ def cmd_status(a):
           "| base fee", base_fee() / 1e9, "gwei")
     print("expiry verifier", "deployed" if code_size(fp.EXPIRY_VERIFIER) > 0 else "NOT deployed (send uses no expiry)")
     print("EOA", s["eoa"], balance(s["eoa"]) / 1e18, "ETH")
-    for k in ("frame_ops", "verifier", "account"):
+    for k in ("frame_ops", "verifier", "wallet", "account"):
         if k in s:
             print(f"{k:10s} {s[k]}  code {code_size(s[k])} bytes")
-    if "account" in s:
+    if s.get("migrated") is False:
+        print("not migrated yet: run `migrate`")
+    elif "account" in s:
         epoch, base, scheme, nonce = account_state(s)
         print(f"account balance {balance(s['account']) / 1e18} ETH | scheme {scheme} | epoch {epoch} | nonce {nonce} | "
               f"keys for this nonce {list(fp.key_window(nonce - base))}")
+        warn_tree_end(nonce - base)
     for e in s.get("journal", []):
         print(f"  key {e['q']:4d}  nonce {e['nonce']}  {e['status']}" + (f"  {e['tx_hash']}" if e.get("tx_hash") else ""))
 
 
 def cmd_deploy(a):
     s = load()
+    if "migrated" in s:
+        sys.exit("this is a migrated EOA's state: deploy with the setup state (no --state)")
     s["chain_id"] = chain_id()
     guard_chain(s["chain_id"])
     if "account" in s:
@@ -419,6 +478,7 @@ def cmd_deploy(a):
         ops = opcode_helper(a)
         h, r = send_plain(s, None, bytes.fromhex(ops["bin"]))
         s["frame_ops"] = to_checksum_address(r["contractAddress"])
+        s["opcodes"] = {name: getattr(a, name, default) for name, default in OPCODES}
         save(s)
         print("QRACFrameOps", s["frame_ops"], "tx", h)
     if "verifier" not in s:
@@ -427,7 +487,8 @@ def cmd_deploy(a):
         s["verifier"] = to_checksum_address(r["contractAddress"])
         save(s)
         print("QRACLMSClaimVerifier", s["verifier"], "tx", h)
-    acct = compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACProofAccount.sol")["QRACProofAccount"]["bin"]
+    acct = compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACFrameOpsClient.sol",
+                             "hegota/QRACProofAccount.sol")["QRACProofAccount"]["bin"]
     init = bytes.fromhex(acct) + encode(["address", "address", "bytes"],
                                         [s["verifier"], s["frame_ops"], bytes.fromhex(s["public_key"])])
     h, r = send_plain(s, None, init)
@@ -445,17 +506,20 @@ def cmd_send(a):
     s = load()
     if "account" not in s:
         sys.exit("run `deploy` first")
+    if s.get("migrated") is False:
+        sys.exit("this EOA is not migrated yet: run `migrate` first")
     cid = chain_id()
     guard_chain(cid)
     if cid != s["chain_id"]:
         sys.exit("the RPC serves another chain than the one deployed to")
-    with state_lock():
-        s = load()  # under the lock: the journal as it is now
+    with state_lock(s["_path"]):
+        s = load(s["_path"])  # under the lock: the journal as it is now
         epoch, base, scheme, nonce = account_state(s)
         if scheme != 1:
             sys.exit("this tool only signs LMS transactions")
         if epoch != s.get("epoch", 0):
             sys.exit("the account rotated to another key tree: this state file holds one tree only")
+        warn_tree_end(nonce - base)
         to = to_checksum_address(a.to)
         value = wei(a.value)
         now = chain_time()
@@ -492,6 +556,188 @@ def cmd_send(a):
         broadcast(s, entry)
 
 
+def wallet_bin():
+    return compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACFrameOpsClient.sol",
+                             "hegota/QRACDelegateWalletCore.sol", "hegota/QRACDelegateWallet.sol")["QRACDelegateWallet"]["bin"]
+
+
+def cmd_deploy_wallet(a):
+    s = load()
+    for k in ("frame_ops", "verifier"):
+        if k not in s:
+            sys.exit("run `deploy` first (the wallet uses the same opcode helper and claim verifier)")
+    cid = chain_id()
+    guard_chain(cid)
+    if cid != s["chain_id"]:
+        sys.exit("the RPC serves another chain than the one deployed to")
+    if "wallet" in s and not a.force:
+        sys.exit(f"QRACDelegateWallet already deployed at {s['wallet']}; --force deploys another one")
+    init = bytes.fromhex(wallet_bin()) + encode(["address", "address"], [s["verifier"], s["frame_ops"]])
+    h, r = send_plain(s, None, init)
+    s["wallet"] = to_checksum_address(r["contractAddress"])
+    save(s)
+    print("QRACDelegateWallet", s["wallet"], "tx", h)
+    if call(s["wallet"], "scheme()", out=["uint8"])[0] != 255:
+        sys.exit("the implementation is not locked: do not use it")
+
+
+def migration_entry(m):
+    live = [e for e in m.get("journal", []) if e.get("kind") == "migration" and e.get("raw")]
+    return live[-1] if live else None
+
+
+ECDSA_REFUSALS = ("7851", "ecdsa", "delegat", "disabled", "eoa", "invalid sender")
+
+
+def check_ecdsa_off(m):
+    """Ask the node to take an ordinary ECDSA transaction from the migrated EOA: EIP-7851 makes it invalid. If a node
+    accepted it, it would wait at the account's next nonce: opt-in (--check-ecdsa), right after migrating."""
+    acct = Account.from_key(m["eoa_key"])
+    nonce = int(rpc("eth_getTransactionCount", [acct.address, "latest"]), 16)
+    signed = acct.sign_transaction({
+        "chainId": m["chain_id"], "type": 2, "nonce": nonce, "maxFeePerGas": 2 * base_fee() + PRIORITY_FEE,
+        "maxPriorityFeePerGas": PRIORITY_FEE, "gas": 21_000, "to": acct.address, "value": 0, "data": b""})
+    raw = signed.raw_transaction if hasattr(signed, "raw_transaction") else signed.rawTransaction
+    try:
+        h = rpc("eth_sendRawTransaction", ["0x" + raw.hex()])
+    except RpcError as e:
+        if any(word in str(e).lower() for word in ECDSA_REFUSALS):
+            print(f"ECDSA is off: the node refused an ordinary transaction signed by the old key ({e})")
+            return True
+        print(f"inconclusive: the node refused it for another reason ({e})")
+        return None
+    print(f"WARNING the node accepted an ECDSA transaction from the migrated account: {h}. It waits at nonce {nonce}; "
+          "an invalid sender is dropped at inclusion, but until then it can hold that nonce in this node's pool.")
+    return False
+
+
+def verify_migrated(m, args):
+    code = rpc("eth_getCode", [m["eoa"], "latest"]).lower()
+    want = ("0xef0101" + m["wallet"][2:]).lower()
+    if code != want:
+        sys.exit(f"the account's code is {code}, expected {want}")
+    scheme = call(m["eoa"], "scheme()", out=["uint8"])[0]
+    installed = call(m["eoa"], "lmsPublicKey()", out=["bytes"])[0].hex()
+    base = call(m["eoa"], "epochNonceBase()", out=["uint64"])[0]
+    print(f"migrated: {m['eoa']} delegates to {m['wallet']} with ECDSA off | scheme {scheme} | first nonce {base}")
+    if installed != m["public_key"]:
+        sys.exit("the account installed another LMS tree than this state's: an earlier signed migration was included. "
+                 "Its keys are in the archived migrated.*.json; restore that file before sending.")
+    nonces = {e["nonce"] for e in m.get("journal", []) if e.get("kind") == "migration"}
+    if scheme != 1 or base not in {n + 1 for n in nonces}:
+        print(f"ALERT the account reads scheme {scheme} and first nonce {base}, expected 1 and {sorted(n + 1 for n in nonces)}"
+              ": the opcode helper may read TXPARAM wrong on this network. Do not send; check the helper first.")
+        sys.exit(2)
+    m["migrated"] = True
+    m["epoch"] = 0
+    save(m)
+    if getattr(args, "check_ecdsa", False):
+        check_ecdsa_off(m)
+
+
+def cmd_migrate(a):
+    main = load()
+    for k in ("frame_ops", "verifier", "wallet"):
+        if k not in main:
+            sys.exit("run `deploy` and `deploy-wallet` first")
+    cid = chain_id()
+    guard_chain(cid)
+    if cid != main["chain_id"]:
+        sys.exit("the RPC serves another chain than the one deployed to")
+    path = state_path(a.name)
+    if path == main["_path"]:
+        sys.exit("the migrated EOA needs its own state file (it is never the funding EOA)")
+    if not os.path.exists(path):
+        acct = Account.create()
+        m = {"_path": path, "eoa_key": acct.key.hex(), "eoa": acct.address, "account": acct.address, "chain_id": cid,
+             "verifier": main["verifier"], "frame_ops": main["frame_ops"], "wallet": main["wallet"], "epoch": 0,
+             "migrated": False}
+        new_lms_key(m)
+        save(m)
+        print("throwaway EOA to migrate:", acct.address, "| new LMS key (H10/W4). State:", rel(path))
+    with state_lock(path):
+        m = load(path)
+        if m.get("migrated"):
+            sys.exit(f"{m['eoa']} is already migrated: send with `--state {a.name} send`")
+        code = rpc("eth_getCode", [m["eoa"], "latest"]).lower()
+        if code == ("0xef0101" + m["wallet"][2:]).lower():
+            return verify_migrated(m, a)
+        if code not in ("0x", "0x0"):
+            sys.exit(f"{m['eoa']} has code {code[:20]}...: only an account without code can migrate this way")
+        proven = [e for e in main.get("journal", []) if e.get("status") == "included" and e.get("frames")
+                  and all(st == 1 for st in e["frames"])]
+        if not proven:
+            sys.exit("not sent: first include one LMS transaction from the standalone account (`send`), so the opcode "
+                     "helper is proven on this network. Migrating turns ECDSA off for good.")
+        expected = opcode_helper(argparse.Namespace(**main.get("opcodes", {})))["runtime"].lower()
+        if rpc("eth_getCode", [m["frame_ops"], "latest"]).lower() != "0x" + expected:
+            sys.exit("not sent: the opcode helper on chain is not the one this tool compiles (all four instructions)")
+        live = migration_entry(m)
+        possession_used = any(e["q"] == fp.POSSESSION_KEY for e in m.get("journal", []))
+        if possession_used and not live and not a.new_tree:
+            sys.exit(f"key {fp.POSSESSION_KEY} of this tree is reserved but nothing was signed (an interrupted run): "
+                     "run again with --new-tree")
+        if live and not a.new_tree:
+            if a.dry_run:
+                print("dry run: would re-send the migration already signed (no new signature)")
+                return
+            print("re-sending the migration already signed (no new signature); --new-tree signs another with a new tree")
+            broadcast(m, live)
+            return verify_migrated(m, a)
+        outbid = None
+        if possession_used and a.new_tree:
+            # the old signed bytes may still be included: keep its tree, and beat its fees by 10%
+            archive_state("before-new-tree", path)
+            outbid = live
+            new_lms_key(m)
+            save(m)
+        if balance(m["eoa"]) < wei(a.amount) // 2:
+            if a.dry_run:
+                print(f"dry run: would fund {m['eoa']} with {a.amount} ETH from the setup EOA")
+            else:
+                h, _ = send_plain(main, m["eoa"], value=wei(a.amount))
+                print(f"funded {m['eoa']} with {a.amount} ETH from the setup EOA, tx {h}")
+        nonce = int(rpc("eth_getTransactionCount", [m["eoa"], "latest"]), 16)
+        priority, floor_max_fee = PRIORITY_FEE, 0
+        if outbid:
+            priority = max(priority, outbid["max_priority_fee_per_gas"] * 11 // 10 + 1)
+            floor_max_fee = outbid["max_fee"] * 11 // 10 + 1
+        fee = 2 * base_fee() + priority
+        pk = bytes.fromhex(m["public_key"])
+
+        def at(limit):
+            tx = fp.migration_tx(cid, m["eoa"], nonce, m["wallet"], pk, m["verifier"], limit, 0, priority)
+            return replace(tx, max_fee=max(tx.max_gas() * fee, floor_max_fee))
+
+        tx, steps = fp.fit_claim_gas(at, lms_key(m), fp.POSSESSION_KEY, start=a.claim_gas)
+        tx.check()
+        if balance(m["eoa"]) < tx.max_fee and not a.dry_run:
+            sys.exit(f"not sent, no key used: the EOA holds {balance(m['eoa']) / 1e18} ETH, it needs "
+                     f"{tx.max_fee / 1e18} (fee budget)")
+        if code_size(m["wallet"]) == 0 or call(m["wallet"], "scheme()", out=["uint8"])[0] != 255:
+            sys.exit("not sent: no locked QRACDelegateWallet at " + m["wallet"])
+        if (call(m["wallet"], "lmsClaimVerifier()", out=["address"])[0].lower() != m["verifier"].lower()
+                or call(m["wallet"], "frameOps()", out=["address"])[0].lower() != m["frame_ops"].lower()):
+            sys.exit("not sent: the wallet uses another verifier or opcode helper")
+        print(f"migration of {m['eoa']} at nonce {nonce}: possession key {fp.POSSESSION_KEY} of the new tree")
+        describe(tx, steps, claim_index=1)
+        if a.dry_run:
+            print("dry run: nothing reserved, nothing signed")
+            return
+        try:
+            reserve_key(m, nonce, fp.POSSESSION_KEY)  # on disk before the signature exists
+        except SendRefused as e:
+            sys.exit(f"not sent: {e}")
+        eoa_key = bytes.fromhex(m["eoa_key"][2:] if m["eoa_key"].startswith("0x") else m["eoa_key"])
+        signed = fp.sign_claim(fp.sign_secp256k1(tx, eoa_key), lms_key(m), fp.POSSESSION_KEY, proof_index=1)
+        entry = {"q": fp.POSSESSION_KEY, "raw": "0x" + signed.raw().hex(), "tx_hash": "0x" + signed.tx_hash().hex()}
+        note(m, fp.POSSESSION_KEY, status="signed", kind="migration", raw=entry["raw"], tx_hash=entry["tx_hash"],
+             sig_hash="0x" + tx.sig_hash().hex(), deadline=None, max_fee=tx.max_fee,
+             max_priority_fee_per_gas=tx.max_priority_fee_per_gas)
+        broadcast(m, entry)
+        verify_migrated(m, a)
+
+
 def cmd_inspect(a):
     tx = fp.FrameTx.from_raw(bytes.fromhex(a.raw[2:] if a.raw.startswith("0x") else a.raw))
     print(f"chain {tx.chain_id} | sender {tx.sender} | nonce {tx.nonce}")
@@ -500,16 +746,17 @@ def cmd_inspect(a):
 
 
 def main():
-    global RPC
+    global RPC, STATE
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--rpc", default=None)
+    p.add_argument("--state", default="state", help="state file .devnet/hegota/NAME.json (default: state)")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init").add_argument("--force", action="store_true")
     sub.add_parser("status")
     d = sub.add_parser("deploy")
     d.add_argument("--amount", default="0.1", help="ETH sent from the EOA to the new account")
     d.add_argument("--force", action="store_true", help="deploy a new set with a new LMS key; the old state is kept")
-    for name, default in (("txparam", "b0"), ("hasclaim", "b4"), ("approve", "aa")):
+    for name, default in OPCODES:
         d.add_argument(f"--{name}", default=default, help=f"opcode byte in hex if the client differs (spec: {default})")
     sn = sub.add_parser("send")
     sn.add_argument("--to", required=True)
@@ -520,11 +767,25 @@ def main():
     sn.add_argument("--last-key", action="store_true", help="allow the last key of this nonce (signed without expiry)")
     sn.add_argument("--claim-gas", type=int, default=fp.FIRST_SEND_CLAIM_GAS,
                     help="PROOF frame limit to start from (default %(default)s until the devnet's real cost is known)")
+    dw = sub.add_parser("deploy-wallet")
+    dw.add_argument("--force", action="store_true", help="deploy another QRACDelegateWallet")
+    mg = sub.add_parser("migrate")
+    mg.add_argument("--name", default="migrated", help="state file of the migrated EOA (default: migrated)")
+    mg.add_argument("--amount", default="0.1", help="ETH sent from the setup EOA to the EOA before it migrates")
+    mg.add_argument("--dry-run", action="store_true")
+    mg.add_argument("--new-tree", action="store_true",
+                    help="sign another migration with a new LMS tree (fees 10%% higher) instead of re-sending")
+    mg.add_argument("--check-ecdsa", action="store_true",
+                    help="afterwards, ask the node to take an ordinary ECDSA transaction from the migrated EOA (it "
+                         "must refuse it)")
+    mg.add_argument("--claim-gas", type=int, default=fp.FIRST_SEND_CLAIM_GAS)
     sub.add_parser("inspect").add_argument("raw")
     a = p.parse_args()
     if a.rpc:
         RPC = a.rpc
-    {"init": cmd_init, "status": cmd_status, "deploy": cmd_deploy, "send": cmd_send, "inspect": cmd_inspect}[a.cmd](a)
+    STATE = state_path(a.state)
+    {"init": locked(cmd_init), "status": cmd_status, "deploy": locked(cmd_deploy), "send": cmd_send,
+     "deploy-wallet": locked(cmd_deploy_wallet), "migrate": cmd_migrate, "inspect": cmd_inspect}[a.cmd](a)
 
 
 if __name__ == "__main__":

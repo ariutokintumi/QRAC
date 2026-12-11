@@ -1,57 +1,19 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
+import {QRACFrameOpsClient} from "./QRACFrameOpsClient.sol";
 import {QRACProofAccountCore} from "./QRACProofAccountCore.sol";
 
 /// @title QRAC proof account, network build for hegota-devnet-0 (EIP-8141 with PROOF frames; DRAFT, not deployed)
-/// @notice QRACProofAccountCore with the EIP-8141 instructions reached through QRACFrameOps, a fixed Yul helper:
-///         TXPARAM and HASCLAIM by STATICCALL, APPROVE by DELEGATECALL (so ADDRESS is this account, as APPROVE
-///         requires). The spec's own canonical paymaster runs its pay path the same way, since solc cannot emit these
-///         instructions; the public mempool allows helper contracts during validation, DELEGATECALL included.
-/// @dev    The helper is immutable and fully trusted: code it runs through DELEGATECALL can approve for this account.
-///         It has no storage, no calls and no owner (contracts/hegota/QRACFrameOps.yul). Deploy it once per network
-///         with the opcode numbers the client uses.
-contract QRACProofAccount is QRACProofAccountCore {
-    address public immutable frameOps;
-
-    uint256 private constant OP_TXPARAM = 0;
-    uint256 private constant OP_HASCLAIM = 1;
-    uint256 private constant OP_APPROVE = 2;
-    uint256 private constant TXPARAM_NONCE = 0x01;
-    uint256 private constant TXPARAM_SIG_HASH = 0x08;
-
-    error BadFrameOps();
-    error FrameOpFailed();
-
+/// @notice A new account at its own address: QRACProofAccountCore with the EIP-8141 instructions reached through
+///         QRACFrameOps (see QRACFrameOpsClient). The constructor installs the first LMS key tree, starting at nonce 0.
+///         An existing EOA that wants to keep its address delegates to QRACDelegateWallet instead (EIP-7851).
+contract QRACProofAccount is QRACFrameOpsClient {
     constructor(address lmsClaimVerifier_, address frameOps_, bytes memory initialLmsPublicKey)
-        QRACProofAccountCore(lmsClaimVerifier_, initialLmsPublicKey)
+        QRACProofAccountCore(lmsClaimVerifier_)
+        QRACFrameOpsClient(frameOps_)
     {
-        if (frameOps_.code.length == 0) revert BadFrameOps();
-        frameOps = frameOps_;
-    }
-
-    function _txNonce() internal view override returns (uint256) {
-        return _txParam(TXPARAM_NONCE);
-    }
-
-    function _sigHash() internal view override returns (bytes32) {
-        return bytes32(_txParam(TXPARAM_SIG_HASH));
-    }
-
-    function _hasClaim(address verifier, bytes32 key, bytes32 message) internal view override returns (bool) {
-        (bool ok, bytes memory ret) = frameOps.staticcall(abi.encode(OP_HASCLAIM, verifier, key, message));
-        if (!ok || ret.length != 32) revert FrameOpFailed();
-        return abi.decode(ret, (uint256)) == 1;
-    }
-
-    function _approve(uint256 scope) internal override {
-        (bool ok,) = frameOps.delegatecall(abi.encode(OP_APPROVE, scope));
-        if (!ok) revert FrameOpFailed();
-    }
-
-    function _txParam(uint256 param) private view returns (uint256) {
-        (bool ok, bytes memory ret) = frameOps.staticcall(abi.encode(OP_TXPARAM, param));
-        if (!ok || ret.length != 32) revert FrameOpFailed();
-        return abi.decode(ret, (uint256));
+        _checkNewTree(initialLmsPublicKey);
+        _install(initialLmsPublicKey, 0);
     }
 }

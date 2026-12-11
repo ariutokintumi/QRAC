@@ -18,11 +18,13 @@ from eth_utils import keccak  # noqa: E402
 
 from qrac import frametx_proof as fp  # noqa: E402
 from qrac import lms  # noqa: E402
-from qrac.evm import Chain, compile_contracts  # noqa: E402
+from qrac.evm import Chain, calldata, compile_contracts  # noqa: E402
+from eth_account import Account  # noqa: E402
 
 ACCOUNT = "0x57be351EC269C8fbA85AE0c1F60BB5777844ac2e"
 VERIFIER = "0x96F12dA4773144d23cb5ECea18C97921f11DaE1D"
 TO = "0x8943545177806ED17B9F23F0a21ee5948eCaa776"
+WALLET = "0x4C2F7092C2aE51D986bEFEe378e50BD4dB99C901"
 
 
 def small_tx(proof=b"\x07" * 100, key=b"\x01" * 32, msg=bytes(32)):
@@ -155,9 +157,9 @@ class QracTransactionTest(unittest.TestCase):
             return replace(tx, max_fee=tx.max_gas() * 3 * 10**9)  # the fee follows the limit, and is signed too
         return fp.fit_claim_gas(at, self.key, q)
 
-    def verifier_execution(self, tx):
+    def verifier_execution(self, tx, index=0):
         """Run the PROOF frame on the verifier as the protocol does: key || sig_hash || proof (zero msg resolved)."""
-        data = bytes(tx.frames[0].data)
+        data = bytes(tx.frames[index].data)
         call = data[:32] + tx.sig_hash() + data[64:]
         r = self.chain.transact(self.verifier, call)
         return r.status, r.gas_used - 21_000 - sum(16 if b else 4 for b in call)
@@ -229,6 +231,132 @@ class QracTransactionTest(unittest.TestCase):
         self.assertGreater(bumped.max_priority_fee_per_gas * 10, first["max_priority_fee_per_gas"] * 11)
 
 
+    def build_migration(self, nonce=4):
+        eoa_key = bytes([7]) * 32
+        def at(limit):
+            tx = fp.migration_tx(7_000_001, Account.from_key(eoa_key).address, nonce, WALLET, self.pk, self.verifier,
+                                 limit, 0, 10**9)
+            return replace(tx, max_fee=tx.max_gas() * 3 * 10**9)
+        tx, _ = fp.fit_claim_gas(at, self.key, fp.POSSESSION_KEY)
+        return eoa_key, tx
+
+    def test_migration_transaction(self):
+        """An EOA moves to the delegate wallet: its ECDSA proof, the new tree's possession proof, the default code's
+        approval, the set-delegate operation and initialize() in one atomic batch."""
+        eoa_key, tx = self.build_migration()
+        eoa = Account.from_key(eoa_key).address
+        tx.check()
+        self.assertEqual([f.mode for f in tx.frames],
+                         [fp.MODE_PROOF, fp.MODE_PROOF, fp.MODE_VERIFY, fp.MODE_SENDER, fp.MODE_SENDER])
+        self.assertEqual([f.flags for f in tx.frames], [0, 0, fp.SCOPE_EXECUTION_AND_PAYMENT, fp.FLAG_ATOMIC_BATCH, 0])
+        self.assertEqual([f.target for f in tx.frames[2:]], [None, None, None])  # the EOA itself
+        self.assertEqual(bytes(tx.frames[2].data), b"")  # the default code refuses VERIFY data
+        self.assertEqual(bytes(tx.frames[3].data), fp.SET_DELEGATE_SELECTOR + bytes.fromhex(WALLET[2:]))
+        self.assertEqual(bytes(tx.frames[4].data), calldata("initialize(bytes)", ["bytes"], [self.pk]))
+        self.assertEqual(bytes(tx.frames[1].data)[:32], fp.claim_key(self.pk, 1023))
+        signed = fp.sign_claim(fp.sign_secp256k1(tx, eoa_key), self.key, fp.POSSESSION_KEY, proof_index=1)
+        self.assertEqual(signed.sig_hash(), tx.sig_hash())
+        self.assertEqual(fp.FrameTx.from_raw(signed.raw()).tx_hash(), signed.tx_hash())
+        # frame 0 holds for the spec's secp256k1 verifier, with the zero msg resolved to the signature hash
+        d0 = bytes(signed.frames[0].data)
+        self.assertEqual(d0[:32], bytes(12) + bytes.fromhex(eoa[2:]))
+        self.assertTrue(fp.secp256k1_verifier(d0[:32] + tx.sig_hash() + d0[64:]))
+        self.assertLessEqual(int.from_bytes(d0[97:129], "big"), fp.SECP256K1N // 2)
+        self.assertFalse(fp.secp256k1_verifier(d0[:32] + keccak(b"other") + d0[64:]))
+        # frame 1 holds for the real claim verifier
+        self.assertEqual(self.verifier_execution(signed, 1)[0], 1)
+        self.assertEqual(self.verifier_execution(replace(signed, nonce=5), 1)[0], 0)
+        with self.assertRaises(ValueError):
+            fp.sign_secp256k1(tx, bytes([8]) * 32)  # another key: the frame claims this EOA's address
+        print(f"\n  [hegota] migration transaction: {len(signed.raw()):,} bytes, max gas {tx.max_gas():,} "
+              f"(state {sum(f.state_gas for f in tx.frames):,}, possession claim limit {tx.frames[1].execution_gas:,})")
+
+    def test_cli_migration_reserves_before_signing_and_never_signs_twice(self):
+        """`migrate` against a fake node: the possession key is on disk before the signature exists, a second run
+        re-sends the same bytes, and --new-tree keeps the old tree's state and beats its fees by 10%."""
+        import argparse
+        import json
+        import tempfile
+
+        import hegota
+        names = ("STATE_DIR", "STATE", "rpc", "base_fee", "balance", "code_size", "call", "broadcast", "verify_migrated")
+        saved = {n: getattr(hegota, n) for n in names}
+        sent = []
+        main_key = bytes([9]) * 32
+        with tempfile.TemporaryDirectory() as d:
+            helper = "0x" + hegota.opcode_helper(argparse.Namespace())["runtime"].lower()
+
+            def fake_rpc(method, params=None):
+                if method == "eth_getCode":
+                    return helper if params[0] == TO else "0x"  # the opcode helper, and an EOA without code
+                return {"eth_chainId": hex(7_000_001), "eth_getTransactionCount": "0x0"}[method]
+
+            def fake_call(to, sig, types=(), args=(), out=None):
+                return {"scheme()": [255], "lmsClaimVerifier()": [self.verifier], "frameOps()": [TO]}[sig]
+
+            def fake_broadcast(st, entry):
+                with open(st["_path"], encoding="utf-8") as f:
+                    on_disk = json.load(f)["journal"]
+                sent.append((entry, on_disk))
+
+            try:
+                hegota.STATE_DIR, hegota.STATE = d, os.path.join(d, "state.json")
+                hegota.rpc, hegota.base_fee, hegota.call = fake_rpc, (lambda: 10**9), fake_call
+                hegota.balance, hegota.code_size = (lambda addr: 10**18), (lambda addr: 100)
+                hegota.broadcast, hegota.verify_migrated = fake_broadcast, (lambda m, args: None)
+                main = {"_path": hegota.STATE, "eoa_key": main_key.hex(), "eoa": Account.from_key(main_key).address,
+                        "chain_id": 7_000_001, "frame_ops": TO, "verifier": self.verifier, "wallet": WALLET,
+                        "journal": []}
+                hegota.save(main)
+                args = argparse.Namespace(name="migrated", amount="0.1", dry_run=False, new_tree=False,
+                                          check_ecdsa=False, claim_gas=fp.FIRST_SEND_CLAIM_GAS)
+                with self.assertRaises(SystemExit):  # no LMS transaction included yet: the helper is not proven
+                    hegota.cmd_migrate(args)
+                main["journal"] = [{"q": 0, "nonce": 1, "status": "included", "frames": [1, 1, 1]}]
+                hegota.save(main)
+                hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": True}))  # nothing reserved or signed
+                m = hegota.load(hegota.state_path("migrated"))
+                self.assertEqual((m["journal"], m["migrated"], sent), ([], False, []))
+                hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": False}))
+                entry, on_disk = sent[-1]
+                self.assertEqual(on_disk[0]["q"], 1023)
+                self.assertEqual(on_disk[0]["raw"], entry["raw"])  # persisted before broadcast
+                tx = fp.FrameTx.from_raw(bytes.fromhex(entry["raw"][2:]))
+                self.assertEqual(tx.sender, m["eoa"])
+                d0 = bytes(tx.frames[0].data)
+                self.assertTrue(fp.secp256k1_verifier(d0[:32] + tx.sig_hash() + d0[64:]))
+                self.assertEqual(self.verifier_execution(tx, 1)[0], 1)
+                self.assertEqual(bytes(tx.frames[1].data)[64:120].hex(), m["public_key"])
+                # again: the same bytes, no new signature
+                hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": False}))
+                self.assertEqual(sent[-1][0]["raw"], entry["raw"])
+                self.assertEqual(len(hegota.load(hegota.state_path("migrated"))["journal"]), 1)
+                # an interrupted run (reserved, never signed) neither signs again nor re-sends: it asks for --new-tree
+                path = hegota.state_path("migrated")
+                with open(path, encoding="utf-8") as f:
+                    whole = json.load(f)
+                bare = [{k: v for k, v in e.items() if k not in ("raw", "tx_hash", "kind")} for e in whole["journal"]]
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump({**whole, "journal": bare}, f)
+                with self.assertRaises(SystemExit):
+                    hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": False}))
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(whole, f)
+                # --new-tree: the old state is kept, the new migration uses another tree and beats both fees by 10%
+                hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": False, "new_tree": True}))
+                again = fp.FrameTx.from_raw(bytes.fromhex(sent[-1][0]["raw"][2:]))
+                self.assertNotEqual(bytes(again.frames[1].data)[64:120], bytes(tx.frames[1].data)[64:120])
+                self.assertGreater(again.max_fee * 10, tx.max_fee * 11)
+                self.assertGreater(again.max_priority_fee_per_gas * 10, tx.max_priority_fee_per_gas * 11)
+                kept = [f for f in os.listdir(d) if f.startswith("migrated.") and f.endswith(".before-new-tree.json")]
+                self.assertEqual(len(kept), 1)
+                with open(os.path.join(d, kept[0]), encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["public_key"], m["public_key"])
+            finally:
+                for n, v in saved.items():
+                    setattr(hegota, n, v)
+
+
 class CliJournalTest(unittest.TestCase):
     """tools/hegota.py: the journal decides alone which key signs, and four burnt keys never happen by accident."""
 
@@ -281,6 +409,30 @@ class CliJournalTest(unittest.TestCase):
                     hegota.reserve_key(s, 5, 20)
                 with open(hegota.STATE, encoding="utf-8") as f:
                     self.assertEqual([e["q"] for e in json.load(f)["journal"]], [20])  # on disk before signing
+            finally:
+                hegota.STATE_DIR, hegota.STATE = saved
+
+    def test_save_never_drops_a_reservation_another_command_wrote(self):
+        """A command that loaded the state before another one reserved a key cannot write its old copy back."""
+        import tempfile
+
+        import hegota
+        saved = hegota.STATE_DIR, hegota.STATE
+        with tempfile.TemporaryDirectory() as d:
+            hegota.STATE_DIR, hegota.STATE = d, os.path.join(d, "state.json")
+            try:
+                hegota.save({"public_key": "aa", "journal": []})
+                stale = hegota.load()  # e.g. deploy-wallet, waiting for a receipt
+                fresh = hegota.load()  # meanwhile `send` reserves key 20
+                hegota.reserve_key(fresh, 5, 20)
+                stale["wallet"] = "0x" + "11" * 20
+                with self.assertRaises(SystemExit):
+                    hegota.save(stale)
+                self.assertEqual([e["q"] for e in hegota.load()["journal"]], [20])
+                hegota.save({**hegota.load(), "wallet": "0x" + "11" * 20})  # reloaded: fine
+                renewed = {"public_key": "bb", "journal": []}  # a new tree (archived first by the command) may reset it
+                renewed["_path"] = hegota.STATE
+                hegota.save(renewed)
             finally:
                 hegota.STATE_DIR, hegota.STATE = saved
 

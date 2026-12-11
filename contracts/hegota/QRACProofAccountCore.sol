@@ -25,6 +25,10 @@ pragma solidity ^0.8.24;
 ///         rotation frame writes a new lmsKeyUsed slot: give it state gas (about 100,000), and check its status before
 ///         signing with the new tree.
 ///
+///         Storage lives in one ERC-7201 namespace (qrac.proofaccount.v1), so the same logic can also run as the code
+///         of an account that delegates to it (QRACDelegateWallet, EIP-7851) without touching storage that an earlier
+///         delegation of that account may have left behind.
+///
 /// @dev    The EIP-8141 opcodes (TXPARAM 0xb0, HASCLAIM 0xb4, APPROVE 0xaa as of spec@4ac9c0fd) are behind the virtual
 ///         functions below: their numbers are confirmed only when the network launches, and solc does not know them.
 ///         The VERIFY frame data is `validate(uint32 q)`: it is covered by the signature hash, so q cannot be changed.
@@ -34,9 +38,10 @@ pragma solidity ^0.8.24;
 abstract contract QRACProofAccountCore {
     uint256 public constant LEAVES_PER_NONCE = 4;
     uint256 public constant CAPACITY = 1024;
-    /// The one-time key a new tree signs with in its rotation transaction; never accepted by validate().
+    /// The one-time key a new tree signs with in its installing transaction; never accepted by validate().
     uint32 public constant POSSESSION_KEY = 1023;
     address public constant LEANSPHINCS_VERIFIER = address(0x81a3); // provisional devnet assignment (EIP-8141)
+    uint8 public constant SCHEME_NONE = 0;
     uint8 public constant SCHEME_LMS = 1;
     uint8 public constant SCHEME_LEANSPHINCS = 2;
     uint256 internal constant APPROVE_EXECUTION_AND_PAYMENT = 0x3;
@@ -45,14 +50,20 @@ abstract contract QRACProofAccountCore {
 
     address public immutable lmsClaimVerifier;
 
-    uint8 public scheme;
-    uint64 public epoch;
-    uint64 public epochNonceBase;
-    bytes public lmsPublicKey; // 56 bytes: u32 lmsType || u32 otsType || I || root
-    bytes32 public leanPublicKey;
-    /// keccak256 of every LMS public key this account ever installed. A key tree is never installed twice: its used
-    /// one-time keys would become valid again under a new epochNonceBase.
-    mapping(bytes32 => bool) public lmsKeyUsed;
+    /// @custom:storage-location erc7201:qrac.proofaccount.v1
+    struct AccountStorage {
+        uint8 scheme;
+        uint64 epoch;
+        uint64 epochNonceBase;
+        bytes32 leanPublicKey;
+        bytes lmsPublicKey; // 56 bytes: u32 lmsType || u32 otsType || I || root
+        /// keccak256 of every LMS public key this account ever installed. A key tree is never installed twice: its used
+        /// one-time keys would become valid again under a new epochNonceBase.
+        mapping(bytes32 => bool) lmsKeyUsed;
+    }
+
+    /// keccak256(abi.encode(uint256(keccak256("qrac.proofaccount.v1")) - 1)) & ~bytes32(uint256(0xff))
+    bytes32 internal constant STORAGE_LOCATION = 0x4551ce89a6ff41d4e15be7c8aba981fd41b841f956767df10986a8eb79cee000;
 
     error NotSelf();
     error BadPublicKey();
@@ -64,16 +75,45 @@ abstract contract QRACProofAccountCore {
     error BadVerifier();
     error KeyAlreadyUsed(bytes32 fingerprint);
     error KeyReservedForRotation();
+    error NonceOverflow();
 
     event SchemeChanged(uint8 scheme, uint64 epoch, uint64 epochNonceBase);
 
-    constructor(address lmsClaimVerifier_, bytes memory initialLmsPublicKey) {
-        if (initialLmsPublicKey.length != 56 || bytes8(initialLmsPublicKey) != LMS_H10_W4) revert BadPublicKey();
+    constructor(address lmsClaimVerifier_) {
         if (lmsClaimVerifier_.code.length == 0) revert BadVerifier();
         lmsClaimVerifier = lmsClaimVerifier_;
-        lmsPublicKey = initialLmsPublicKey;
-        lmsKeyUsed[keccak256(initialLmsPublicKey)] = true;
-        scheme = SCHEME_LMS;
+    }
+
+    function _s() internal pure returns (AccountStorage storage $) {
+        assembly {
+            $.slot := STORAGE_LOCATION
+        }
+    }
+
+    // ------------------------------------------------------------------ state (same getters as plain state variables)
+
+    function scheme() public view returns (uint8) {
+        return _s().scheme;
+    }
+
+    function epoch() public view returns (uint64) {
+        return _s().epoch;
+    }
+
+    function epochNonceBase() public view returns (uint64) {
+        return _s().epochNonceBase;
+    }
+
+    function lmsPublicKey() public view returns (bytes memory) {
+        return _s().lmsPublicKey;
+    }
+
+    function leanPublicKey() public view returns (bytes32) {
+        return _s().leanPublicKey;
+    }
+
+    function lmsKeyUsed(bytes32 fingerprint) public view returns (bool) {
+        return _s().lmsKeyUsed[fingerprint];
     }
 
     // ------------------------------------------------------------------ the VERIFY frame
@@ -82,17 +122,20 @@ abstract contract QRACProofAccountCore {
     ///         post-quantum claim of the current scheme over its signature hash.
     /// @param q One-time key of the LMS signature (ignored for leanSPHINCS). Signed: it is part of the frame data.
     function validate(uint32 q) external {
+        AccountStorage storage $ = _s();
         bytes32 h = _sigHash();
-        if (scheme == SCHEME_LMS) {
+        uint8 current = $.scheme;
+        if (current == SCHEME_LMS) {
             uint256 n = _txNonce();
-            if (n < epochNonceBase) revert NonceBeforeEpoch();
-            uint256 from = (n - epochNonceBase) * LEAVES_PER_NONCE;
+            uint256 base = $.epochNonceBase;
+            if (n < base) revert NonceBeforeEpoch();
+            uint256 from = (n - base) * LEAVES_PER_NONCE;
             if (from + LEAVES_PER_NONCE > CAPACITY) revert KeyTreeExhausted();
             if (q < from || q >= from + LEAVES_PER_NONCE) revert KeyOutsideWindow(q, from, from + LEAVES_PER_NONCE);
             if (q == POSSESSION_KEY) revert KeyReservedForRotation();
             if (!_hasClaim(lmsClaimVerifier, claimKey(q), h)) revert NoClaim();
-        } else if (scheme == SCHEME_LEANSPHINCS) {
-            if (!_hasClaim(LEANSPHINCS_VERIFIER, leanPublicKey, h)) revert NoClaim();
+        } else if (current == SCHEME_LEANSPHINCS) {
+            if (!_hasClaim(LEANSPHINCS_VERIFIER, $.leanPublicKey, h)) revert NoClaim();
         } else {
             revert UnknownScheme();
         }
@@ -101,10 +144,10 @@ abstract contract QRACProofAccountCore {
 
     /// @notice The claim key QRACLMSClaimVerifier proves for one-time key q of the current LMS key.
     function claimKey(uint32 q) public view returns (bytes32) {
-        return keccak256(abi.encodePacked(lmsPublicKey, bytes4(q)));
+        return keccak256(abi.encodePacked(_s().lmsPublicKey, bytes4(q)));
     }
 
-    /// @notice The claim key of one-time key q of any LMS public key (for the rotation's proof of possession).
+    /// @notice The claim key of one-time key q of any LMS public key (for the proof of possession of a new tree).
     function claimKeyOf(bytes memory publicKey, uint32 q) public pure returns (bytes32) {
         return keccak256(abi.encodePacked(publicKey, bytes4(q)));
     }
@@ -118,32 +161,60 @@ abstract contract QRACProofAccountCore {
 
     /// @notice New LMS key tree (also the way back from leanSPHINCS). It starts at the next nonce.
     function rotateLms(bytes calldata newLmsPublicKey) external onlySelf {
-        if (newLmsPublicKey.length != 56 || bytes8(newLmsPublicKey[0:8]) != LMS_H10_W4) revert BadPublicKey();
-        // any key tree installed before (the current one, or one left for leanSPHINCS) would make its used one-time
-        // keys valid again in the new epoch
-        bytes32 fingerprint = keccak256(newLmsPublicKey);
-        if (lmsKeyUsed[fingerprint]) revert KeyAlreadyUsed(fingerprint);
-        // proof of possession: the new tree's reserved key signed this same transaction
-        if (!_hasClaim(lmsClaimVerifier, claimKeyOf(newLmsPublicKey, POSSESSION_KEY), _sigHash())) revert NoClaim();
-        lmsKeyUsed[fingerprint] = true;
-        lmsPublicKey = newLmsPublicKey;
-        epoch += 1;
-        epochNonceBase = uint64(_txNonce() + 1);
-        scheme = SCHEME_LMS;
-        emit SchemeChanged(SCHEME_LMS, epoch, epochNonceBase);
+        uint8 current = _s().scheme;
+        if (current != SCHEME_LMS && current != SCHEME_LEANSPHINCS) revert UnknownScheme();
+        _checkNewTree(newLmsPublicKey);
+        _requirePossession(newLmsPublicKey);
+        _install(newLmsPublicKey, _nextNonce());
+        AccountStorage storage $ = _s();
+        $.epoch += 1;
+        emit SchemeChanged(SCHEME_LMS, $.epoch, $.epochNonceBase);
     }
 
     /// @notice Accept a protocol leanSPHINCS claim instead of LMS (stateless: no one-time key window).
     function switchToLeanSphincs(bytes32 newLeanPublicKey) external onlySelf {
+        AccountStorage storage $ = _s();
+        if ($.scheme != SCHEME_LMS && $.scheme != SCHEME_LEANSPHINCS) revert UnknownScheme();
         if (newLeanPublicKey == bytes32(0)) revert BadPublicKey();
         // proof of possession: this transaction also carries a leanSPHINCS claim by the new key over its signature hash
         if (!_hasClaim(LEANSPHINCS_VERIFIER, newLeanPublicKey, _sigHash())) revert NoClaim();
-        leanPublicKey = newLeanPublicKey;
-        scheme = SCHEME_LEANSPHINCS;
-        emit SchemeChanged(SCHEME_LEANSPHINCS, epoch, epochNonceBase);
+        $.leanPublicKey = newLeanPublicKey;
+        $.scheme = SCHEME_LEANSPHINCS;
+        emit SchemeChanged(SCHEME_LEANSPHINCS, $.epoch, $.epochNonceBase);
     }
 
-    receive() external payable {}
+    receive() external payable virtual {}
+
+    // ------------------------------------------------------------------ installing a key tree
+
+    /// The only parameter set accepted, and a tree this account never installed: any key tree installed before (the
+    /// current one, or one left for leanSPHINCS) would make its used one-time keys valid again in the new epoch.
+    function _checkNewTree(bytes memory publicKey) internal view {
+        if (publicKey.length != 56 || bytes8(publicKey) != LMS_H10_W4) revert BadPublicKey();
+        bytes32 fingerprint = keccak256(publicKey);
+        if (_s().lmsKeyUsed[fingerprint]) revert KeyAlreadyUsed(fingerprint);
+    }
+
+    /// Proof of possession: the new tree's reserved key signed this same transaction.
+    function _requirePossession(bytes memory publicKey) internal view {
+        if (!_hasClaim(lmsClaimVerifier, claimKeyOf(publicKey, POSSESSION_KEY), _sigHash())) revert NoClaim();
+    }
+
+    /// The account nonce after this transaction's (a new tree starts there). Reverts instead of wrapping.
+    function _nextNonce() internal view returns (uint64) {
+        uint256 n = _txNonce();
+        if (n >= type(uint64).max) revert NonceOverflow();
+        return uint64(n + 1);
+    }
+
+    /// Install a checked LMS tree, starting at account nonce `nonceBase`. Writes every field it relies on.
+    function _install(bytes memory publicKey, uint64 nonceBase) internal {
+        AccountStorage storage $ = _s();
+        $.lmsKeyUsed[keccak256(publicKey)] = true;
+        $.lmsPublicKey = publicKey;
+        $.epochNonceBase = nonceBase;
+        $.scheme = SCHEME_LMS;
+    }
 
     // ------------------------------------------------------------------ EIP-8141 opcodes (implemented per network)
 

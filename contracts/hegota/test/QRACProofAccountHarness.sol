@@ -10,7 +10,10 @@ contract QRACProofAccountHarness is QRACProofAccountCore {
     bytes32 public fakeSigHash;
     mapping(bytes32 => bool) public fakeClaims;
 
-    constructor(address verifier, bytes memory pk) QRACProofAccountCore(verifier, pk) {}
+    constructor(address verifier, bytes memory pk) QRACProofAccountCore(verifier) {
+        _checkNewTree(pk);
+        _install(pk, 0);
+    }
 
     function setTx(uint256 nonce, bytes32 sigHash) external {
         fakeNonce = nonce;

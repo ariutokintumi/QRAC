@@ -14,6 +14,9 @@ QRACLMSClaimVerifier in pure context (claim key = keccak(publicKey || u32 q), si
 keccak("QRAC.FrameClaim.v1") || sig_hash), and the account's VERIFY frame calls validate(uint32 q), which asks HASCLAIM
 for that claim over TXPARAM(0x08) and approves execution and payment.
 
+An existing EOA moves to a QRAC wallet (QRACDelegateWallet, EIP-7851) with migration_tx: its own ECDSA proof, the new
+tree's proof of possession, the default code's approval, the set-delegate operation and initialize() in one batch.
+
 The Daisugi profile (signatures inside the transaction, EIP-8250) is tools/qrac/frametx_sig.py and does not change.
 """
 
@@ -405,3 +408,99 @@ def sign_claim(tx: FrameTx, key: lms.LmsPrivateKey, q: int, proof_index: int = 0
         raise ValueError("this proof frame does not claim one-time key q of this key")
     signature = key.sign(q, claim_message(tx.sig_hash()))
     return with_proof(tx, proof_index, public_key + signature)
+
+
+# --- Moving an existing EOA to a QRAC wallet (QRACDelegateWallet, EIP-7851) --------------------------------------------
+#
+# One transaction signed by the EOA's ECDSA key (EIP-8141 example 1c), from an account without code:
+#   0 PROOF  SECP256K1_VERIFIER: the EOA's signature over the signature hash (v || r || s, v the recovery id 0 or 1)
+#   1 PROOF  QRACLMSClaimVerifier: the new tree's POSSESSION_KEY (1023) over the same signature hash
+#   2 VERIFY the EOA (default code): approves execution and payment on frame 0's claim
+#   3 SENDER the EOA, ATOMIC_BATCH: set-delegate to the wallet (0xef0101 || wallet, ECDSA off for good)
+#   4 SENDER the EOA: initialize(newLmsPublicKey), already running the wallet; if it fails, frame 3 is undone
+# From the next nonce on the account sends like any QRAC proof account (qrac_proof_tx, window 0..3 at nonce + 1).
+
+POSSESSION_KEY = 1023
+SECP256K1_PROOF_LENGTH = 65
+SECP256K1N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+# The spec's own example gives this proof frame 3,100 (3,000 to verify plus a warm access); the margin covers a cold
+# access of the verifier address if a client charges one. Unused gas is refunded.
+SECP256K1_PROOF_GAS = 6_100
+DEFAULT_VERIFY_GAS = 10_000  # the default code: entry access of the sender, the claim lookup and APPROVE
+SET_DELEGATE_GAS = 15_000  # SETSELFDELEGATE_WRITE_GAS (9,000) plus the frame's entry access
+# STATE_BYTES_PER_AUTH_BASE * CPSB (35,190) for the new delegation indicator, doubled: if the frame ran out, the
+# batch would end with ECDSA still on, but the nonce, the fee and the tree's possession key would be spent.
+SET_DELEGATE_STATE_GAS = 2 * 23 * 1_530
+NEW_SLOT_STATE_GAS = 64 * 1_530  # STATE_BYTES_PER_STORAGE_SET * CPSB (97,920)
+# initialize(): about 157,000 gas on a Cancun EVM, all included; it writes five new slots (scheme and nonce base, the
+# 56-byte public key in three, the key's lmsKeyUsed entry), plus one slot of margin (unused state gas is refunded; if
+# the frame ran out, the batch would undo the delegation and ECDSA would stay on).
+INITIALIZE_GAS = 200_000
+INITIALIZE_STATE_GAS = 6 * NEW_SLOT_STATE_GAS
+INITIALIZE_SELECTOR = keccak(text="initialize(bytes)")[:4]
+
+
+def initialize_data(public_key: bytes) -> bytes:
+    """Data of frame 4: initialize(bytes newLmsPublicKey), ABI-encoded."""
+    if len(public_key) != PUBLIC_KEY_LENGTH or public_key[:8] != LMS_H10_W4:
+        raise ValueError("an LMS H10/W4 public key (56 bytes)")
+    return (INITIALIZE_SELECTOR + (32).to_bytes(32, "big") + len(public_key).to_bytes(32, "big")
+            + bytes(public_key) + bytes(-len(public_key) % 32))
+
+
+def migration_tx(chain_id: int, eoa: str, nonce: int, wallet: str, public_key: bytes, verifier: str,
+                 claim_gas_limit: int, max_fee: int, max_priority_fee_per_gas: int) -> FrameTx:
+    """An unsigned migration of `eoa` to `wallet` with a new LMS tree. Sign it with sign_secp256k1 (proof 0) and
+    sign_claim(tx, key, POSSESSION_KEY, proof_index=1), in either order: both sign the same signature hash."""
+    if len(public_key) != PUBLIC_KEY_LENGTH or public_key[:8] != LMS_H10_W4:
+        raise ValueError("an LMS H10/W4 public key (56 bytes)")
+    frames = [
+        proof_frame(SECP256K1_VERIFIER, bytes(12) + _bytes(eoa), bytes(SECP256K1_PROOF_LENGTH), SECP256K1_PROOF_GAS),
+        proof_frame(verifier, claim_key(public_key, POSSESSION_KEY), bytes(public_key) + bytes(SIGNATURE_LENGTH),
+                    claim_gas_limit),
+        Frame(MODE_VERIFY, SCOPE_EXECUTION_AND_PAYMENT, None, DEFAULT_VERIFY_GAS, 0, 0, b""),
+        Frame(MODE_SENDER, FLAG_ATOMIC_BATCH, None, SET_DELEGATE_GAS, SET_DELEGATE_STATE_GAS, 0, set_delegate_data(wallet)),
+        Frame(MODE_SENDER, 0, None, INITIALIZE_GAS, INITIALIZE_STATE_GAS, 0, initialize_data(public_key)),
+    ]
+    return FrameTx(chain_id=chain_id, sender=to_checksum_address(eoa), frames=frames, nonce=nonce, max_fee=max_fee,
+                   max_priority_fee_per_gas=max_priority_fee_per_gas)
+
+
+def secp256k1_proof(sig_hash: bytes, private_key: bytes) -> bytes:
+    """The SECP256K1_VERIFIER proof of a raw 32-byte hash: v (recovery id 0 or 1) || r || s, s in the lower half."""
+    from eth_keys import keys  # eth-account's dependency; only the CLI and the tests sign
+
+    sig = keys.PrivateKey(private_key).sign_msg_hash(sig_hash)
+    v, r, s = sig.v, sig.r, sig.s
+    if s > SECP256K1N // 2:  # canonical low-s form, the only one the verifier accepts
+        s, v = SECP256K1N - s, v ^ 1
+    return bytes([v]) + r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def sign_secp256k1(tx: FrameTx, private_key: bytes, proof_index: int = 0) -> FrameTx:
+    """The EOA's signature over the signature hash, put in its SECP256K1_VERIFIER proof frame."""
+    from eth_keys import keys
+
+    f = tx.frames[proof_index]
+    signer = keys.PrivateKey(private_key).public_key.to_canonical_address()
+    if f.mode != MODE_PROOF or not _same_address(f.target, SECP256K1_VERIFIER) or bytes(f.data)[:32] != bytes(12) + signer:
+        raise ValueError("this proof frame does not claim this key's address at SECP256K1_VERIFIER")
+    return with_proof(tx, proof_index, secp256k1_proof(tx.sig_hash(), private_key))
+
+
+def secp256k1_verifier(data: bytes) -> bool:
+    """The spec's secp256k1_verifier on PROOF data key || msg || proof (msg must already be resolved), for tests."""
+    from eth_keys import keys
+    from eth_keys.exceptions import BadSignature
+
+    if len(data) != 129:
+        return False
+    key, msg, v = data[0:32], data[32:64], data[64]
+    r, s = int.from_bytes(data[65:97], "big"), int.from_bytes(data[97:129], "big")
+    if v > 1 or not 0 < r < SECP256K1N or not 0 < s <= SECP256K1N // 2:
+        return False
+    try:
+        signer = keys.Signature(vrs=(v, r, s)).recover_public_key_from_msg_hash(msg).to_canonical_address()
+    except BadSignature:
+        return False
+    return key == bytes(12) + signer
