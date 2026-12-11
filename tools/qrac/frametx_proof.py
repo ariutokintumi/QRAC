@@ -43,7 +43,10 @@ TX_VALUE_COST = 6_000
 TX_MAX_GAS_LIMIT = 2**24
 MAX_VERIFY_GAS = 100_000  # public mempool: execution limits of the validation prefix, proof frames included
 MAX_VERIFY_STATE_GAS = 500_000
-COLD_ACCOUNT_ACCESS = 2_600  # charged at frame entry; a proof frame always charges its verifier as cold
+# Charged at frame entry; a proof frame always charges a contract verifier as cold. 3,000 with EIP-8038 (the spec
+# prices a contract-verifier proof frame at 3,475 = 475 + 3,000); 2,600 before it. The larger one is used.
+COLD_ACCOUNT_ACCESS = 3_000
+NEW_ACCOUNT_STATE_GAS = 120 * 1_530  # STATE_BYTES_PER_NEW_ACCOUNT * CPSB: value sent to an address that does not exist
 
 # Protocol verifiers (claim-only addresses, provisional devnet assignments)
 SECP256K1_VERIFIER = "0x00000000000000000000000000000000000081a1"
@@ -55,7 +58,7 @@ LEANSPHINCS_GAS = 13_200
 # Deployed like any contract; invalidates the transaction once block.timestamp passes the 8-byte deadline.
 EXPIRY_VERIFIER = "0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf"
 EXPIRY_DATA_LENGTH = 8
-EXPIRY_FRAME_GAS = 5_000  # a cold account access plus 51 gas of code
+EXPIRY_FRAME_GAS = 10_000  # a cold account access plus 51 gas of code, with room for repricing (unused gas is refunded)
 
 # Default code of an account without code: a SENDER frame to itself with this selector and a 20-byte address gives
 # the account an ECDSA-disabled delegation (EIP-7851) to that address. keccak256("setDelegate(address)")[:4].
@@ -183,7 +186,7 @@ class FrameTx:
         """frame_tx_intrinsic_gas: execution-dimension cost fixed by the transaction fields."""
         data_cost = sum(STANDARD_TOKEN_COST * f.data_tokens() for f in self.frames)
         value_cost = sum(TX_VALUE_COST for f in self.frames
-                         if f.value > 0 and f.target is not None and not _same_address(f.target, self.sender))
+                         if f.value > 0 and f.target and not _same_address(f.target, self.sender))
         return FRAME_TX_INTRINSIC_COST + len(self.frames) * FRAME_TX_PER_FRAME_COST + data_cost + value_cost
 
     def floor_gas(self) -> int:
@@ -232,7 +235,7 @@ class FrameTx:
         for i, f in enumerate(self.frames):
             prev = self.frames[i - 1] if i > 0 else None
             need(f.mode in (MODE_DEFAULT, MODE_VERIFY, MODE_SENDER, MODE_PROOF), f"frame {i}: mode")
-            need(f.target is None or len(_bytes(f.target)) == 20, f"frame {i}: target")
+            need(not f.target or len(_bytes(f.target)) == 20, f"frame {i}: target")
             need(0 <= f.value < 2**256 and (f.mode == MODE_SENDER or f.value == 0), f"frame {i}: value only in SENDER")
             need(f.execution_gas >= 0 and f.state_gas >= 0, f"frame {i}: limits")
             total += f.execution_gas + f.state_gas
@@ -245,7 +248,7 @@ class FrameTx:
             else:
                 need(f.flags & ~(SCOPE_MASK | FLAG_ATOMIC_BATCH) == 0, f"frame {i}: reserved flags")
             if f.flags & SCOPE_EXECUTION:
-                need(f.target is None or _same_address(f.target, self.sender), f"frame {i}: execution approval targets the sender")
+                need(not f.target or _same_address(f.target, self.sender), f"frame {i}: execution approval targets the sender")
             if f.flags & FLAG_ATOMIC_BATCH:
                 need(f.mode != MODE_VERIFY, f"frame {i}: no VERIFY in a batch")
                 need(i + 1 < len(self.frames) and self.frames[i + 1].mode != MODE_VERIFY, f"frame {i}: batch needs a next frame")
@@ -307,9 +310,14 @@ LEAVES_PER_NONCE = 4
 CLAIM_BASE_GAS = 46_300
 CLAIM_GAS_PER_STEP = 291
 CLAIM_GAS_MARGIN = 5_000  # a client's gas schedule may differ slightly from the local EVM
+# The model comes from a Cancun EVM; until the first receipts show the devnet's real cost, send with a fixed limit
+# above the worst case (claim_gas(MAX_CLAIM_STEPS) is about 347,000). An over-limit only costs test ETH.
+FIRST_SEND_CLAIM_GAS = 450_000
 MAX_CLAIM_STEPS = 67 * 15  # every digit 0: p = 67 chains of 2^w - 1 = 15 steps
-VERIFY_GAS = 40_000  # validate(q): three helper calls, the scheme and key reads, keccak of the claim key
-SEND_GAS = 30_000  # a SENDER frame with a plain value transfer
+VERIFY_GAS = 60_000  # validate(q) measured about 19,000 to 26,000; room for repricing, and a leanSPHINCS claim (13,200)
+# plus this VERIFY frame still fits MAX_VERIFY_GAS (unused gas is refunded)
+SEND_GAS = 50_000  # a SENDER frame with a plain value transfer
+ROTATE_STATE_GAS = 100_000  # rotateLms writes a new lmsKeyUsed slot
 
 
 def claim_message(sig_hash: bytes) -> bytes:
@@ -374,7 +382,7 @@ def qrac_proof_tx(chain_id: int, account: str, nonce: int, q: int, public_key: b
                    max_priority_fee_per_gas=max_priority_fee_per_gas)
 
 
-def fit_claim_gas(build, key: lms.LmsPrivateKey, q: int, start: int | None = None, max_rounds: int = 64):
+def fit_claim_gas(build, key: lms.LmsPrivateKey, q: int, start: int | None = None, max_rounds: int = 128):
     """Choose the PROOF frame's limit. `build(limit)` returns the unsigned transaction with that limit (the limit and
     the fee derived from it are signed, so each try has another hash and another step count). Starts near the average
     and only goes up, so it ends: at claim_gas(MAX_CLAIM_STEPS) every message fits. Returns (tx, steps)."""

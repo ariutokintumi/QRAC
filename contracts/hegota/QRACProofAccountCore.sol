@@ -19,7 +19,13 @@ pragma solidity ^0.8.24;
 ///         transaction (proof of possession); rotateLms() goes back to LMS. Both are only callable by the account itself,
 ///         in a SENDER frame of a transaction its current scheme approved.
 ///
-/// @dev    The EIP-8141 opcodes (TXPARAM 0xb0, HASCLAIM 0xb4, APPROVE 0xaa as of spec@d44d2fd4) are behind the virtual
+///         rotateLms() also requires proof of possession: a claim by the new tree's last one-time key (POSSESSION_KEY,
+///         1023) over the same signature hash, so a wrong public key can never be installed. That key is reserved for
+///         this: validate() never accepts it, so the last window of a tree (relative nonce 255) has three keys. The
+///         rotation frame writes a new lmsKeyUsed slot: give it state gas (about 100,000), and check its status before
+///         signing with the new tree.
+///
+/// @dev    The EIP-8141 opcodes (TXPARAM 0xb0, HASCLAIM 0xb4, APPROVE 0xaa as of spec@4ac9c0fd) are behind the virtual
 ///         functions below: their numbers are confirmed only when the network launches, and solc does not know them.
 ///         The VERIFY frame data is `validate(uint32 q)`: it is covered by the signature hash, so q cannot be changed.
 ///         The PROOF frame carries msg = 0, which the protocol resolves to the signature hash; validate() asks for the
@@ -28,6 +34,8 @@ pragma solidity ^0.8.24;
 abstract contract QRACProofAccountCore {
     uint256 public constant LEAVES_PER_NONCE = 4;
     uint256 public constant CAPACITY = 1024;
+    /// The one-time key a new tree signs with in its rotation transaction; never accepted by validate().
+    uint32 public constant POSSESSION_KEY = 1023;
     address public constant LEANSPHINCS_VERIFIER = address(0x81a3); // provisional devnet assignment (EIP-8141)
     uint8 public constant SCHEME_LMS = 1;
     uint8 public constant SCHEME_LEANSPHINCS = 2;
@@ -55,6 +63,7 @@ abstract contract QRACProofAccountCore {
     error UnknownScheme();
     error BadVerifier();
     error KeyAlreadyUsed(bytes32 fingerprint);
+    error KeyReservedForRotation();
 
     event SchemeChanged(uint8 scheme, uint64 epoch, uint64 epochNonceBase);
 
@@ -80,6 +89,7 @@ abstract contract QRACProofAccountCore {
             uint256 from = (n - epochNonceBase) * LEAVES_PER_NONCE;
             if (from + LEAVES_PER_NONCE > CAPACITY) revert KeyTreeExhausted();
             if (q < from || q >= from + LEAVES_PER_NONCE) revert KeyOutsideWindow(q, from, from + LEAVES_PER_NONCE);
+            if (q == POSSESSION_KEY) revert KeyReservedForRotation();
             if (!_hasClaim(lmsClaimVerifier, claimKey(q), h)) revert NoClaim();
         } else if (scheme == SCHEME_LEANSPHINCS) {
             if (!_hasClaim(LEANSPHINCS_VERIFIER, leanPublicKey, h)) revert NoClaim();
@@ -92,6 +102,11 @@ abstract contract QRACProofAccountCore {
     /// @notice The claim key QRACLMSClaimVerifier proves for one-time key q of the current LMS key.
     function claimKey(uint32 q) public view returns (bytes32) {
         return keccak256(abi.encodePacked(lmsPublicKey, bytes4(q)));
+    }
+
+    /// @notice The claim key of one-time key q of any LMS public key (for the rotation's proof of possession).
+    function claimKeyOf(bytes memory publicKey, uint32 q) public pure returns (bytes32) {
+        return keccak256(abi.encodePacked(publicKey, bytes4(q)));
     }
 
     // ------------------------------------------------------------------ scheme changes (SENDER frames to itself)
@@ -108,6 +123,8 @@ abstract contract QRACProofAccountCore {
         // keys valid again in the new epoch
         bytes32 fingerprint = keccak256(newLmsPublicKey);
         if (lmsKeyUsed[fingerprint]) revert KeyAlreadyUsed(fingerprint);
+        // proof of possession: the new tree's reserved key signed this same transaction
+        if (!_hasClaim(lmsClaimVerifier, claimKeyOf(newLmsPublicKey, POSSESSION_KEY), _sigHash())) revert NoClaim();
         lmsKeyUsed[fingerprint] = true;
         lmsPublicKey = newLmsPublicKey;
         epoch += 1;

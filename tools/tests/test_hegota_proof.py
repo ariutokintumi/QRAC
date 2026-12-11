@@ -147,6 +147,15 @@ class ProofAccountTest(unittest.TestCase):
     def validates(self, q) -> bool:
         return self.chain.transact(self.acct, calldata("validate(uint32)", ["uint32"], [q])).status == 1
 
+    def rotate(self, new_pk, nonce, label, possession=True) -> int:
+        """A rotation transaction at `nonce`; with `possession`, the new tree's key 1023 signed it (its claim exists)."""
+        h = keccak(label)
+        self.tx(nonce, h)
+        if possession:
+            self.claim(self.verifier, claim_key(new_pk, 1023), h)
+        call = calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [new_pk])])
+        return self.chain.transact(self.acct, call).status
+
     def test_claim_key_matches_the_verifier(self):
         out = self.chain.call(self.acct, calldata("claimKey(uint32)", ["uint32"], [513]))
         self.assertEqual(decode_output(["bytes32"], out)[0], claim_key(self.pk, 513))
@@ -181,9 +190,8 @@ class ProofAccountTest(unittest.TestCase):
         new_pk = bytes.fromhex("0000000600000003") + bytes(range(16, 32)) + bytes([6]) * 32
         rotate = calldata("rotateLms(bytes)", ["bytes"], [new_pk])
         self.assertEqual(self.chain.transact(self.acct, rotate).status, 0)  # an outsider
-        self.tx(9, keccak(b"rotation tx"))
-        r = self.chain.transact(self.acct, calldata("selfCall(bytes)", ["bytes"], [rotate]))
-        self.assertEqual(r.status, 1)
+        self.assertEqual(self.rotate(new_pk, 9, b"rotation tx", possession=False), 0)  # no proof of possession
+        self.assertEqual(self.rotate(new_pk, 9, b"rotation tx"), 1)
         base = decode_output(["uint64"], self.chain.call(self.acct, calldata("epochNonceBase()", [], [])))[0]
         self.assertEqual(base, 10)
         # nonce 10 is relative nonce 0 of the new key tree: keys 0..3 of the new public key
@@ -212,8 +220,7 @@ class ProofAccountTest(unittest.TestCase):
         self.assertTrue(self.validates(0))
         # back to LMS with a new key tree (even the previous public key would differ in practice)
         new_pk = bytes.fromhex("0000000600000003") + bytes(range(32, 48)) + bytes([8]) * 32
-        r = self.chain.transact(self.acct, calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [new_pk])]))
-        self.assertEqual(r.status, 1)
+        self.assertEqual(self.rotate(new_pk, 3, b"back to LMS"), 1)
         h2 = keccak(b"after")
         self.tx(4, h2)
         self.claim(LEANSPHINCS, lean, h2)
@@ -222,22 +229,16 @@ class ProofAccountTest(unittest.TestCase):
         self.assertTrue(self.validates(0))
 
     def test_rotation_refuses_same_key_and_other_parameter_sets(self):
-        self.tx(1, keccak(b"tx"))
-        same = calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [self.pk])])
-        self.assertEqual(self.chain.transact(self.acct, same).status, 0)
+        self.assertEqual(self.rotate(self.pk, 1, b"same"), 0)  # refused even with a claim by the key
         h15 = bytes.fromhex("0000000700000003") + bytes(range(16)) + bytes([9]) * 32
-        other = calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [h15])])
-        self.assertEqual(self.chain.transact(self.acct, other).status, 0)
+        self.assertEqual(self.rotate(h15, 1, b"h15"), 0)
 
     def test_rotation_never_reinstalls_a_used_tree(self):
         """A, B, A and A, leanSPHINCS, A are refused: a reinstalled tree would make its used one-time keys valid again."""
-        rotate = lambda pk: calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [pk])])  # noqa: E731
         b = bytes.fromhex("0000000600000003") + bytes(range(64, 80)) + bytes([1]) * 32
         c = bytes.fromhex("0000000600000003") + bytes(range(80, 96)) + bytes([2]) * 32
-        self.tx(3, keccak(b"to B"))
-        self.assertEqual(self.chain.transact(self.acct, rotate(b)).status, 1)
-        self.tx(4, keccak(b"back to A"))
-        self.assertEqual(self.chain.transact(self.acct, rotate(self.pk)).status, 0)
+        self.assertEqual(self.rotate(b, 3, b"to B"), 1)
+        self.assertEqual(self.rotate(self.pk, 4, b"back to A"), 0)  # with its proof of possession, still refused
         # through leanSPHINCS: switch, then try to come back to A or B
         lean = keccak(b"lean key")
         h = keccak(b"switch")
@@ -245,10 +246,9 @@ class ProofAccountTest(unittest.TestCase):
         self.claim(LEANSPHINCS, lean, h)
         switch = calldata("selfCall(bytes)", ["bytes"], [calldata("switchToLeanSphincs(bytes32)", ["bytes32"], [lean])])
         self.assertEqual(self.chain.transact(self.acct, switch).status, 1)
-        self.tx(6, keccak(b"back to LMS"))
         for old in (self.pk, b):
-            self.assertEqual(self.chain.transact(self.acct, rotate(old)).status, 0)
-        self.assertEqual(self.chain.transact(self.acct, rotate(c)).status, 1)  # a new tree is fine
+            self.assertEqual(self.rotate(old, 6, b"back to " + old[:4]), 0)
+        self.assertEqual(self.rotate(c, 6, b"to C"), 1)  # a new tree is fine
         used = lambda pk: decode_output(["bool"], self.chain.call(self.acct, calldata("lmsKeyUsed(bytes32)", ["bytes32"], [keccak(pk)])))[0]  # noqa: E731
         self.assertTrue(used(self.pk) and used(b) and used(c))
 
@@ -261,8 +261,7 @@ class ProofAccountTest(unittest.TestCase):
 
     def test_nonce_before_epoch_and_last_window(self):
         new_pk = bytes.fromhex("0000000600000003") + bytes(range(48, 64)) + bytes([7]) * 32
-        self.tx(9, keccak(b"rotation"))
-        self.chain.transact(self.acct, calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [new_pk])]))
+        self.assertEqual(self.rotate(new_pk, 9, b"rotation"), 1)
         h = keccak(b"old nonce")
         self.tx(9, h)
         self.claim(self.verifier, claim_key(new_pk, 0), h)
@@ -271,7 +270,8 @@ class ProofAccountTest(unittest.TestCase):
         self.tx(10 + 255, h)
         for q in (1019, 1020, 1023):
             self.claim(self.verifier, claim_key(new_pk, q), h)
-        self.assertEqual([q for q in (1019, 1020, 1023) if self.validates(q)], [1020, 1023])
+        # 1023 is in the window but reserved for the rotation's proof of possession
+        self.assertEqual([q for q in (1019, 1020, 1023) if self.validates(q)], [1020])
 
 
 class NetworkBuildTest(unittest.TestCase):

@@ -29,13 +29,14 @@ export const FLOOR_GAS_PER_BYTE = 64n; // every encoded byte of every frame
 export const TX_VALUE_COST = 6_000n;
 export const MAX_VERIFY_GAS = 100_000n;
 export const MAX_VERIFY_STATE_GAS = 500_000n;
-export const COLD_ACCOUNT_ACCESS = 2_600n;
+export const COLD_ACCOUNT_ACCESS = 3_000n; // EIP-8038 (2,600 before it); the larger one is used
+export const NEW_ACCOUNT_STATE_GAS = 183_600n; // 120 bytes * 1,530: value sent to an address that does not exist
 
 export const SECP256K1_VERIFIER = '0x00000000000000000000000000000000000081a1';
 export const P256_VERIFIER = '0x00000000000000000000000000000000000081a2';
 export const LEANSPHINCS_VERIFIER = '0x00000000000000000000000000000000000081a3';
 export const EXPIRY_VERIFIER = '0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf';
-export const EXPIRY_FRAME_GAS = 5_000n;
+export const EXPIRY_FRAME_GAS = 10_000n;
 export const SET_DELEGATE_SELECTOR = '0xca5eb5e1';
 
 // QRAC accounts (contracts/hegota/)
@@ -47,9 +48,11 @@ export const LEAVES_PER_NONCE = 4;
 export const CLAIM_BASE_GAS = 46_300n;
 export const CLAIM_GAS_PER_STEP = 291n;
 export const CLAIM_GAS_MARGIN = 5_000n;
+export const FIRST_SEND_CLAIM_GAS = 450_000n; // until the devnet's real claim cost is measured
 export const MAX_CLAIM_STEPS = 67 * 15;
-export const VERIFY_GAS = 40_000n;
-export const SEND_GAS = 30_000n;
+export const VERIFY_GAS = 60_000n; // measured 19,000 to 26,000; a leanSPHINCS prefix still fits MAX_VERIFY_GAS
+export const SEND_GAS = 50_000n;
+export const ROTATE_STATE_GAS = 100_000n;
 
 const int = (n) => toBeArray(BigInt(n)); // minimal big-endian bytes; 0 -> empty
 const hex = (b) => (b == null || b === '' ? '0x' : hexlify(b));
@@ -125,6 +128,7 @@ export function intrinsicGas(tx) {
   let gas = FRAME_TX_INTRINSIC_COST + BigInt(tx.frames.length) * FRAME_TX_PER_FRAME_COST;
   for (const f of tx.frames) {
     const d = getBytes(hex(f.data));
+    if (f.mode === MODE.PROOF && d.length < 64) throw new Error('proof frame data is key || msg || proof');
     const tokens = f.mode === MODE.PROOF ? tokensIn(d.subarray(0, 64)) + BigInt(4 * (d.length - 64)) : tokensIn(d);
     gas += STANDARD_TOKEN_COST * tokens;
     if (BigInt(f.value || 0) > 0n && f.target && !sameAddress(f.target, tx.sender)) gas += TX_VALUE_COST;
@@ -158,7 +162,8 @@ export function fitsPublicMempool(tx) {
 // ------------------------------------------------------------------ frames
 
 export function expiryFrame(deadline) {
-  return frame(MODE.VERIFY, 0, EXPIRY_VERIFIER, EXPIRY_FRAME_GAS, 0n, 0n, toBeHex(BigInt(deadline), 8));
+  const t = typeof deadline === 'bigint' ? deadline : BigInt(Math.floor(Number(deadline)));
+  return frame(MODE.VERIFY, 0, EXPIRY_VERIFIER, EXPIRY_FRAME_GAS, 0n, 0n, toBeHex(t, 8));
 }
 
 /** A PROOF frame claiming (verifier, key, msg); the default zero msg is the transaction's signature hash. */
@@ -238,7 +243,7 @@ export function qracProofTx({ chainId, account, nonce, q, publicKey, verifier, a
 export function fitClaimGas(build, key, q, start = null) {
   const cap = claimGas(MAX_CLAIM_STEPS);
   let limit = start ?? claimGas(505);
-  for (let round = 0; round < 64; round++) {
+  for (let round = 0; round < 128; round++) {
     const tx = build(limit);
     const steps = claimSteps(key, q, claimMessage(sigHash(tx)));
     const need = claimGas(steps);

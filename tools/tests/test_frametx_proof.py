@@ -216,15 +216,57 @@ class QracTransactionTest(unittest.TestCase):
             s = {"chain_id": 7_000_001, "account": ACCOUNT, "public_key": self.pk.hex(), "verifier": self.verifier,
                  "_lms": self.key}
             tx, steps = hegota.build(s, TO, 10**15, 22, 5, 1_900_000_000)
+            first = {"max_fee": tx.max_fee, "max_priority_fee_per_gas": tx.max_priority_fee_per_gas}
+            bumped, _ = hegota.build(s, TO, 10**15, 23, 5, 1_900_000_000, outbid=first)
         finally:
             hegota.base_fee = saved
         self.assertEqual(tx.max_fee, tx.max_gas() * (2 * 10**9 + hegota.PRIORITY_FEE))
+        self.assertEqual(tx.frames[0].execution_gas, fp.FIRST_SEND_CLAIM_GAS)  # fixed until the devnet cost is known
+        self.assertEqual(tx.frames[-1].state_gas, fp.NEW_ACCOUNT_STATE_GAS)  # value to an address that may not exist
         self.assertEqual(self.verifier_execution(fp.sign_claim(tx, self.key, 22))[0], 1)
+        # a replacement beats both fees by more than 10% (the mempool replacement rule)
+        self.assertGreater(bumped.max_fee * 10, first["max_fee"] * 11)
+        self.assertGreater(bumped.max_priority_fee_per_gas * 10, first["max_priority_fee_per_gas"] * 11)
 
 
 class CliJournalTest(unittest.TestCase):
+    """tools/hegota.py: the journal decides alone which key signs, and four burnt keys never happen by accident."""
 
-    def test_reserve_key_never_reuses_and_stays_in_the_window(self):
+    def entry(self, q, nonce=5, deadline=None, raw=True, epoch=0):
+        e = {"q": q, "nonce": nonce, "epoch": epoch, "status": "signed", "deadline": deadline,
+             "max_fee": 10**15, "max_priority_fee_per_gas": 10**9}
+        if raw:
+            e["raw"], e["tx_hash"] = "0x06", "0x" + "11" * 32
+        return e
+
+    def test_plan_send(self):
+        import hegota
+        w, now = fp.key_window(5), 1_000
+        self.assertEqual(hegota.plan_send([], 5, w, now), ("sign", 20, True, None))
+        live = self.entry(20, deadline=now + 300)
+        self.assertEqual(hegota.plan_send([live], 5, w, now), ("resend", live))  # same bytes, no new signature
+        self.assertEqual(hegota.plan_send([live], 5, w, now, new_key=True), ("sign", 21, True, live))  # outbid it
+        expired = self.entry(20, deadline=now - 1)
+        self.assertEqual(hegota.plan_send([expired], 5, w, now), ("sign", 21, True, None))
+        reserved_only = self.entry(20, raw=False)  # crashed between reserve and sign: still used
+        self.assertEqual(hegota.plan_send([reserved_only], 5, w, now), ("sign", 21, True, None))
+        three = [self.entry(q, deadline=now - 1) for q in (20, 21, 22)]
+        with self.assertRaises(hegota.SendRefused):
+            hegota.plan_send(three, 5, w, now)  # the last key needs --last-key
+        self.assertEqual(hegota.plan_send(three, 5, w, now, last_key=True), ("sign", 23, False, None))  # no expiry
+        last = self.entry(23, deadline=None)
+        self.assertEqual(hegota.plan_send(three + [last], 5, w, now + 10**9)[0], "resend")  # never expires
+        with self.assertRaises(hegota.SendRefused):
+            hegota.plan_send([self.entry(q, raw=False) for q in w], 5, w, now)
+
+    def test_used_keys_ignore_remote_data(self):
+        import hegota
+        # an entry recorded under another epoch (as an RPC might report) still blocks its key
+        self.assertEqual(hegota.plan_send([self.entry(20, raw=False, epoch=7)], 5, fp.key_window(5), 0),
+                         ("sign", 21, True, None))
+        self.assertEqual(hegota.used_keys({"journal": [self.entry(20, epoch=7)]}), {20})
+
+    def test_reserve_key_is_persisted_and_never_repeated(self):
         import json
         import tempfile
 
@@ -234,15 +276,23 @@ class CliJournalTest(unittest.TestCase):
             hegota.STATE_DIR, hegota.STATE = d, os.path.join(d, "state.json")
             try:
                 s = {"journal": []}
-                window = fp.key_window(5)
-                self.assertEqual([hegota.reserve_key(s, 0, 5, window) for _ in range(4)], [20, 21, 22, 23])
-                with self.assertRaises(SystemExit):
-                    hegota.reserve_key(s, 0, 5, window)  # the four keys of nonce 5 are spent
-                self.assertEqual(hegota.reserve_key(s, 1, 5, window), 20)  # epoch 1 is another key tree
+                hegota.reserve_key(s, 5, 20)
+                with self.assertRaises(hegota.SendRefused):
+                    hegota.reserve_key(s, 5, 20)
                 with open(hegota.STATE, encoding="utf-8") as f:
-                    self.assertEqual(len(json.load(f)["journal"]), 5)  # persisted before any signature
+                    self.assertEqual([e["q"] for e in json.load(f)["journal"]], [20])  # on disk before signing
             finally:
                 hegota.STATE_DIR, hegota.STATE = saved
+
+    def test_public_chains_and_amounts(self):
+        import hegota
+        with self.assertRaises(SystemExit):
+            hegota.guard_chain(1)
+        hegota.guard_chain(7_000_001)
+        self.assertEqual(hegota.wei("0.001"), 10**15)
+        self.assertEqual(hegota.wei("0.1"), 10**17)
+        with self.assertRaises(SystemExit):
+            hegota.wei("0.0000000000000000001")
 
 
 if __name__ == "__main__":
