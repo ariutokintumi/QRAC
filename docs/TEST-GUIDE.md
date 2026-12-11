@@ -16,7 +16,7 @@ Open http://localhost:8080. The site opens in **User mode**, a simple wallet. Th
 
 ## 1. Self-test (30 seconds)
 
-Open `/test.html`. You should see "All 18 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encoding exactly like the Python references, and that importing a journal follows the key-safety rules (malformed files are refused, an import never unlocks an account, and activity of another device locks it).
+Open `/test.html`. You should see "All 20 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encodings (Daisugi, and hegota-devnet-0 with proof frames) exactly like the Python references, and that importing a journal follows the key-safety rules (malformed files are refused, an import never unlocks an account, and activity of another device locks it).
 
 ## 2. User mode (the simple wallet)
 
@@ -74,7 +74,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 145 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 drafts.
+Expected: 160 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts, proof-frame codec and command-line tool.
 
 ## Evidence
 

@@ -62,6 +62,32 @@ def compile_contracts(*relative_paths: str) -> dict:
     return result
 
 
+def compile_yul(relative_path: str, replace: dict[str, str] | None = None) -> dict:
+    """Compile a Yul object file (relative to contracts/). `replace` swaps exact text first (tests swap the opcode bytes
+    of a verbatim helper for ones the local EVM knows). Returns {bin, runtime} as hex."""
+    solcx.install_solc(SOLC_VERSION)
+    with open(_source_file(relative_path), encoding="utf-8") as f:
+        src = f.read()
+    for old, new in (replace or {}).items():
+        if src.count(old) != 1:
+            raise ValueError(f"{old!r} must appear exactly once in {relative_path}")
+        src = src.replace(old, new)
+    out = solcx.compile_standard(
+        {
+            "language": "Yul",
+            "sources": {relative_path: {"content": src}},
+            "settings": {
+                "optimizer": {"enabled": True, "details": {"yul": True}},
+                "evmVersion": EVM_VERSION,
+                "outputSelection": {"*": {"*": ["evm.bytecode.object", "evm.deployedBytecode.object"]}},
+            },
+        },
+        solc_version=SOLC_VERSION,
+    )
+    c = next(iter(next(iter(out["contracts"].values())).values()))
+    return {"bin": c["evm"]["bytecode"]["object"], "runtime": c["evm"]["deployedBytecode"]["object"]}
+
+
 def selector(signature: str) -> bytes:
     return function_signature_to_4byte_selector(signature)
 

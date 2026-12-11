@@ -22,7 +22,7 @@ from eth_abi import encode  # noqa: E402
 from eth_utils import keccak, to_checksum_address  # noqa: E402
 
 from qrac import lms  # noqa: E402
-from qrac.evm import Chain, calldata, compile_contracts, decode_output  # noqa: E402
+from qrac.evm import Chain, calldata, compile_contracts, compile_yul, decode_output  # noqa: E402
 
 CLAIM_DOMAIN = keccak(text="QRAC.FrameClaim.v1")
 LEANSPHINCS = to_checksum_address("0x" + "00" * 18 + "81a3")
@@ -249,6 +249,73 @@ class ProofAccountTest(unittest.TestCase):
         for q in (1019, 1020, 1023):
             self.claim(self.verifier, claim_key(new_pk, q), h)
         self.assertEqual([q for q in (1019, 1020, 1023) if self.validates(q)], [1020, 1023])
+
+
+class NetworkBuildTest(unittest.TestCase):
+    """The network build: QRACProofAccount reaches TXPARAM / HASCLAIM / APPROVE through the QRACFrameOps Yul helper.
+
+    The local EVM does not know those opcodes, so the helper is also compiled with stand-ins of the same stack shape that
+    reveal the operand order (NOT for TXPARAM, SUB SUB for HASCLAIM, a RETURN of the scope for APPROVE), and the
+    account runs against a Solidity mock with the helper's calldata interface.
+    """
+
+    STAND_INS = {'hex"b0"': 'hex"19"', 'hex"b4"': 'hex"0303"', 'hex"aa"': 'hex"50505f5260205ff3"'}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.real = compile_yul("hegota/QRACFrameOps.yul")
+        cls.stand_in = compile_yul("hegota/QRACFrameOps.yul", cls.STAND_INS)
+        c = compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACProofAccount.sol",
+                              "hegota/test/QRACFrameOpsMock.sol")
+        cls.account_bin = c["QRACProofAccount"]["bin"]
+        cls.account_size = c["QRACProofAccount"]["runtime_size"]
+        cls.mock_bin = c["QRACFrameOpsMock"]["bin"]
+        cls.verifier_bin = compile_contracts("hegota/QRACLMSClaimVerifier.sol")["QRACLMSClaimVerifier"]["bin"]
+        cls.pk = bytes.fromhex("0000000600000003") + bytes(range(16)) + bytes([5]) * 32
+
+    def test_helper_has_the_three_opcodes_and_nothing_else_risky(self):
+        code = bytes.fromhex(self.real["runtime"])
+        used = list(opcodes(code + b"\x00\x00"))  # Yul output has no CBOR metadata: a zero length suffix
+        for op in (0xB0, 0xB4, 0xAA):
+            self.assertEqual(used.count(op), 1, hex(op))
+        risky = {0x54, 0x55, 0x5C, 0x5D, 0xF0, 0xF1, 0xF2, 0xF4, 0xF5, 0xFA, 0xFF, *range(0xA0, 0xA5)}
+        self.assertFalse(set(used) & risky, sorted(hex(o) for o in set(used) & risky))
+        self.assertLess(len(code), 120)
+
+    def test_helper_operand_order(self):
+        chain = Chain()
+        ops = chain.deploy(self.stand_in["bin"])
+        word = lambda *xs: b"".join(x.to_bytes(32, "big") for x in xs)  # noqa: E731
+        self.assertEqual(int.from_bytes(chain.call(ops, word(0, 8)), "big"), 2**256 - 1 - 8)  # TXPARAM(8)
+        # HASCLAIM pops verifier, key, msg: verifier - key - msg = 1000 - 100 - 10
+        self.assertEqual(int.from_bytes(chain.call(ops, word(1, 1000, 100, 10)), "big"), 890)
+        self.assertEqual(int.from_bytes(chain.call(ops, word(2, 3)), "big"), 3)  # APPROVE gets the scope third
+        for bad in (word(0), word(0, 8, 1), word(1, 1, 2), word(2), word(3, 0), b""):
+            self.assertEqual(chain.transact(ops, bad).status, 0, bad.hex())
+
+    def test_network_account_validates_through_the_helper(self):
+        chain = Chain()
+        verifier = chain.deploy(self.verifier_bin)
+        mock = chain.deploy(self.mock_bin)
+        acct = chain.deploy(self.account_bin, ["address", "address", "bytes"], [verifier, mock, self.pk])
+        h = keccak(b"a frame transaction")
+        chain.transact(mock, calldata("setTx(uint256,bytes32)", ["uint256", "bytes32"], [5, h]))
+        validate = lambda q: chain.transact(acct, calldata("validate(uint32)", ["uint32"], [q]))  # noqa: E731
+        self.assertEqual(validate(21).status, 0)  # no claim yet
+        chain.transact(mock, calldata("setClaim(address,bytes32,bytes32,bool)", ["address", "bytes32", "bytes32", "bool"],
+                                      [verifier, claim_key(self.pk, 21), h, True]))
+        r = validate(21)
+        self.assertEqual(r.status, 1)
+        approved = [lg for lg in r.logs if lg["topics"][0] == "0x" + keccak(text="Approved(uint256)").hex()]
+        self.assertEqual(len(approved), 1)
+        self.assertEqual(approved[0]["address"].lower(), acct.lower())  # APPROVE ran as the account
+        self.assertEqual(int(approved[0]["data"], 16), 3)
+        self.assertEqual(validate(25).status, 0)  # outside the window of nonce 5
+        with self.assertRaises(Exception):
+            chain.deploy(self.account_bin, ["address", "address", "bytes"],
+                         [verifier, to_checksum_address("0x" + "ab" * 20), self.pk])
+        print(f"\n  [hegota] network build: QRACProofAccount {self.account_size:,} bytes, "
+              f"QRACFrameOps {len(self.real['runtime']) // 2} bytes")
 
 
 if __name__ == "__main__":

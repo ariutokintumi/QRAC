@@ -171,6 +171,37 @@ async function run() {
       && F.nonceSlot(dz.nonceSlot.sender, BigInt(dz.nonceSlot.key)) === dz.nonceSlot.slot
       && F.FRAME_DOMAIN === dz.frameDomain && F.VALIDATE_SELECTOR === dz.validateSelector);
 
+  // hegota-devnet-0 codec (EIP-8141 with PROOF frames, spec at EIPs commit 4ac9c0fd; no EIP-8250)
+  const hg = await (await fetch('test/hegota-vectors.json')).json();
+  const P = await import('./frametx-proof.js');
+  const toPTx = (t) => ({
+    chainId: BigInt(t.chainId), sender: t.sender, nonce: BigInt(t.nonce), blobVersionedHashes: [],
+    frames: t.frames.map((f) => P.frame(f.mode, f.flags, f.target, f.execution, f.state, f.value, f.data)),
+    maxFee: BigInt(t.maxFee), maxPriorityFeePerGas: BigInt(t.maxPriorityFeePerGas),
+  });
+  const sameTx = (tx, e) => P.raw(tx) === e.raw && P.sigHash(tx) === e.sigHash && P.txHash(tx) === e.txHash
+    && P.intrinsicGas(tx).toString() === e.intrinsicGas && P.floorGas(tx).toString() === e.floorGas
+    && P.maxGas(tx).toString() === e.maxGas && P.fitsPublicMempool(tx) === e.fitsPublicMempool;
+  const hq = hg.qrac;
+  report('hegota-devnet-0 PROOF-frame codec identical to Python (raw, signature hash, tx hash, gas)',
+    sameTx(toPTx(hg.generic.tx), hg.generic) && P.raw(P.fromRaw(hg.generic.raw)) === hg.generic.raw
+      && sameTx(toPTx(hq.unsigned.tx), hq.unsigned)
+      && P.txHash(P.withProof(toPTx(hq.unsigned.tx), 0, hq.proof)) === hq.signedTxHash
+      && P.raw(P.withProof(toPTx(hq.unsigned.tx), 0, hq.proof)) === hq.signedRaw,
+    `${hg.generic.tx.frames.length} and ${hq.unsigned.tx.frames.length} frames, ${getBytes(hq.signedRaw).length} bytes signed`);
+  const hqActions = [P.frame(P.MODE.SENDER, 0, hq.to, P.SEND_GAS, 0n, 10n ** 15n)];
+  const fitted = P.fitClaimGas((limit) => {
+    const tx = P.qracProofTx({ chainId: hq.unsigned.tx.chainId, account: hq.account, nonce: hq.nonce, q: hq.q,
+      publicKey: hq.publicKey, verifier: hq.verifier, actions: hqActions, claimGasLimit: limit,
+      maxPriorityFeePerGas: 10n ** 9n, deadline: hq.deadline });
+    return { ...tx, maxFee: P.maxGas(tx) * BigInt(hq.feeMultiplier) };
+  }, { I: hq.I, seed: hq.seed }, hq.q);
+  report('hegota-devnet-0 QRAC transaction and PROOF frame gas identical to Python',
+    P.raw(fitted.tx) === hq.unsigned.raw && fitted.steps === hq.steps
+      && hg.claimKeys.every((k) => P.claimKey(hq.publicKey, k.q) === k.key)
+      && P.CLAIM_DOMAIN === hg.claimDomain && P.VALIDATE_SELECTOR === hg.validateSelector,
+    `${hq.steps} hash-chain steps, PROOF frame limit ${hq.claimGasLimit} gas`);
+
   // Journal import rules (in memory: this browser's own journal is not touched)
   const pkA = '0x0000000600000003' + 'aa'.repeat(16) + 'bb'.repeat(32);
   const pkB = '0x0000000600000003' + 'cc'.repeat(16) + 'dd'.repeat(32);
