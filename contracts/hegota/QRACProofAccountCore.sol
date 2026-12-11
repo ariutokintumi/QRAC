@@ -15,7 +15,8 @@ pragma solidity ^0.8.24;
 ///         nonce.
 ///
 ///         Changing scheme: switchToLeanSphincs() makes the account accept a protocol leanSPHINCS claim (stateless,
-///         verified by the protocol for about 13,200 gas) instead, and requires a claim by the new key in the same
+///         verified by the protocol for 21,200 gas; the claim key is keccak256 of the 36-byte public key, EIPs commit
+///         2a8d5a46, and that hash is what the account stores) instead, and requires a claim by the new key in the same
 ///         transaction (proof of possession); rotateLms() goes back to LMS. Both are only callable by the account itself,
 ///         in a SENDER frame of a transaction its current scheme approved.
 ///

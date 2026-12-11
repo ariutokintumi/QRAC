@@ -1,6 +1,7 @@
 """
-EIP-8141 frame transactions with PROOF frames, as specified at EIPs commit 4ac9c0fd: the profile of hegota-devnet-0
-(no EIP-8250, so `nonce_keys` must be empty and `nonce` is the account nonce; signature hash over RLP with keccak).
+EIP-8141 frame transactions with PROOF frames, as specified at EIPs commit 4ac9c0fd (and 2a8d5a46 for the leanSPHINCS
+verifier): the profile of hegota-devnet-0 (no EIP-8250, so `nonce_keys` must be empty and `nonce` is the account nonce;
+signature hash over RLP with keccak).
 
     raw      = 0x06 || rlp([chain_id, nonce_keys=[], nonce, sender, frames, fees, blob_versioned_hashes])
     frame    = [mode, flags, target, [execution, state], value, data]               (empty target = tx.sender)
@@ -51,12 +52,16 @@ MAX_VERIFY_STATE_GAS = 500_000
 COLD_ACCOUNT_ACCESS = 3_000
 NEW_ACCOUNT_STATE_GAS = 120 * 1_530  # STATE_BYTES_PER_NEW_ACCOUNT * CPSB: value sent to an address that does not exist
 
-# Protocol verifiers (claim-only addresses, provisional devnet assignments)
+# Protocol verifiers (claim-only addresses, provisional devnet assignments). Since EIPs commit 2a8d5a46 (11 Dec 2026)
+# there are two; the P-256 verifier was removed.
 SECP256K1_VERIFIER = "0x00000000000000000000000000000000000081a1"
-P256_VERIFIER = "0x00000000000000000000000000000000000081a2"
 LEANSPHINCS_VERIFIER = "0x00000000000000000000000000000000000081a3"
-LEANSPHINCS_SIGNATURE_LENGTH = 7_740
-LEANSPHINCS_GAS = 13_200
+# leanSPHINCS (2a8d5a46): claim key = keccak256(pk), proof = pk (36 bytes) || signature (5,646 bytes), 21,200 gas; the
+# scheme signs msg followed by four zero bytes.
+LEANSPHINCS_PUBLIC_KEY_LENGTH = 36
+LEANSPHINCS_SIGNATURE_LENGTH = 5_646
+LEANSPHINCS_PROOF_LENGTH = LEANSPHINCS_PUBLIC_KEY_LENGTH + LEANSPHINCS_SIGNATURE_LENGTH
+LEANSPHINCS_GAS = 21_200
 
 # Deployed like any contract; invalidates the transaction once block.timestamp passes the 8-byte deadline.
 EXPIRY_VERIFIER = "0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf"
@@ -272,6 +277,13 @@ def expiry_frame(deadline: int) -> Frame:
     return Frame(MODE_VERIFY, 0, EXPIRY_VERIFIER, EXPIRY_FRAME_GAS, 0, 0, deadline.to_bytes(8, "big"))
 
 
+def leansphincs_claim_key(public_key: bytes) -> bytes:
+    """The key of a LEANSPHINCS_VERIFIER claim (and what a QRAC account stores): keccak256 of the 36-byte public key."""
+    if len(public_key) != LEANSPHINCS_PUBLIC_KEY_LENGTH:
+        raise ValueError("a leanSPHINCS public key is 36 bytes (PK.seed || PK.root)")
+    return keccak(bytes(public_key))
+
+
 def proof_frame(verifier: str, key: bytes, proof: bytes, execution_gas: int, msg: bytes = bytes(32)) -> Frame:
     """A PROOF frame claiming (verifier, key, msg); the default msg (zero) is the transaction's signature hash."""
     if len(key) != 32 or len(msg) != 32 or key == bytes(32):
@@ -317,7 +329,7 @@ CLAIM_GAS_MARGIN = 5_000  # a client's gas schedule may differ slightly from the
 # above the worst case (claim_gas(MAX_CLAIM_STEPS) is about 347,000). An over-limit only costs test ETH.
 FIRST_SEND_CLAIM_GAS = 450_000
 MAX_CLAIM_STEPS = 67 * 15  # every digit 0: p = 67 chains of 2^w - 1 = 15 steps
-VERIFY_GAS = 60_000  # validate(q) measured about 19,000 to 26,000; room for repricing, and a leanSPHINCS claim (13,200)
+VERIFY_GAS = 60_000  # validate(q) measured about 19,000 to 26,000; room for repricing, and a leanSPHINCS claim (21,200)
 # plus this VERIFY frame still fits MAX_VERIFY_GAS (unused gas is refunded)
 SEND_GAS = 50_000  # a SENDER frame with a plain value transfer
 ROTATE_STATE_GAS = 100_000  # rotateLms writes a new lmsKeyUsed slot

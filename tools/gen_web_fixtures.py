@@ -241,7 +241,7 @@ def hegota_vectors():
     generic = fp.FrameTx(
         chain_id=7_000_001, sender=account, nonce=3, max_fee=10**15, max_priority_fee_per_gas=10**9,
         frames=[fp.proof_frame(verifier, b"\x01" * 32, bytes((i * 7) % 256 for i in range(100)), 60_000),
-                fp.proof_frame(fp.LEANSPHINCS_VERIFIER, b"\x02" * 32, bytes(fp.LEANSPHINCS_SIGNATURE_LENGTH), 15_800,
+                fp.proof_frame(fp.LEANSPHINCS_VERIFIER, b"\x02" * 32, bytes(fp.LEANSPHINCS_PROOF_LENGTH), 24_200,
                                b"\x03" * 32),
                 fp.expiry_frame(1_900_000_000),
                 fp.Frame(fp.MODE_VERIFY, fp.SCOPE_EXECUTION_AND_PAYMENT, None, 40_000, 0, 0, fp.validate_data(5)),

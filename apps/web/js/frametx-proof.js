@@ -1,5 +1,5 @@
-// EIP-8141 frame transactions with PROOF frames, as specified at EIPs commit 4ac9c0fd: the hegota-devnet-0 profile,
-// without EIP-8250 (nonce_keys stays empty and nonce is the account nonce). Browser port of
+// EIP-8141 frame transactions with PROOF frames, as specified at EIPs commit 4ac9c0fd (2a8d5a46 for the leanSPHINCS
+// verifier): the hegota-devnet-0 profile, without EIP-8250 (nonce_keys stays empty and nonce is the account nonce). Port of
 // tools/qrac/frametx_proof.py, checked against it byte for byte in test.html (test/hegota-vectors.json).
 //
 //   raw      = 0x06 || rlp([chainId, [], nonce, sender, frames, [maxFee, maxPriorityFee], blobHashes])
@@ -33,7 +33,6 @@ export const COLD_ACCOUNT_ACCESS = 3_000n; // EIP-8038 (2,600 before it); the la
 export const NEW_ACCOUNT_STATE_GAS = 183_600n; // 120 bytes * 1,530: value sent to an address that does not exist
 
 export const SECP256K1_VERIFIER = '0x00000000000000000000000000000000000081a1';
-export const P256_VERIFIER = '0x00000000000000000000000000000000000081a2';
 export const LEANSPHINCS_VERIFIER = '0x00000000000000000000000000000000000081a3';
 export const EXPIRY_VERIFIER = '0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf';
 export const EXPIRY_FRAME_GAS = 10_000n;

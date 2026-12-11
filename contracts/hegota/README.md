@@ -30,7 +30,8 @@ a local EVM with stand-in opcodes of the same stack shape.
   limit is signed and charged in full, so the wallet computes the steps before signing (the randomizer C is
   deterministic) and sets the limit from them (`fit_claim_gas`). This is above the public mempool's `MAX_VERIFY_GAS` of
   100,000: until that limit rises (EIPs PR 12644 proposes 300,000), these transactions need a node that includes them
-  directly. A protocol leanSPHINCS claim costs about 13,200 gas and fits.
+  directly. A protocol leanSPHINCS claim costs 21,200 gas and fits (EIPs commit 2a8d5a46: the proof is the 36-byte
+  public key and a 5,646-byte signature, and the claim key, which the account stores, is the key's keccak256).
 - **Transaction gas:** since `4ac9c0fd` the floor charges 64 gas per encoded byte of every frame, not only data. A QRAC
   transfer is about 2.8 KB, so its floor is about 188,000 gas, below the standard total (about 355,000 with the claim
   limit), and the claim dominates the cost.

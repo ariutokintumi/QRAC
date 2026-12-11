@@ -203,10 +203,14 @@ class QracTransactionTest(unittest.TestCase):
         tx, _ = self.build(3)
         self.assertGreater(tx.frames[0].execution_gas, fp.MAX_VERIFY_GAS)
         self.assertFalse(tx.fits_public_mempool())
-        lean = replace(tx, frames=[fp.proof_frame(fp.LEANSPHINCS_VERIFIER, b"\x05" * 32,
-                                                  bytes(fp.LEANSPHINCS_SIGNATURE_LENGTH),
+        lean_pk = bytes(range(36))
+        lean = replace(tx, frames=[fp.proof_frame(fp.LEANSPHINCS_VERIFIER, fp.leansphincs_claim_key(lean_pk),
+                                                  lean_pk + bytes(fp.LEANSPHINCS_SIGNATURE_LENGTH),
                                                   fp.LEANSPHINCS_GAS + fp.COLD_ACCOUNT_ACCESS)] + tx.frames[1:])
-        self.assertTrue(lean.fits_public_mempool())
+        self.assertTrue(lean.fits_public_mempool())  # 21,200 + 3,000 + VERIFY 60,000 (EIPs commit 2a8d5a46)
+        self.assertEqual(len(bytes(lean.frames[0].data)) - 64, 5_682)
+        with self.assertRaises(ValueError):
+            fp.leansphincs_claim_key(bytes(32))
         print(f"\n  [hegota] QRAC LMS transaction: {len(fp.sign_claim(tx, self.key, 3).raw()):,} bytes, "
               f"max gas {tx.max_gas():,} (floor {tx.floor_gas():,}, claim limit {tx.frames[0].execution_gas:,})")
 
