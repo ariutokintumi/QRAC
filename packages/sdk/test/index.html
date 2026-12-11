@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>@qrac/sdk tests</title>
+  <!-- the SDK's one dependency, ethers v6, from the site's vendored copy (served by tools/sdk_test_server.py) -->
+  <script type="importmap">{ "imports": { "ethers": "/apps/web/vendor/ethers-6.13.4.min.js" } }</script>
+  <link rel="stylesheet" href="test.css">
+</head>
+<body>
+  <h1>@qrac/sdk tests</h1>
+  <p>Runs the SDK against the same vectors as the Python references and the site's self-test, plus the SDK's own
+    journal, seed file and network checks. Serve with <code>tools/sdk_test_server.py</code>.</p>
+  <p id="summary">Running…</p>
+  <table>
+    <thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <script type="module" src="test.js"></script>
+</body>
+</html>

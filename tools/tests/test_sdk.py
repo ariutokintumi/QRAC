@@ -1,0 +1,74 @@
+"""
+packages/sdk (@qrac/sdk) stays in step with the site until the site imports it: the shared modules are byte-identical
+copies of apps/web/js, the bundled BIP-39 wordlist is the official one, the network registry matches
+apps/web/deployments.json, and the package's entry points exist. The SDK's own behaviour is tested in a browser
+(packages/sdk/test/, served by tools/sdk_test_server.py) against the same vectors as the site's self-test.
+"""
+
+import hashlib
+import json
+import os
+import re
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SDK = os.path.join(ROOT, "packages", "sdk")
+WEB = os.path.join(ROOT, "apps", "web")
+SHARED = ("sha256.js", "lms.js", "lms-worker.js", "derive.js", "encoding.js", "frametx-sig.js", "frametx-proof.js")
+
+
+def read(*parts, mode="r"):
+    with open(os.path.join(*parts), mode, **({} if "b" in mode else {"encoding": "utf-8"})) as f:
+        return f.read()
+
+
+class SdkTest(unittest.TestCase):
+
+    def test_shared_modules_are_copies_of_the_site(self):
+        for name in SHARED:
+            self.assertEqual(read(SDK, "src", name, mode="rb").replace(b"\r\n", b"\n"),
+                             read(WEB, "js", name, mode="rb").replace(b"\r\n", b"\n"), name)
+
+    def test_wordlist_is_the_official_one(self):
+        text = read(WEB, "assets", "bip39-english.txt", mode="rb")
+        self.assertEqual(hashlib.sha256(text).hexdigest(),
+                         "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda")
+        module = read(SDK, "src", "bip39-english.js")
+        body = module[module.index("Object.freeze((") + len("Object.freeze(("):module.index(").split(' ')")]
+        words = "".join(re.findall(r"'([^']*)'", body)).split(" ")
+        self.assertEqual(words, text.decode().split())
+
+    def test_networks_match_the_deployments(self):
+        deployed = json.loads(read(WEB, "deployments.json"))
+        module = read(SDK, "src", "networks.js")
+        found = dict(re.findall(r"(\w+): '(0x[0-9a-fA-F]{40})'", module))  # last value per name: check per network
+        blocks = {int(m.group(1)): m.group(2) for m in re.finditer(r"(\d+): Object\.freeze\(\{(.*?)\}\)", module, re.S)}
+        self.assertEqual(sorted(blocks), [11155111, 701563864])
+        pairs = {11155111: {"verifier": "verifier", "factory": "factory", "implementation": "implementation"},
+                 701563864: {"verifier": "verifier", "factory": "frameFactory", "implementation": "frameImplementation"}}
+        for chain, names in pairs.items():
+            values = dict(re.findall(r"(\w+): '(0x[0-9a-fA-F]{40})'", blocks[chain]))
+            for sdk_name, deployed_name in names.items():
+                self.assertEqual(values[sdk_name], deployed[str(chain)][deployed_name], f"{chain} {sdk_name}")
+        self.assertTrue(found)
+
+    def test_package_entry_points_exist_and_version(self):
+        pkg = json.loads(read(SDK, "package.json"))
+        self.assertEqual(pkg["name"], "@qrac/sdk")
+        for target in pkg["exports"].values():
+            self.assertTrue(os.path.exists(os.path.join(SDK, target)), target)
+        self.assertIn(f"export const VERSION = '{pkg['version']}';", read(SDK, "src", "index.js"))
+        self.assertEqual(pkg["peerDependencies"], {"ethers": "^6.13.0"})
+
+    def test_only_one_dependency_point(self):
+        """Every module reaches ethers through src/eth.js, the one file a user may replace."""
+        for name in os.listdir(os.path.join(SDK, "src")):
+            text = read(SDK, "src", name)
+            imports = re.findall(r"^(?:import|export)[^;]*? from '([^']+)'", text, re.M | re.S)
+            outside = [i for i in imports if not i.startswith("./")]
+            self.assertEqual(outside, ["ethers"] if name == "eth.js" else [], name)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,38 @@
+{
+  "name": "@qrac/sdk",
+  "version": "0.1.0",
+  "description": "Post-quantum accounts for Ethereum: LMS (RFC 8554) keys from 24 words, a signer journal that never signs a one-time key twice, and the transaction formats of QRAC.me (Sepolia relay, EIP-8141 frame transactions).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./lms": "./src/lms.js",
+    "./sha256": "./src/sha256.js",
+    "./bip39": "./src/bip39.js",
+    "./derive": "./src/derive.js",
+    "./keys": "./src/keys.js",
+    "./journal": "./src/journal.js",
+    "./seed": "./src/seed.js",
+    "./authorization": "./src/encoding.js",
+    "./networks": "./src/networks.js",
+    "./frame-sig": "./src/frametx-sig.js",
+    "./frame-proof": "./src/frametx-proof.js",
+    "./lms-worker": "./src/lms-worker.js"
+  },
+  "files": ["src", "README.md"],
+  "sideEffects": false,
+  "peerDependencies": {
+    "ethers": "^6.13.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ariutokintumi/QRAC.git",
+    "directory": "packages/sdk"
+  },
+  "homepage": "https://qrac.me",
+  "keywords": ["ethereum", "post-quantum", "lms", "rfc8554", "hash-based-signatures", "account-abstraction", "eip-8141"]
+}

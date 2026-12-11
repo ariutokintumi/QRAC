@@ -74,7 +74,16 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 180 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 185 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+
+The SDK (`packages/sdk`) also has browser tests, against the same vectors:
+
+```bash
+.venv\Scripts\python tools/sdk_test_server.py
+```
+
+Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 16 checks pass (LMS, BIP-39, derivation, keys, RFC 8554,
+authorization, both frame transaction codecs, the journal, seed files, networks).
 
 ## Evidence
 
