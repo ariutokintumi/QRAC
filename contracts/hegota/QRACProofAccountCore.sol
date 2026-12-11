@@ -42,6 +42,9 @@ abstract contract QRACProofAccountCore {
     uint64 public epochNonceBase;
     bytes public lmsPublicKey; // 56 bytes: u32 lmsType || u32 otsType || I || root
     bytes32 public leanPublicKey;
+    /// keccak256 of every LMS public key this account ever installed. A key tree is never installed twice: its used
+    /// one-time keys would become valid again under a new epochNonceBase.
+    mapping(bytes32 => bool) public lmsKeyUsed;
 
     error NotSelf();
     error BadPublicKey();
@@ -51,7 +54,7 @@ abstract contract QRACProofAccountCore {
     error NoClaim();
     error UnknownScheme();
     error BadVerifier();
-    error SameKey();
+    error KeyAlreadyUsed(bytes32 fingerprint);
 
     event SchemeChanged(uint8 scheme, uint64 epoch, uint64 epochNonceBase);
 
@@ -60,6 +63,7 @@ abstract contract QRACProofAccountCore {
         if (lmsClaimVerifier_.code.length == 0) revert BadVerifier();
         lmsClaimVerifier = lmsClaimVerifier_;
         lmsPublicKey = initialLmsPublicKey;
+        lmsKeyUsed[keccak256(initialLmsPublicKey)] = true;
         scheme = SCHEME_LMS;
     }
 
@@ -100,8 +104,11 @@ abstract contract QRACProofAccountCore {
     /// @notice New LMS key tree (also the way back from leanSPHINCS). It starts at the next nonce.
     function rotateLms(bytes calldata newLmsPublicKey) external onlySelf {
         if (newLmsPublicKey.length != 56 || bytes8(newLmsPublicKey[0:8]) != LMS_H10_W4) revert BadPublicKey();
-        // the same key again would make its used one-time keys valid again in the new epoch
-        if (scheme == SCHEME_LMS && keccak256(newLmsPublicKey) == keccak256(lmsPublicKey)) revert SameKey();
+        // any key tree installed before (the current one, or one left for leanSPHINCS) would make its used one-time
+        // keys valid again in the new epoch
+        bytes32 fingerprint = keccak256(newLmsPublicKey);
+        if (lmsKeyUsed[fingerprint]) revert KeyAlreadyUsed(fingerprint);
+        lmsKeyUsed[fingerprint] = true;
         lmsPublicKey = newLmsPublicKey;
         epoch += 1;
         epochNonceBase = uint64(_txNonce() + 1);

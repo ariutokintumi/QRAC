@@ -72,7 +72,7 @@ What QRAC.me does not claim: privacy, MEV protection, compatibility with apps th
 | Account action on Sepolia (one transfer) | about 507k gas |
 | Creating an account on Sepolia | 10.5M gas standalone, 738k gas minted (14x cheaper) |
 | Key tree in the browser | 1,024 keys in 1 to 3.5 s, one signature in a few ms |
-| Tests | 160 Python tests, 20 browser checks |
+| Tests | 161 Python tests, 20 browser checks |
 
 ## Try it
 
@@ -134,7 +134,7 @@ Working with an AI coding assistant? Point it to [AGENTS.md](AGENTS.md).
 
 ## Built with AI
 
-QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests (160 Python tests, 20 browser checks).
+QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests (161 Python tests, 20 browser checks).
 
 ## Support the project
 

@@ -26,7 +26,7 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `apps/web/daisugi/` | The Daisugi devnet page: accounts that check their own signature, pay their own gas and create themselves |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
 | `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `frametx_sig.py` and `frametx_proof.py` (frame transaction codecs), `evm.py` (solc + local EVM) |
-| `tools/tests/` | 160 tests: RFC 8554 vectors, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts and tool |
+| `tools/tests/` | 161 tests: RFC 8554 vectors, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts and tool |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
 | `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, send, inspect), ready for the launch |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |

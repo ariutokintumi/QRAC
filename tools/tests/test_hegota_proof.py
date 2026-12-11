@@ -229,6 +229,29 @@ class ProofAccountTest(unittest.TestCase):
         other = calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [h15])])
         self.assertEqual(self.chain.transact(self.acct, other).status, 0)
 
+    def test_rotation_never_reinstalls_a_used_tree(self):
+        """A, B, A and A, leanSPHINCS, A are refused: a reinstalled tree would make its used one-time keys valid again."""
+        rotate = lambda pk: calldata("selfCall(bytes)", ["bytes"], [calldata("rotateLms(bytes)", ["bytes"], [pk])])  # noqa: E731
+        b = bytes.fromhex("0000000600000003") + bytes(range(64, 80)) + bytes([1]) * 32
+        c = bytes.fromhex("0000000600000003") + bytes(range(80, 96)) + bytes([2]) * 32
+        self.tx(3, keccak(b"to B"))
+        self.assertEqual(self.chain.transact(self.acct, rotate(b)).status, 1)
+        self.tx(4, keccak(b"back to A"))
+        self.assertEqual(self.chain.transact(self.acct, rotate(self.pk)).status, 0)
+        # through leanSPHINCS: switch, then try to come back to A or B
+        lean = keccak(b"lean key")
+        h = keccak(b"switch")
+        self.tx(5, h)
+        self.claim(LEANSPHINCS, lean, h)
+        switch = calldata("selfCall(bytes)", ["bytes"], [calldata("switchToLeanSphincs(bytes32)", ["bytes32"], [lean])])
+        self.assertEqual(self.chain.transact(self.acct, switch).status, 1)
+        self.tx(6, keccak(b"back to LMS"))
+        for old in (self.pk, b):
+            self.assertEqual(self.chain.transact(self.acct, rotate(old)).status, 0)
+        self.assertEqual(self.chain.transact(self.acct, rotate(c)).status, 1)  # a new tree is fine
+        used = lambda pk: decode_output(["bool"], self.chain.call(self.acct, calldata("lmsKeyUsed(bytes32)", ["bytes32"], [keccak(pk)])))[0]  # noqa: E731
+        self.assertTrue(used(self.pk) and used(b) and used(c))
+
     def test_constructor_checks(self):
         h15 = bytes.fromhex("0000000700000003") + bytes(range(16)) + bytes([9]) * 32
         with self.assertRaises(Exception):
