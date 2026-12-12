@@ -74,7 +74,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 188 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 189 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -82,12 +82,12 @@ The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 .venv\Scripts\python tools/sdk_test_server.py
 ```
 
-Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 16 checks pass (LMS, BIP-39, derivation, keys, RFC 8554,
-authorization, both frame transaction codecs, the journal, seed files, networks). With `tools/devnode.py` running too,
-21: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
+Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 17 checks pass (LMS, BIP-39, derivation, keys, RFC 8554,
+authorization, both frame transaction codecs, the hegota-devnet-0 EIP-7851 migration byte for byte, the journal, seed
+files, networks). With `tools/devnode.py` running too, 22: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
 EIP-1193 provider, against the real contracts on the local chain.
 
-To also run the Daisugi account flows on the real devnet (three more checks, 24 in all), start the server with
+To also run the Daisugi account flows on the real devnet (three more checks), start the server with
 `--daisugi`: it relays to the Daisugi RPC and funds each new test account with 0.02 devnet ETH from the local throwaway
 key in `.devnet/daisugi/state.json`.
 
@@ -98,6 +98,19 @@ key in `.devnet/daisugi/state.json`.
 Open `http://127.0.0.1:8096/packages/sdk/test/`. The Daisugi checks create a fresh account that deploys itself with
 its first frame transaction, send from it, restore it from a second journal (the first one then locks itself), and
 lock an address that received funds nobody asked for.
+
+To run the hegota-devnet-0 flows against a real client (two more checks), start a local dev node and the server with
+`--hegota` (chain id 1337 only; the server deploys what is missing with the throwaway key of
+`.devnet/hegota/local-geth.json`, funded from the node's dev account):
+
+```bash
+docker run -d --name qrac-hegota-geth -p 127.0.0.1:8547:8545 ethpandaops/geth:hegota-devnet-0 --dev --dev.period 1 --dev.gaslimit 60000000 --http --http.addr 0.0.0.0 --http.api eth,net,web3,debug,txpool --http.vhosts '*'
+.venv\Scripts\python tools/sdk_test_server.py 8097 --hegota http://127.0.0.1:8547
+```
+
+Open `http://127.0.0.1:8097/packages/sdk/test/`. The checks deploy an LMS account with the test seed's key: a send is
+refused before any key is used (it is over EIP-8141's public mempool limit), or by the node when forced; and an EIP-7851
+migration passes the wallet and opcode-helper checks, then stops before signing.
 
 ## Evidence
 

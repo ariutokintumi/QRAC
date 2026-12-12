@@ -1,9 +1,9 @@
 // @qrac/sdk browser tests. Vectors: the site's test/*.json (produced by the Python references, tools/gen_web_fixtures.py).
 import * as sdk from '../src/index.js';
-import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes, concat, toUtf8Bytes, toBeHex } from 'ethers';
+import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes, concat, toUtf8Bytes, toBeHex, SigningKey, computeAddress } from 'ethers';
 
 const { sha256, lms, bip39, deriveTree, keys, journal: J, seed: S, authorization: A, networks: N, frameSig: F,
-  frameProof: P, relay: R, eip1193: X, daisugi: DS, rpc: RPC } = sdk;
+  frameProof: P, relay: R, eip1193: X, daisugi: DS, rpc: RPC, hegota: HG } = sdk;
 
 const rows = document.getElementById('rows');
 const summary = document.getElementById('summary');
@@ -483,8 +483,100 @@ async function daisugiChecks() {
     `${c.address.slice(0, 10)}…`);
 }
 
+// ---- hegota-devnet-0: the EIP-7851 migration, byte for byte against tools/qrac/frametx_proof.py ----
+async function hegotaChecks() {
+  const v = await (await fetch('/packages/sdk/test/hegota-migration-vectors.json')).json();
+  const m = v.migration;
+  const I = by(m.I);
+  const seed = by(m.seed);
+  const { T } = await treeInWorker(keys.LMS_TYPE, keys.OTS_TYPE, I, seed);
+  const tree = { I, seed, T, publicKey: hx(lms.publicKey(keys.LMS_TYPE, keys.OTS_TYPE, I, T)) };
+  let ok = tree.publicKey === m.publicKey.toLowerCase() && HG.initializeData(tree.publicKey) === m.initializeData.toLowerCase();
+  const build = (limit) => {
+    const tx = HG.migrationTx({ chainId: m.chainId, eoa: m.eoa, nonce: m.nonce, wallet: m.wallet, publicKey: tree.publicKey,
+      verifier: m.verifier, claimGasLimit: limit, maxPriorityFeePerGas: BigInt(m.maxPriorityFeePerGas) });
+    return { ...tx, maxFee: P.maxGas(tx) * BigInt(m.feeMultiplier) };
+  };
+  const { tx, steps } = P.fitClaimGas(build, tree, HG.POSSESSION_KEY);
+  ok &&= steps === m.steps && tx.frames[1].execution === BigInt(m.claimGasLimit) && tx.maxFee === BigInt(m.maxFee);
+  ok &&= P.raw(tx) === m.unsignedRaw.toLowerCase() && P.sigHash(tx) === m.sigHash.toLowerCase();
+  ok &&= P.fitsPublicMempool(tx) === m.fitsPublicMempool && m.fitsPublicMempool === false;
+  const key = new SigningKey(m.eoaKey);
+  const withEcdsa = await HG.signSecp256k1(tx, key);
+  ok &&= withEcdsa.frames[0].data.slice(130) === m.secp256k1Proof.slice(2).toLowerCase();
+  const signed = HG.signClaim(withEcdsa, tree, HG.POSSESSION_KEY, 1);
+  ok &&= P.raw(signed) === m.signedRaw.toLowerCase() && P.txHash(signed) === m.signedTxHash.toLowerCase();
+  // a wrong ECDSA key, or a claim of another one-time key, is refused before anything is signed into the frame
+  ok &&= await throws(() => HG.signSecp256k1(tx, new SigningKey('0x' + '08'.repeat(32))));
+  ok &&= await throws(async () => HG.signClaim(tx, tree, 5, 1));
+  ok &&= HG.FRAME_OPS_RUNTIME_KECCAK === v.frameOpsRuntimeKeccak && HG.CLAIM_VERIFIER_RUNTIME_KECCAK === v.claimVerifierRuntimeKeccak;
+  ok &&= HG.keyWindow(0).join() === '0,1,2,3' && HG.keyWindow(255).join() === '1020,1021,1022,1023';
+  report('hegota: EIP-7851 migration (ECDSA proof, LMS possession claim) identical to Python; over the mempool limit', ok,
+    `${steps} chain steps, claim limit ${m.claimGasLimit} gas`);
+}
+
+// ---- hegota-devnet-0 against a real client on this machine (tools/sdk_test_server.py --hegota URL, a local geth) ----
+async function hegotaLiveChecks() {
+  const rpc = RPC.httpRpc(`${location.origin}/rpc/hegota`);
+  let live = false;
+  try { live = BigInt(await rpc('eth_chainId')) === 1337n; } catch { live = false; } // no relay without --hegota
+  if (!live) {
+    report('hegota-devnet-0 on a local node', null, 'start tools/sdk_test_server.py --hegota http://127.0.0.1:8547 to run these');
+    return;
+  }
+  const chainId = 1337;
+  const words = bip39.generateMnemonic();
+  const buildTree = async (I, seed) => (await treeInWorker(keys.LMS_TYPE, keys.OTS_TYPE, I, seed)).T;
+  const { I, seed } = await keys.treeSecrets(words, { chainId, account: 0, epoch: 0 });
+  const publicKey = hx(lms.publicKey(keys.LMS_TYPE, keys.OTS_TYPE, I, await buildTree(I, seed)));
+  const eoaKey = new SigningKey(hx(randomBytes(32))); // a throwaway key of the local dev chain
+  const eoa = computeAddress(eoaKey.publicKey);
+  const res = await fetch('/api/hegota/setup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ publicKey, eoa }) });
+  const env = await res.json();
+  if (!res.ok) throw new Error(`setup: ${env.error}`);
+  const journal = J.createJournal({ lockName: 'qrac-sdk-hegota' });
+  const to = getAddress(hx(randomBytes(20)));
+
+  // an account this journal did not create is locked; after adopt(), an LMS send is over the mempool limit: refused
+  // before any key is reserved
+  const A = HG.proofAccount({ rpc, chainId, address: env.account, mnemonic: words, journal, buildTree });
+  let ok = !!(await A.open()).locked;
+  await A.adopt();
+  const st = await A.state();
+  // a contract starts at nonce 1 (EIP-161) and the constructor installs base 0: the first window is keys 4 to 7
+  ok &&= st.relativeNonce === 1 && st.window.join() === '4,5,6,7' && st.scheme === 1 && !st.locked;
+  let why = '';
+  try { await A.prepare({ to, value: 1n }); } catch (e) { why = e.message; }
+  ok &&= /MAX_VERIFY_GAS/.test(why) && (await journal.read()).log.length === 0;
+  // with overLimit the key is spent and the node's refusal recorded; sending again re-sends the same bytes
+  const B = HG.proofAccount({ rpc, chainId, address: env.account, mnemonic: words, journal, buildTree, overLimit: true });
+  let refusal = '';
+  try { await B.send({ to, value: 1n }); } catch (e) { refusal = e.message; }
+  const e0 = (await journal.read()).log[0];
+  ok &&= e0.leaf === 4 && e0.status === 'refused' && /prefix|gas limit/i.test(e0.note) && !!e0.raw;
+  const again = await B.prepare({ to, value: 1n });
+  ok &&= again.resend === e0.id;
+  report('hegota (local geth): proof account found and checked; an LMS send is refused before a key is used, or by the node with overLimit',
+    ok, `node: ${(e0.note || refusal).slice(0, 90)}`);
+
+  // EIP-7851 migration of a fresh EOA: the wallet, its opcode helper and verifier check out; no LMS send proved the helper
+  // here, so it stops; vouching for the helper, it is over the limit and stops before signing; a wrong ECDSA key costs
+  // no LMS key; the record stays locked until a migration of this journal is verified
+  const migrate = (opts) => HG.migrateEoa({ rpc, chainId, eoa, signDigest: eoaKey, wallet: env.wallet, mnemonic: words, accountIndex: 1, journal, buildTree, ...opts });
+  const tryMsg = async (fn) => { try { await fn(); return ''; } catch (e) { return e.message; } };
+  const notProven = await tryMsg(() => migrate({}));
+  const mig = await tryMsg(() => migrate({ helperProven: true }));
+  const wrongKey = await tryMsg(() => migrate({ helperProven: true, overLimit: true, signDigest: new SigningKey(hx(randomBytes(32))) }));
+  const j1 = await journal.read();
+  let m = /LMS send/.test(notProven) && /MAX_VERIFY_GAS/.test(mig) && /ECDSA key/.test(wrongKey);
+  m &&= !j1.log.some((e) => e.leaf === HG.POSSESSION_KEY) && j1.accounts['1337:1'].lockKind === 'migrating';
+  m &&= (await rpc('eth_getCode', [eoa, 'latest'])) === '0x';
+  report('hegota (local geth): EIP-7851 migration checks the wallet, helper and verifier, needs a proven helper, stops over the limit, a wrong ECDSA key costs no LMS key', m,
+    mig.slice(0, 80));
+}
+
 (async () => {
-  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, relayChecks, providerChecks, daisugiChecks]) {
+  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, hegotaChecks, relayChecks, providerChecks, daisugiChecks, hegotaLiveChecks]) {
     try {
       await group();
     } catch (e) {

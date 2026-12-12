@@ -4,18 +4,29 @@ test vectors and the vendored ethers build, nothing else of the repository (no .
 
     .venv\\Scripts\\python tools/sdk_test_server.py [port]             then open http://127.0.0.1:8094/packages/sdk/test/
     .venv\\Scripts\\python tools/sdk_test_server.py [port] --daisugi   also runs the Daisugi checks
+    .venv\\Scripts\\python tools/sdk_test_server.py [port] --hegota http://127.0.0.1:8547   and the hegota checks
 
 With --daisugi it also relays POST /rpc/daisugi to the Daisugi devnet and answers POST /api/daisugi/fund with the local
 sponsor of tools/daisugi_sponsor.py (the throwaway devnet key in .devnet/daisugi/state.json; 0.02 devnet ETH per new
 test account, 16-bit proof of work, its own registry). Test network only; listens on 127.0.0.1 only.
+
+With --hegota URL (a local hegota-devnet-0 dev node, chain id 1337 only) it relays POST /rpc/hegota to it and answers
+POST /api/hegota/setup {publicKey, eoa}: deploys a QRACProofAccount with that LMS key (helper and verifier from
+.devnet/hegota/local-geth.json, written by tools/hegota.py) and funds it and the EOA with 1 dev ETH each.
 """
 
 import argparse
 import functools
 import http.server
+import json
 import os
 import posixpath
+import re
 import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -68,16 +79,116 @@ def daisugi_handler(port: int):
     return ds.make_handler(ds.Sponsor(a), ROOT, trust_proxy=False, upstream=a.rpc, origins=origins)
 
 
+def hegota_handler(base, url: str, port: int):
+    sys.path.insert(0, HERE)
+    import hegota as hg  # noqa: PLC0415 - only with --hegota
+
+    host = urllib.parse.urlsplit(url).hostname
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        sys.exit("--hegota takes a node on this machine only (127.0.0.1, localhost or [::1])")
+    hg.RPC = url
+    if hg.chain_id() != 1337:
+        sys.exit("--hegota is for a local dev node (chain id 1337) only")
+    state = hg.load(hg.state_path("local-geth"))
+    account_bin = hg.compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACFrameOpsClient.sol",
+                                       "hegota/QRACProofAccount.sol")["QRACProofAccount"]["bin"]
+
+    # a geth --dev chain without a data directory starts empty after every restart: fund the throwaway key from the
+    # node's dev account and deploy whatever is missing (the opcode helper, the claim verifier, the delegate wallet)
+    def missing(k):
+        return not state.get(k) or hg.code_size(state[k]) == 0
+
+    if any(missing(k) for k in ("frame_ops", "verifier", "wallet")):
+        if hg.balance(state["eoa"]) < 10**20:
+            dev = hg.rpc("eth_accounts")[0]
+            hg.wait_receipt(hg.rpc("eth_sendTransaction", [{"from": dev, "to": state["eoa"], "value": hex(10**21)}]))
+        if missing("frame_ops"):
+            _, r = hg.send_plain(state, None, bytes.fromhex(hg.opcode_helper(argparse.Namespace())["bin"]))
+            state["frame_ops"] = hg.to_checksum_address(r["contractAddress"])
+            state["verifier"] = None  # the verifier and the wallet go with this helper
+        if missing("verifier"):
+            verifier = hg.compile_contracts("hegota/QRACLMSClaimVerifier.sol")["QRACLMSClaimVerifier"]["bin"]
+            _, r = hg.send_plain(state, None, bytes.fromhex(verifier))
+            state["verifier"] = hg.to_checksum_address(r["contractAddress"])
+            state["wallet"] = None
+        if missing("wallet"):
+            init = bytes.fromhex(hg.wallet_bin()) + hg.encode(["address", "address"], [state["verifier"], state["frame_ops"]])
+            _, r = hg.send_plain(state, None, init)
+            state["wallet"] = hg.to_checksum_address(r["contractAddress"])
+        print(f"hegota local node: deployed helper {state['frame_ops']}, verifier {state['verifier']}, wallet {state['wallet']}",
+              flush=True)
+    lock = threading.Lock()
+    origins = {f"http://{h}:{port}" for h in ("127.0.0.1", "localhost")}
+    hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
+
+    def setup(body: dict) -> dict:
+        pk = bytes.fromhex(str(body.get("publicKey", ""))[2:])
+        eoa = str(body.get("eoa", ""))
+        if len(pk) != 56 or pk[:8] != bytes.fromhex("0000000600000003") or not re.fullmatch(r"0x[0-9a-fA-F]{40}", eoa):
+            raise ValueError("publicKey (LMS H10/W4) and eoa are required")
+        with lock, hg.state_lock(state["_path"]):  # tools/hegota.py signs with the same key: one at a time
+            if hg.balance(state["eoa"]) < 10**19:
+                dev = hg.rpc("eth_accounts")[0]
+                hg.wait_receipt(hg.rpc("eth_sendTransaction", [{"from": dev, "to": state["eoa"], "value": hex(10**21)}]))
+            init = bytes.fromhex(account_bin) + hg.encode(["address", "address", "bytes"], [state["verifier"], state["frame_ops"], pk])
+            _, r = hg.send_plain(state, None, init)
+            account = hg.to_checksum_address(r["contractAddress"])
+            hg.send_plain(state, account, value=10**18)
+            hg.send_plain(state, eoa, value=10**18)
+        return {"account": account, "wallet": state["wallet"], "verifier": state["verifier"], "frameOps": state["frame_ops"],
+                "chainId": 1337}
+
+    class Handler(base):
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if self.path not in ("/rpc/hegota", "/api/hegota/setup"):
+                if hasattr(super(), "do_POST"):
+                    return super().do_POST()
+                return self.send_error(404)
+            raw = self.rfile.read(n) if 0 < n <= 512 * 1024 else b""
+            if self.headers.get("Origin") not in origins or self.headers.get("Host") not in hosts:
+                # only this server's own test page: another page could otherwise use the node's unlocked dev account
+                code, data = 403, b'{"error":"local test pages only"}'
+            elif self.path == "/rpc/hegota":
+                req = urllib.request.Request(url, data=raw, headers={"content-type": "application/json"})
+                try:
+                    resp = urllib.request.urlopen(req, timeout=60)
+                    code, data = resp.status, resp.read()
+                except urllib.error.HTTPError as e:
+                    code, data = e.code, e.read()
+                except OSError as e:
+                    code, data = 502, json.dumps({"error": {"message": f"relay: {type(e).__name__}"}}).encode()
+            else:
+                try:
+                    code, data = 200, json.dumps(setup(json.loads(raw))).encode()
+                except (ValueError, SystemExit) as e:
+                    code, data = 400, json.dumps({"error": str(e)}).encode()
+                except Exception as e:  # noqa: BLE001 - answer instead of dropping the connection
+                    code, data = 500, json.dumps({"error": f"{type(e).__name__}: {e}"}).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    return Handler
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("port", nargs="?", type=int, default=8094)
     p.add_argument("--daisugi", action="store_true", help="relay and sponsor for the Daisugi checks")
+    p.add_argument("--hegota", metavar="URL", help="a local hegota-devnet-0 dev node (chain id 1337) for the hegota checks")
     args = p.parse_args()
+    base = daisugi_handler(args.port) if args.daisugi else http.server.SimpleHTTPRequestHandler
+    if args.hegota:
+        base = hegota_handler(base, args.hegota, args.port)
     if args.daisugi:
-        handler = only_allowed(daisugi_handler(args.port))  # serves ROOT itself
+        handler = only_allowed(base)  # serves ROOT itself
     else:
-        handler = functools.partial(only_allowed(http.server.SimpleHTTPRequestHandler), directory=ROOT)
+        handler = functools.partial(only_allowed(base), directory=ROOT)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
     server.daemon_threads = True
-    print(f"SDK tests: http://127.0.0.1:{args.port}/packages/sdk/test/" + (" (with the Daisugi relay and sponsor)" if args.daisugi else ""), flush=True)
+    extra = [x for x, on in (("the Daisugi relay and sponsor", args.daisugi), ("the local hegota node", args.hegota)) if on]
+    print(f"SDK tests: http://127.0.0.1:{args.port}/packages/sdk/test/" + (f" (with {' and '.join(extra)})" if extra else ""), flush=True)
     server.serve_forever()

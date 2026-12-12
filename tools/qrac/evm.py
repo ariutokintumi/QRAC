@@ -58,6 +58,7 @@ def compile_contracts(*relative_paths: str) -> dict:
                 "abi": c["abi"],
                 "bin": c["evm"]["bytecode"]["object"],
                 "runtime_size": len(c["evm"]["deployedBytecode"]["object"]) // 2,
+                "runtime": c["evm"]["deployedBytecode"]["object"],  # without immutables filled in
             }
     return result
 

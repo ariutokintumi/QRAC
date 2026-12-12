@@ -1,0 +1,603 @@
+// The frame-proof profile (hegota-devnet-0): EIP-8141 frame transactions with PROOF frames, no EIP-8250. The LMS
+// signature travels in a PROOF frame checked by QRACLMSClaimVerifier; the account's VERIFY frame calls validate(q),
+// which finds that claim over the transaction's signature hash (contracts/hegota/). A port of tools/hegota.py `send`
+// and `migrate`, with the same key-safety rules:
+//
+//  - The account accepts four one-time keys per account nonce (the window), and key 1023 never: it proves possession
+//    of a new tree. Every key this journal ever reserved stays used, signed or not.
+//  - Everything that could make the transaction fail is checked before a key is reserved; the reservation reaches
+//    storage before the signature exists; the signed bytes are saved before they are sent.
+//  - Signed bytes that may still be included are re-sent as they are, never signed again. A replacement uses the next
+//    key of the window and beats the live version's fees by 10% (newKey). The last key of a window is signed without
+//    expiry, so it can always be re-sent (lastKey).
+//  - A transaction over MAX_VERIFY_GAS in its validation prefix is refused by public mempool nodes (geth
+//    hegota-devnet-0 refuses it at eth_sendRawTransaction). An LMS claim costs about 182,000 to 212,000 gas, so every
+//    LMS transaction is over: without `overLimit` (an RPC that includes such transactions directly) nothing is
+//    reserved or signed.
+//  - A journal that did not migrate or first use the account locks it: another device may hold signed keys of the
+//    current window. There is no restore from the chain on this profile; adopt() lifts the lock only on the user's word
+//    that no other device or tool has signed for this account.
+//
+// Moving an existing EOA to a QRACDelegateWallet (EIP-7851, EIP-8141 example 1c): migrateEoa(). One transaction,
+// signed once by the EOA's ECDSA key, turns ECDSA off for good, keeps the address and installs this seed's LMS tree.
+// The account record stays locked ('migrating') until this journal's own migration is verified on chain. The wallet
+// address is trusted as given: pass only a QRACDelegateWallet you deployed or one a network record lists. Its opcode
+// helper and claim verifier must be the compiled ones (code hashes below), and an LMS send through the same helper
+// must have been included first (or the caller says so: helperProven), because a wrong opcode number in the helper
+// would leave an account that can never approve again, with ECDSA already off.
+
+import { Interface, Signature, formatEther, getAddress, getBytes, hexlify, isHexString, keccak256, recoverAddress, toBeHex,
+  zeroPadValue } from './eth.js';
+import * as P from './frametx-proof.js';
+import * as lms from './lms.js';
+import { treeSecrets, LMS_TYPE, OTS_TYPE, CAPACITY } from './keys.js';
+import { accountId } from './journal.js';
+import { PROFILE } from './networks.js';
+import { asRpc, explain, verdict } from './rpc.js';
+
+export const PRIORITY_FEE = 2_000_000_000n;
+export const EXPIRY_SECONDS = 600n;
+export const POSSESSION_KEY = 1023;
+export const WARN_RELATIVE_NONCE = 240; // of 255: time to rotate (not in this SDK yet)
+export const SCHEME = { NONE: 0, LMS: 1, LEANSPHINCS: 2, LOCKED: 255 };
+
+// The migration transaction (tools/qrac/frametx_proof.py migration_tx; values measured or explained there)
+export const SECP256K1_PROOF_LENGTH = 65;
+export const SECP256K1_PROOF_GAS = 6_100n;
+export const DEFAULT_VERIFY_GAS = 10_000n;
+export const SET_DELEGATE_GAS = 15_000n;
+export const SET_DELEGATE_STATE_GAS = 2n * 23n * 1_530n;
+export const NEW_SLOT_STATE_GAS = 64n * 1_530n;
+export const INITIALIZE_GAS = 200_000n;
+export const INITIALIZE_STATE_GAS = 6n * NEW_SLOT_STATE_GAS;
+// keccak256 of QRACFrameOps' runtime (contracts/hegota/QRACFrameOps.yul with EIP-8141 4ac9c0fd and EIP-7851 7620737a
+// opcodes); tools/tests/test_sdk.py checks it against the compiler. A wallet whose helper differs is refused.
+export const FRAME_OPS_RUNTIME_KECCAK = '0xe5f00c098e702bcfc5389f9f2a0d7b9316b5feec8d53190f9ddf75b2526ad75d';
+// keccak256 of QRACLMSClaimVerifier's runtime (no immutables: the deployed code is exactly the compiled one)
+export const CLAIM_VERIFIER_RUNTIME_KECCAK = '0x57c19c6517f40b0740c7ea66d8e571cae79a7b80c6f4a51a80f1afe7293a3258';
+// chains with real funds: never
+export const PUBLIC_CHAINS = [1, 10, 56, 100, 137, 250, 324, 1101, 5000, 8453, 34443, 42161, 42170, 43114, 59144, 81457,
+  534352, 7777777];
+
+const SECP256K1N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
+const ZERO32 = '0x' + '00'.repeat(32);
+const lower = (s) => String(s || '').toLowerCase();
+const q = (n) => '0x' + BigInt(n).toString(16);
+
+export const ACCOUNT = new Interface([
+  'function scheme() view returns (uint8)',
+  'function epoch() view returns (uint64)',
+  'function epochNonceBase() view returns (uint64)',
+  'function lmsPublicKey() view returns (bytes)',
+  'function claimKey(uint32 q) view returns (bytes32)',
+  'function lmsClaimVerifier() view returns (address)',
+  'function frameOps() view returns (address)',
+  'function implementation() view returns (address)',
+  'function initialize(bytes newLmsPublicKey)',
+]);
+
+// ---- codec additions (byte-identical with tools/qrac/frametx_proof.py; test/hegota-migration-vectors.json) ------------
+
+/** The keys the account accepts at relative nonce `rel` (account nonce minus epochNonceBase). */
+export function keyWindow(rel) {
+  const from = Number(rel) * P.LEAVES_PER_NONCE;
+  return Array.from({ length: P.LEAVES_PER_NONCE }, (_, i) => from + i).filter((k) => k < CAPACITY);
+}
+
+/** Data of the migration's last frame: initialize(bytes newLmsPublicKey). */
+export function initializeData(publicKey) {
+  const pk = getBytes(publicKey);
+  if (pk.length !== P.PUBLIC_KEY_LENGTH || hexlify(pk.subarray(0, 8)) !== '0x0000000600000003') throw new Error('an LMS H10/W4 public key (56 bytes)');
+  return ACCOUNT.encodeFunctionData('initialize', [hexlify(pk)]);
+}
+
+/**
+ * The unsigned migration of `eoa` to `wallet` with a new LMS tree (EIP-8141 example 1c):
+ *   0 PROOF  SECP256K1_VERIFIER, the EOA's signature over the signature hash
+ *   1 PROOF  the claim verifier, the new tree's POSSESSION_KEY over the same hash
+ *   2 VERIFY the EOA's default code: approves execution and payment on frame 0's claim
+ *   3 SENDER ATOMIC_BATCH set-delegate to the wallet (0xef0101 || wallet: ECDSA off for good)
+ *   4 SENDER initialize(publicKey), already running the wallet; if it fails, frame 3 is undone
+ */
+export function migrationTx({ chainId, eoa, nonce, wallet, publicKey, verifier, claimGasLimit, maxFee = 0n, maxPriorityFeePerGas = 0n }) {
+  const pk = getBytes(publicKey);
+  const frames = [
+    P.proofFrame(P.SECP256K1_VERIFIER, zeroPadValue(getAddress(eoa), 32), new Uint8Array(SECP256K1_PROOF_LENGTH), SECP256K1_PROOF_GAS),
+    P.proofFrame(verifier, P.claimKey(pk, POSSESSION_KEY), new Uint8Array([...pk, ...new Uint8Array(P.SIGNATURE_LENGTH)]), claimGasLimit),
+    P.frame(P.MODE.VERIFY, P.SCOPE.EXECUTION_AND_PAYMENT, null, DEFAULT_VERIFY_GAS, 0n, 0n, '0x'),
+    P.frame(P.MODE.SENDER, P.FLAG_ATOMIC_BATCH, null, SET_DELEGATE_GAS, SET_DELEGATE_STATE_GAS, 0n, P.setDelegateData(wallet)),
+    P.frame(P.MODE.SENDER, 0, null, INITIALIZE_GAS, INITIALIZE_STATE_GAS, 0n, initializeData(pk)),
+  ];
+  return { chainId: BigInt(chainId), sender: getAddress(eoa), nonce: BigInt(nonce), frames, maxFee: BigInt(maxFee),
+    maxPriorityFeePerGas: BigInt(maxPriorityFeePerGas), blobVersionedHashes: [] };
+}
+
+/** SECP256K1_VERIFIER proof from an ECDSA signature of the signature hash: v (recovery id 0 or 1) || r || s, low s. */
+export function secp256k1Proof(signature) {
+  let s = BigInt(signature.s);
+  let v = signature.yParity ?? (Number(signature.v) >= 27 ? Number(signature.v) - 27 : Number(signature.v));
+  if (s > SECP256K1N / 2n) [s, v] = [SECP256K1N - s, v ^ 1]; // the verifier accepts only the low-s form
+  return hexlify(new Uint8Array([v, ...getBytes(zeroPadValue(signature.r, 32)), ...getBytes(toBeHex(s, 32))]));
+}
+
+/**
+ * Put the EOA's signature in its SECP256K1_VERIFIER proof frame. `signDigest(hash)` signs a raw 32-byte hash: an
+ * ethers SigningKey (its sign method) or a function. Browser wallets do not sign raw hashes; this needs the key itself
+ * (test networks) or a signer built for EIP-8141.
+ */
+export async function signSecp256k1(tx, signDigest, index = 0) {
+  const f = tx.frames[index];
+  if (f.mode !== P.MODE.PROOF || lower(f.target) !== lower(P.SECP256K1_VERIFIER)) throw new Error('not a secp256k1 proof frame');
+  const h = P.sigHash(tx);
+  const sig = Signature.from(typeof signDigest === 'function' ? await signDigest(h) : await signDigest.sign(h));
+  const proof = secp256k1Proof(sig);
+  // check the bytes the verifier will see, not the signer's object
+  const b = getBytes(proof);
+  const signer = recoverAddress(h, { r: hexlify(b.subarray(1, 33)), s: hexlify(b.subarray(33, 65)), yParity: b[0] });
+  if (b[0] > 1 || lower(zeroPadValue(signer, 32)) !== lower(f.data.slice(0, 66))) throw new Error('the ECDSA key is not the one this frame claims');
+  return P.withProof(tx, index, proof);
+}
+
+/**
+ * Sign the claim of one-time key `leaf` of `tree` ({ I, seed, T, publicKey }) and put it in PROOF frame `index`. The
+ * caller must have reserved the key in its journal first (persisted): this function records nothing.
+ */
+export function signClaim(tx, tree, leaf, index = 0) {
+  const f = tx.frames[index];
+  if (f.mode !== P.MODE.PROOF || lower(f.data.slice(0, 66)) !== lower(P.claimKey(tree.publicKey, leaf))) {
+    throw new Error('this proof frame does not claim this one-time key');
+  }
+  const message = getBytes(P.claimMessage(P.sigHash(tx)));
+  const sig = lms.sign({ lmsType: LMS_TYPE, otsType: OTS_TYPE, I: tree.I, seed: tree.seed, T: tree.T }, leaf, message);
+  if (!lms.verify(getBytes(tree.publicKey), message, sig)) throw new Error('self-verification failed');
+  return P.withProof(tx, index, hexlify(new Uint8Array([...getBytes(tree.publicKey), ...sig])));
+}
+
+/** Per-frame statuses of a frame-transaction receipt, or null if this client names them otherwise. */
+export function frameStatuses(receipt) {
+  for (const k of ['frameReceipts', 'frames', 'frameResults', 'frameStatuses']) {
+    const v = receipt?.[k];
+    if (Array.isArray(v)) return v.map((f) => Number(typeof f === 'object' && f ? f.status : f));
+  }
+  return null;
+}
+
+// ---- shared plumbing ----------------------------------------------------------------------------------------------------
+
+function client(rpc, chainId) {
+  const R = asRpc(rpc);
+  const call = async (to, fn, args = [], block = 'latest') => ACCOUNT.decodeFunctionResult(fn,
+    await R('eth_call', [{ to, data: ACCOUNT.encodeFunctionData(fn, args) }, block]))[0];
+  return {
+    R, call,
+    async checkChain() {
+      if (PUBLIC_CHAINS.includes(Number(chainId))) throw new Error(`chain ${chainId} has real funds: this profile runs on test networks only`);
+      const cid = BigInt(await R('eth_chainId'));
+      if (cid !== BigInt(chainId)) throw new Error(`the RPC is on chain ${cid}, not ${chainId}`);
+    },
+    code: (a) => R('eth_getCode', [a, 'latest']),
+    balance: async (a) => BigInt(await R('eth_getBalance', [a, 'latest'])),
+    // "latest", not "pending": a transaction waiting in one node's pool must not move us to the next window
+    nonce: async (a) => BigInt(await R('eth_getTransactionCount', [a, 'latest'])),
+    async head() {
+      const b = await R('eth_getBlockByNumber', ['latest', false]);
+      return { timestamp: BigInt(b.timestamp), baseFee: BigInt(b.baseFeePerGas || 0) };
+    },
+  };
+}
+
+async function seedTree(mnemonic, chainId, accountIndex, epoch, buildTree) {
+  const { I, seed } = await treeSecrets(mnemonic, { chainId, account: accountIndex, epoch });
+  const T = buildTree ? await buildTree(I, seed) : lms.buildTree(LMS_TYPE, OTS_TYPE, I, seed);
+  const publicKey = hexlify(lms.publicKey(LMS_TYPE, OTS_TYPE, I, T));
+  if (buildTree) { // a tree from elsewhere must be this seed's: a local signature, never sent, has to verify
+    const msg = new TextEncoder().encode('QRAC tree check (local only, never sent)');
+    let ok = false;
+    try { ok = lms.verify(getBytes(publicKey), msg, lms.sign({ lmsType: LMS_TYPE, otsType: OTS_TYPE, I, seed, T }, 0, msg)); } catch { /* shape */ }
+    if (!ok) throw new Error('the key tree from buildTree does not match this seed');
+  }
+  return { I, seed, T, publicKey };
+}
+
+const OVER_LIMIT = `not sent, no key used: the validation prefix is over MAX_VERIFY_GAS (${P.MAX_VERIFY_GAS}), and public `
+  + 'mempool nodes refuse it (geth hegota-devnet-0 does at eth_sendRawTransaction). Pass overLimit: true only with an '
+  + 'RPC that includes such transactions directly.';
+
+/** Send `raw` and wait for its receipt; a node's refusal is recorded, the key stays used and the bytes can be re-sent. */
+async function deliver({ R, journal, entryId, raw, hash, log, pollMs, sleep }) {
+  const note = (patch) => journal.update((j) => {
+    const e = j.log.find((x) => x.id === entryId);
+    if (e) Object.assign(e, patch, { updatedAt: new Date().toISOString() });
+  });
+  try {
+    const got = await R('eth_sendRawTransaction', [raw]);
+    if (lower(got) !== lower(hash)) log(`the node returned ${got}; the identifying hash is ${hash}`);
+  } catch (e) {
+    if (verdict(e) && !/already ?known|already imported/i.test(verdict(e))) {
+      await note({ status: 'refused', note: explain(e) });
+      throw new Error(`refused by the node: ${explain(e)}. The key stays used; sending again re-sends these same bytes (for example through another RPC), newKey signs a replacement with the next key`);
+    }
+    if (!verdict(e)) {
+      log(`send not confirmed (${explain(e)}); sending again re-sends the same bytes`);
+      throw new Error(`the network did not confirm the send (${explain(e)}): send again, it re-sends the same bytes`);
+    }
+  }
+  await note({ status: 'submitted' });
+  for (let i = 0; i < 120; i++) {
+    const r = await R('eth_getTransactionReceipt', [hash]).catch(() => null);
+    if (r) {
+      const statuses = frameStatuses(r);
+      const ok = statuses ? statuses.every((s) => s === 1) : null; // null: this client names the statuses otherwise
+      await note({ status: ok === false ? 'failed' : 'included', block: Number(r.blockNumber), frames: statuses, raw: null,
+        note: ok === false ? 'included, but a frame failed: the nonce and the key are consumed, the action did not happen'
+          : ok === null ? 'included; frame statuses not found in the receipt: check the action on chain' : '' });
+      log(`${hash} included in block ${Number(r.blockNumber)}${ok === false ? ' with a failed frame' : ''}`);
+      return { ok, receipt: r, statuses, hash };
+    }
+    await sleep(pollMs);
+  }
+  throw new Error('sent, but not included yet: settle() later (the same bytes are re-sent while they can be included)');
+}
+
+// ---- an LMS account on this profile ---------------------------------------------------------------------------------------
+
+/**
+ * One QRAC account on a frame-proof chain: a QRACProofAccount, or an EOA migrated to a QRACDelegateWallet.
+ *
+ *   rpc           the chain's JSON-RPC: a URL or a function (rpc.js); node errors must carry e.rpc
+ *   chainId       the chain (its id is part of the key derivation)
+ *   address       the account
+ *   mnemonic      the 24 words; accountIndex the account number of this seed (default 0)
+ *   journal       journal.createJournal(...): one per seed and device
+ *   buildTree     optional async (I, seed) => T (checked against the seed)
+ *   overLimit     sign transactions over MAX_VERIFY_GAS (only with an RPC that includes them directly)
+ */
+export function proofAccount({ rpc, chainId, address, mnemonic, accountIndex = 0, journal, buildTree, log = () => {},
+  overLimit = false, pollMs = 3000 }) {
+  if (!rpc || !journal || !mnemonic || !address || chainId == null) throw new Error('rpc, chainId, address, mnemonic and journal are required');
+  const C = client(rpc, chainId);
+  const id = accountId(String(chainId), accountIndex);
+  address = getAddress(address);
+  const trees = new Map();
+  const plans = new WeakSet();
+  const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+  async function getTree(epoch) {
+    if (!trees.has(epoch)) trees.set(epoch, await seedTree(mnemonic, chainId, accountIndex, epoch, buildTree));
+    return trees.get(epoch);
+  }
+  const record = async () => (await journal.read()).accounts[id] || null;
+  const mine = (j) => j.log.filter((e) => e.accountId === id && !e.imported);
+  // every key of this account any journal entry holds, imported ones included: none of them is free
+  const usedKeys = (j, epoch) => new Set(j.log.filter((e) => e.accountId === id && Number(e.epoch) === epoch).map((e) => Number(e.leaf)));
+
+  /** The account as the chain shows it; it must be this seed's LMS account. */
+  async function chainState() {
+    const [scheme, epoch, base, pk, verifier, nonce, balance] = await Promise.all([C.call(address, 'scheme'), C.call(address, 'epoch'),
+      C.call(address, 'epochNonceBase'), C.call(address, 'lmsPublicKey'), C.call(address, 'lmsClaimVerifier'), C.nonce(address),
+      C.balance(address)]);
+    return { scheme: Number(scheme), epoch: Number(epoch), base, publicKey: pk, verifier: getAddress(verifier), nonce, balance };
+  }
+
+  /** Register (or check) this account in the journal. A journal that did not migrate or first use it locks it. */
+  async function open() {
+    await C.checkChain();
+    const s = await chainState();
+    if (s.scheme !== SCHEME.LMS) throw new Error(`the account's scheme is ${s.scheme}: this SDK signs LMS (1) only`);
+    const t = await getTree(s.epoch);
+    if (lower(t.publicKey) !== lower(s.publicKey)) throw new Error(`the account's LMS key (epoch ${s.epoch}) is not this seed's account ${id}`);
+    await journal.update((j) => {
+      const acct = j.accounts[id];
+      if (acct && acct.address && getAddress(acct.address) !== address) throw new Error(`account ${id} of this seed is ${acct.address}: one key tree serves one account`);
+      if (acct && !acct.address) acct.address = address;
+      if (acct && lower(acct.trees?.[s.epoch]?.publicKey || t.publicKey) !== lower(t.publicKey)) throw new Error('the journal holds another key for this account');
+      if (!acct) {
+        const fresh = s.nonce === s.base; // no key of this tree used yet; still, another device may hold a signed window
+        j.accounts[id] = { id, chainId: String(chainId), accountIndex, address, profile: PROFILE.FRAME_PROOF, currentEpoch: s.epoch,
+          trees: { [s.epoch]: { I: hexlify(t.I), publicKey: t.publicKey, nextLeaf: 0 } }, locked: null, lockKind: null };
+        j.accounts[id].locked = `this journal did not migrate or first use this account${fresh ? '' : ' (its nonce moved on)'}: another `
+          + 'device may hold signed keys of its current window. adopt() lifts this only if no other device or tool has signed for it.';
+        j.accounts[id].lockKind = 'unknown-activity';
+      }
+      j.accounts[id].trees[s.epoch] ??= { I: hexlify(t.I), publicKey: t.publicKey, nextLeaf: 0 };
+      j.accounts[id].currentEpoch = Math.max(j.accounts[id].currentEpoch || 0, s.epoch);
+    });
+    return record();
+  }
+
+  /** The user's word: no other device or tool has signed for this account. Lifts the lock open() set. */
+  async function adopt() {
+    await journal.update((j) => {
+      const acct = j.accounts[id];
+      if (!acct?.locked || acct.lockKind !== 'unknown-activity') throw new Error('nothing to adopt');
+      [acct.locked, acct.lockKind] = [null, null];
+      acct.adopted = new Date().toISOString();
+    });
+  }
+
+  /**
+   * Entries whose nonce passed or whose deadline passed can never be included: their keys stay used, their bytes go.
+   * An entry whose nonce passed without a receipt is checked again on later calls: it may be the one that was included.
+   */
+  async function settle() {
+    const [nonce, h] = await Promise.all([C.nonce(address), C.head()]);
+    const open = mine(await journal.read()).filter((e) => e.raw || (e.status === 'nonce-passed' && e.txHash));
+    for (const e of open) {
+      let r = null;
+      if (e.txHash) {
+        try { r = await C.R('eth_getTransactionReceipt', [e.txHash]); } catch { continue; } // no answer: decide nothing
+      }
+      let patch = null;
+      if (r) {
+        const st = frameStatuses(r);
+        patch = { status: st && !st.every((x) => x === 1) ? 'failed' : 'included', block: Number(r.blockNumber), frames: st, raw: null };
+      } else if (e.raw && BigInt(e.nonce) < nonce) {
+        patch = { status: 'nonce-passed', raw: null, note: 'the nonce moved on and no receipt was found yet: checked again later' };
+      } else if (e.raw && e.deadline != null && BigInt(e.deadline) < h.timestamp) {
+        patch = { status: 'expired', raw: null, note: 'past its deadline: it can never be included now (the key stays used)' };
+      }
+      if (patch) {
+        await journal.update((j) => {
+          const cur = j.log.find((x) => x.id === e.id);
+          if (cur && (cur.raw || cur.status === 'nonce-passed')) Object.assign(cur, patch, { updatedAt: new Date().toISOString() });
+        });
+      }
+    }
+  }
+
+  async function state() {
+    await C.checkChain();
+    await settle();
+    const s = await chainState();
+    const a = await record();
+    const rel = Number(s.nonce - s.base);
+    const window = keyWindow(rel).filter((k) => k !== POSSESSION_KEY);
+    const used = usedKeys(await journal.read(), s.epoch);
+    return { address, ...s, relativeNonce: rel, window, freeInWindow: window.filter((k) => !used.has(k)),
+      locked: a?.locked || null, warnRotate: rel >= WARN_RELATIVE_NONCE };
+  }
+
+  /**
+   * Plan a send: re-send of live signed bytes for this nonce, or a new signature with the next free key of the window.
+   * Checks everything (balance, the account's key and verifier, the mempool limit) before any key is touched.
+   */
+  async function prepare({ to, value = 0n, data = '0x', newKey = false, lastKey = false, expiry = true } = {}) {
+    await C.checkChain();
+    await settle();
+    const a = await record();
+    if (!a) throw new Error('open the account first');
+    if (a.locked) throw new Error('signing is locked for this account: ' + a.locked);
+    const s = await chainState();
+    if (s.scheme !== SCHEME.LMS) throw new Error('the account no longer uses LMS');
+    if (s.epoch !== a.currentEpoch) throw new Error(`the account is at key epoch ${s.epoch}, the journal at ${a.currentEpoch}: rotations are not in this SDK yet`);
+    const t = await getTree(s.epoch);
+    const h = await C.head();
+    const log0 = mine(await journal.read());
+    const live = log0.filter((e) => BigInt(e.nonce) === s.nonce && e.raw && (e.deadline == null || BigInt(e.deadline) > h.timestamp));
+    if (live.length && !newKey) {
+      const plan = Object.freeze({ resend: live[live.length - 1].id, nonce: s.nonce, at: Date.now() });
+      plans.add(plan);
+      return plan;
+    }
+    const used = usedKeys(await journal.read(), s.epoch);
+    const free = keyWindow(Number(s.nonce - s.base)).filter((k) => k !== POSSESSION_KEY && !used.has(k));
+    if (!free.length) throw new Error(`the keys of nonce ${s.nonce} are all used: re-send a signed one, or wait for it`);
+    if (free.length === 1 && !lastKey) {
+      throw new Error(`only key ${free[0]} is left for nonce ${s.nonce}: pass lastKey to use it (signed without expiry so the same bytes can be re-sent until included)`);
+    }
+    const leaf = free[0];
+    const outbid = live.reduce((m, e) => (m == null || BigInt(e.maxFee) > BigInt(m.maxFee) ? e : m), null);
+    let priority = PRIORITY_FEE;
+    let floor = 0n;
+    if (outbid) {
+      const p = BigInt(outbid.maxPriorityFeePerGas) * 11n / 10n + 1n;
+      if (p > priority) priority = p;
+      floor = BigInt(outbid.maxFee) * 11n / 10n + 1n;
+    }
+    const fee = 2n * h.baseFee + priority;
+    const useExpiry = expiry && free.length > 1 && (await C.code(P.EXPIRY_VERIFIER)) !== '0x';
+    const deadline = useExpiry ? h.timestamp + EXPIRY_SECONDS : null;
+    const target = getAddress(String(to));
+    value = BigInt(value);
+    data = String(data || '0x');
+    if (!isHexString(data)) throw new Error('data must be hex (0x…)');
+    let gas = P.SEND_GAS;
+    if (data !== '0x') {
+      const est = BigInt(await C.R('eth_estimateGas', [{ from: address, to: target, value: q(value), data }]).catch((e) => {
+        throw new Error(`this call would fail: ${explain(e)}`);
+      }));
+      if (est + 10_000n > gas) gas = est + 10_000n;
+    }
+    // value sent to an address that does not exist costs state gas at frame entry; unused state gas is refunded
+    const action = P.frame(P.MODE.SENDER, 0, target, gas, value ? P.NEW_ACCOUNT_STATE_GAS : 0n, value, data);
+    const build = (limit) => {
+      const tx = P.qracProofTx({ chainId, account: address, nonce: s.nonce, q: leaf, publicKey: t.publicKey, verifier: s.verifier,
+        actions: [action], claimGasLimit: limit, maxPriorityFeePerGas: priority, deadline });
+      const mf = P.maxGas(tx) * fee;
+      return { ...tx, maxFee: mf > floor ? mf : floor };
+    };
+    const { tx, steps } = P.fitClaimGas(build, t, leaf);
+    if (s.balance < tx.maxFee + value) throw new Error(`the account holds ${formatEther(s.balance)} ETH; this needs ${formatEther(tx.maxFee + value)} (fee budget and value)`);
+    if (lower(await C.call(address, 'claimKey', [leaf])) !== lower(P.claimKey(t.publicKey, leaf))) throw new Error('the account\'s LMS key is not this seed\'s');
+    if ((await C.code(s.verifier)) === '0x') throw new Error('the claim verifier has no code on this chain');
+    if (!overLimit && !P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
+    const plan = Object.freeze({ nonce: s.nonce, epoch: s.epoch, leaf, steps, deadline, tx, summary: `send ${formatEther(value)} ETH to ${target}`, at: Date.now() });
+    plans.add(plan);
+    return plan;
+  }
+
+  /** Reserve the key (persisted), sign, self-verify, save the bytes, send. Or re-send a plan's live bytes. */
+  async function signAndSend(plan) {
+    if (!plans.has(plan)) throw new Error('sign only a plan made by prepare() of this account');
+    if (Date.now() - plan.at > 60_000) throw new Error('this plan is more than a minute old: prepare again');
+    const R = C.R;
+    if (plan.resend) {
+      const e = (await journal.read()).log.find((x) => x.id === plan.resend);
+      if (!e?.raw) throw new Error('those bytes can no longer be included: prepare again');
+      log(`re-sending the transaction already signed for nonce ${e.nonce} (key ${e.leaf}, no new signature)`);
+      return deliver({ R, journal, entryId: e.id, raw: e.raw, hash: e.txHash, log, pollMs, sleep });
+    }
+    if ((await C.nonce(address)) !== plan.nonce) throw new Error('the account nonce moved: prepare again');
+    const entryId = `${id}:${plan.epoch}:${plan.leaf}`;
+    await journal.update((j) => { // on storage before the signature exists
+      const acct = j.accounts[id];
+      if (!acct || !acct.address || getAddress(acct.address) !== address) throw new Error('open the account first');
+      if (acct.locked) throw new Error('signing is locked for this account: ' + acct.locked);
+      if (j.log.some((e) => e.accountId === id && Number(e.epoch) === plan.epoch && Number(e.leaf) === plan.leaf)) {
+        throw new Error(`key ${plan.leaf} is already in the journal: prepare again`);
+      }
+      const t = acct.trees[plan.epoch];
+      t.nextLeaf = Math.max(t.nextLeaf || 0, plan.leaf + 1);
+      j.log.push({ id: entryId, accountId: id, chainId: String(chainId), account: address, epoch: plan.epoch, leaf: plan.leaf,
+        nonce: plan.nonce.toString(), kind: 1, op: 'send', status: 'reserved', summary: plan.summary, createdAt: new Date().toISOString() });
+    });
+    let signed;
+    try {
+      signed = signClaim(plan.tx, await getTree(plan.epoch), plan.leaf);
+    } catch (e) {
+      await journal.update((j) => { const x = j.log.find((y) => y.id === entryId); if (x?.status === 'reserved') Object.assign(x, { status: 'aborted', note: explain(e) }); });
+      throw e;
+    }
+    const raw = P.raw(signed);
+    const hash = P.txHash(signed);
+    await journal.update((j) => {
+      const x = j.log.find((y) => y.id === entryId);
+      if (x?.status !== 'reserved') throw new Error('the reservation changed meanwhile');
+      Object.assign(x, { status: 'signed', raw, txHash: hash, sigHash: P.sigHash(plan.tx), deadline: plan.deadline == null ? null : plan.deadline.toString(),
+        maxFee: plan.tx.maxFee.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), updatedAt: new Date().toISOString() });
+    });
+    log(`nonce ${plan.nonce}, one-time key ${plan.leaf}${plan.deadline == null ? ' (no expiry)' : ''}: ${hash}`);
+    return deliver({ R, journal, entryId, raw, hash, log, pollMs, sleep });
+  }
+
+  async function send(opts) {
+    return signAndSend(await prepare(opts));
+  }
+
+  return { id, address, getTree, record, open, adopt, state, settle, prepare, signAndSend, send };
+}
+
+// ---- moving an existing EOA to QRAC (EIP-7851) ------------------------------------------------------------------------------
+
+/**
+ * Migrate the EOA `eoa` (no code yet) to `wallet`, a locked QRACDelegateWallet, with this seed's LMS tree of
+ * (chainId, accountIndex, epoch 0). `signDigest` signs a raw hash with the EOA's key (see signSecp256k1). Signed bytes are
+ * re-sent while they can be included; key 1023 of the tree is reserved before it signs. The account record is locked
+ * ('migrating') until this journal's own migration is verified on chain; afterwards proofAccount({ address: eoa, ... })
+ * sends with LMS from the same journal. helperProven: the caller vouches that an LMS send through this wallet's opcode
+ * helper was included on this chain (otherwise this journal must hold one).
+ */
+export async function migrateEoa({ rpc, chainId, eoa, signDigest, wallet, mnemonic, accountIndex = 0, journal, buildTree,
+  log = () => {}, overLimit = false, helperProven = false, pollMs = 3000, frameOpsRuntimeKeccak = FRAME_OPS_RUNTIME_KECCAK,
+  claimVerifierRuntimeKeccak = CLAIM_VERIFIER_RUNTIME_KECCAK }) {
+  if (!rpc || !journal || !mnemonic || !eoa || !wallet || !signDigest || chainId == null) throw new Error('rpc, chainId, eoa, signDigest, wallet, mnemonic and journal are required');
+  const C = client(rpc, chainId);
+  await C.checkChain();
+  eoa = getAddress(eoa);
+  wallet = getAddress(wallet);
+  const id = accountId(String(chainId), accountIndex);
+  const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const t = await seedTree(mnemonic, chainId, accountIndex, 0, buildTree);
+  const entryId = `${id}:0:${POSSESSION_KEY}`;
+  const indicator = lower('0xef0101' + wallet.slice(2));
+  const MIGRATING = 'migrating: this account is not this journal\'s LMS account until its own migration is verified on chain';
+  const UNKNOWN = 'this account was migrated by another device or tool, which may hold signed keys of its current window. '
+    + 'proofAccount(...).adopt() lifts this only if no other device or tool has signed for it.';
+
+  /** Read the result on chain; unlock only for this journal's own migration (nonceUsed), with the expected base. */
+  async function verify(nonceUsed) {
+    const code = lower(await C.code(eoa));
+    if (code !== indicator) return { ok: false, ecdsaOff: false, why: 'the account does not delegate to the wallet' };
+    const [scheme, pk, base] = await Promise.all([C.call(eoa, 'scheme'), C.call(eoa, 'lmsPublicKey'), C.call(eoa, 'epochNonceBase')]);
+    const out = { ecdsaOff: true, scheme: Number(scheme), keyMatches: lower(pk) === lower(t.publicKey), nonceBase: base };
+    out.ok = out.scheme === SCHEME.LMS && out.keyMatches && nonceUsed != null && base === BigInt(nonceUsed) + 1n;
+    await journal.update((j) => {
+      const acct = j.accounts[id];
+      if (!acct) return;
+      const own = j.log.some((e) => e.id === entryId && !e.imported && e.txHash);
+      if (out.ok && own && acct.lockKind === 'migrating') {
+        Object.assign(acct, { address: eoa, currentEpoch: 0, migrated: true, locked: null, lockKind: null });
+      } else if (!out.ok && nonceUsed == null && out.keyMatches && acct.lockKind === 'migrating') {
+        [acct.locked, acct.lockKind] = [UNKNOWN, 'unknown-activity']; // migrated elsewhere with this seed
+      }
+    });
+    if (!out.ok && nonceUsed != null) out.why = 'the result on chain is not this migration\'s (scheme, key or first nonce): do not send; check the opcode helper';
+    return out;
+  }
+
+  // the journal: one account per tree, and this tree's possession key only for this EOA; locked until verified
+  await journal.update((j) => {
+    const acct = j.accounts[id];
+    if (acct && acct.address && getAddress(acct.address) !== eoa) throw new Error(`account ${id} of this seed is ${acct.address}: use another account number`);
+    if (acct && lower(acct.trees?.[0]?.publicKey) !== lower(t.publicKey)) throw new Error('the journal holds another key for this account number');
+    j.accounts[id] ??= { id, chainId: String(chainId), accountIndex, address: eoa, profile: PROFILE.FRAME_PROOF, currentEpoch: 0,
+      trees: { 0: { I: hexlify(t.I), publicKey: t.publicKey, nextLeaf: 0 } }, locked: MIGRATING, lockKind: 'migrating' };
+    j.accounts[id].address ??= eoa;
+  });
+
+  const code = lower(await C.code(eoa));
+  const prior = (await journal.read()).log.find((e) => e.id === entryId);
+  if (code === indicator) return { already: true, ...(await verify(prior?.txHash && !prior.imported ? prior.nonce : null)) };
+  if (code !== '0x' && code !== '0x0') throw new Error(`${eoa} has code: only an account without code can migrate this way`);
+  if (prior?.raw) {
+    if ((await C.nonce(eoa)) > BigInt(prior.nonce)) { // the EOA used that nonce for something else: those bytes are dead
+      await journal.update((j) => { const x = j.log.find((y) => y.id === entryId); if (x?.raw) Object.assign(x, { status: 'dead', raw: null, note: 'the EOA used this nonce for another transaction' }); });
+      throw new Error(`the signed migration can no longer be included (the EOA's nonce moved on), and key ${POSSESSION_KEY} of this tree is spent: use another account number`);
+    }
+    log('re-sending the migration already signed (no new signature)');
+    const r = await deliver({ R: C.R, journal, entryId, raw: prior.raw, hash: prior.txHash, log, pollMs, sleep });
+    return { ...r, ...(await verify(prior.nonce)) };
+  }
+  if (prior) throw new Error(`key ${POSSESSION_KEY} of this tree is spent (${prior.status}) and nothing live is left: use another account number`);
+
+  // the wallet: locked implementation, the compiled opcode helper and claim verifier, and a helper proven on this chain
+  if ((await C.code(wallet)) === '0x') throw new Error(`no contract at ${wallet}`);
+  const [scheme, verifier, frameOps, implementation] = await Promise.all([C.call(wallet, 'scheme'), C.call(wallet, 'lmsClaimVerifier'),
+    C.call(wallet, 'frameOps'), C.call(wallet, 'implementation')]);
+  if (Number(scheme) !== SCHEME.LOCKED || getAddress(implementation) !== wallet) throw new Error(`${wallet} is not a locked QRACDelegateWallet`);
+  if (keccak256(await C.code(frameOps)) !== frameOpsRuntimeKeccak) throw new Error('the wallet\'s opcode helper is not the one this SDK knows: refusing to turn ECDSA off with it');
+  if (keccak256(await C.code(verifier)) !== claimVerifierRuntimeKeccak) throw new Error('the wallet\'s claim verifier is not the one this SDK knows');
+  const proven = (await journal.read()).log.some((e) => e.op === 'send' && String(e.chainId) === String(chainId) && e.status === 'included'
+    && Array.isArray(e.frames) && e.frames.length && e.frames.every((x) => x === 1));
+  if (!proven && !helperProven) {
+    throw new Error('not sent, no key used: first include one LMS send from an account using the same opcode helper on this chain '
+      + '(it proves the helper\'s opcode numbers), or pass helperProven: true if you proved it elsewhere. Migrating turns ECDSA off for good.');
+  }
+
+  const [nonce, h, balance] = await Promise.all([C.nonce(eoa), C.head(), C.balance(eoa)]);
+  const fee = 2n * h.baseFee + PRIORITY_FEE;
+  const build = (limit) => {
+    const tx = migrationTx({ chainId, eoa, nonce, wallet, publicKey: t.publicKey, verifier: getAddress(verifier), claimGasLimit: limit,
+      maxPriorityFeePerGas: PRIORITY_FEE });
+    return { ...tx, maxFee: P.maxGas(tx) * fee };
+  };
+  const { tx } = P.fitClaimGas(build, t, POSSESSION_KEY);
+  if (balance < tx.maxFee) throw new Error(`not sent, no key used: ${eoa} holds ${formatEther(balance)} ETH, the migration needs ${formatEther(tx.maxFee)}`);
+  if (!overLimit && !P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
+  // ECDSA first: it is not one-time, so a wrong key or a failed signer costs no LMS key
+  const withEcdsa = await signSecp256k1(tx, signDigest, 0);
+
+  await journal.update((j) => { // on storage before the LMS signature exists
+    if (j.log.some((e) => e.id === entryId)) throw new Error(`key ${POSSESSION_KEY} of this tree is already in the journal: run again`);
+    j.log.push({ id: entryId, accountId: id, chainId: String(chainId), account: eoa, epoch: 0, leaf: POSSESSION_KEY, nonce: nonce.toString(),
+      kind: 1, op: 'migration', status: 'reserved', summary: `migrate ${eoa} to ${wallet} (EIP-7851, ECDSA off)`, createdAt: new Date().toISOString() });
+  });
+  let signed;
+  try {
+    signed = signClaim(withEcdsa, t, POSSESSION_KEY, 1);
+  } catch (e) {
+    await journal.update((j) => { const x = j.log.find((y) => y.id === entryId); if (x?.status === 'reserved') Object.assign(x, { status: 'aborted', note: explain(e) }); });
+    throw e;
+  }
+  const raw = P.raw(signed);
+  const hash = P.txHash(signed);
+  await journal.update((j) => {
+    const x = j.log.find((y) => y.id === entryId);
+    if (x?.status !== 'reserved') throw new Error('the reservation changed meanwhile');
+    Object.assign(x, { status: 'signed', raw, txHash: hash, sigHash: P.sigHash(tx), deadline: null, maxFee: tx.maxFee.toString(),
+      maxPriorityFeePerGas: tx.maxPriorityFeePerGas.toString(), updatedAt: new Date().toISOString() });
+  });
+  log(`migration of ${eoa} at nonce ${nonce}: ${hash}`);
+  const r = await deliver({ R: C.R, journal, entryId, raw, hash, log, pollMs, sleep });
+  return { ...r, ...(await verify(nonce)) };
+}

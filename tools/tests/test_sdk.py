@@ -91,6 +91,20 @@ class SdkTest(unittest.TestCase):
                     "/_local/context/STATUS.md", "/packages/sdk/./../../CLAUDE.md"):
             self.assertFalse(allowed(bad), bad)
 
+    def test_hegota_migration_vectors_are_current(self):
+        """The SDK's migration vector and its opcode-helper hash come from the Python reference and the compiler."""
+        import sys
+        sys.path.insert(0, os.path.dirname(HERE))
+        import gen_sdk_vectors
+        stored = json.loads(read(SDK, "test", "hegota-migration-vectors.json"))
+        self.assertEqual(stored, json.loads(json.dumps(gen_sdk_vectors.build())))
+        module = read(SDK, "src", "hegota.js")
+        self.assertIn(f"export const FRAME_OPS_RUNTIME_KECCAK = '{stored['frameOpsRuntimeKeccak']}';", module)
+        self.assertIn(f"export const CLAIM_VERIFIER_RUNTIME_KECCAK = '{stored['claimVerifierRuntimeKeccak']}';", module)
+        for name, value in (("SECP256K1_PROOF_GAS", "6_100n"), ("DEFAULT_VERIFY_GAS", "10_000n"), ("SET_DELEGATE_GAS", "15_000n"),
+                            ("INITIALIZE_GAS", "200_000n"), ("POSSESSION_KEY", "1023")):
+            self.assertIn(f"export const {name} = {value};", module, name)
+
     def test_package_entry_points_exist_and_version(self):
         pkg = json.loads(read(SDK, "package.json"))
         self.assertEqual(pkg["name"], "@qrac/sdk")
