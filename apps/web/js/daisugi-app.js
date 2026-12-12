@@ -496,6 +496,12 @@ async function restoreFromChain(a, onStep = () => {}) {
   const at = new Date().toISOString();
   // only this browser's own anchor counts: an anchor entry imported from another device's journal is a twin's
   const mine = J.loadJournal().log.find((e) => e.id === id && e.anchor && !e.imported);
+  // this browser's own anchor at this key that is no longer in flight (another browser sent the same bytes first, or
+  // the chain moved): restoring again now would unlock this browser next to its twin. Wait until that restoring
+  // transaction is included; the chain then shows a later key used, and restoring picks a new key.
+  const closed = (e) => e && e.anchor && !e.imported && !BLOCKING.includes(e.status);
+  const TWIN = 'another browser sent this restoring transaction: wait until it is included, then restore again here';
+  if (closed(mine)) throw new Error(TWIN);
   if (!mine && (await rpc('eth_getTransactionByHash', [hash]).catch(() => null))) {
     // the same restoring transaction is already out, sent by another browser: adopting it would make two twins
     throw new Error('another browser is restoring this account right now: wait until its restoring transaction is included, then restore again here');
@@ -507,6 +513,7 @@ async function restoreFromChain(a, onStep = () => {}) {
       throw new Error('this account changed in another tab (another key was loaded): try again');
     }
     if (signedPast(j)) throw new Error('this browser signed one-time keys past the restore point');
+    if (closed(j.log.find((e) => e.id === id))) throw new Error(TWIN);
     acct.trees[0].nextLeaf = Math.max(acct.trees[0].nextLeaf, leaf + 1);
     acct.locked = null;
     acct.lockKind = null;

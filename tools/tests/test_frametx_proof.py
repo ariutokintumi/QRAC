@@ -208,6 +208,12 @@ class QracTransactionTest(unittest.TestCase):
                                                   lean_pk + bytes(fp.LEANSPHINCS_SIGNATURE_LENGTH),
                                                   fp.LEANSPHINCS_GAS + fp.COLD_ACCOUNT_ACCESS)] + tx.frames[1:])
         self.assertTrue(lean.fits_public_mempool())  # 21,200 + 3,000 + VERIFY 60,000 (EIPs commit 2a8d5a46)
+        import argparse
+        import hegota
+        # send and migrate stop before reserving a key when the prefix is over the limit, unless --over-limit
+        self.assertTrue(hegota.over_limit_refused(tx, argparse.Namespace()))
+        self.assertFalse(hegota.over_limit_refused(tx, argparse.Namespace(over_limit=True)))
+        self.assertFalse(hegota.over_limit_refused(lean, argparse.Namespace()))
         self.assertEqual(len(bytes(lean.frames[0].data)) - 64, 5_682)
         with self.assertRaises(ValueError):
             fp.leansphincs_claim_key(bytes(32))
@@ -313,7 +319,8 @@ class QracTransactionTest(unittest.TestCase):
                         "journal": []}
                 hegota.save(main)
                 args = argparse.Namespace(name="migrated", amount="0.1", dry_run=False, new_tree=False,
-                                          check_ecdsa=False, claim_gas=fp.FIRST_SEND_CLAIM_GAS)
+                                          check_ecdsa=False, claim_gas=fp.FIRST_SEND_CLAIM_GAS,
+                                          over_limit=True)
                 with self.assertRaises(SystemExit):  # no LMS transaction included yet: the helper is not proven
                     hegota.cmd_migrate(args)
                 main["journal"] = [{"q": 0, "nonce": 1, "status": "included", "frames": [1, 1, 1]}]
@@ -321,6 +328,9 @@ class QracTransactionTest(unittest.TestCase):
                 hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": True}))  # nothing reserved or signed
                 m = hegota.load(hegota.state_path("migrated"))
                 self.assertEqual((m["journal"], m["migrated"], sent), ([], False, []))
+                with self.assertRaises(SystemExit):  # over MAX_VERIFY_GAS and no --over-limit: nothing reserved
+                    hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "over_limit": False}))
+                self.assertEqual((hegota.load(hegota.state_path("migrated"))["journal"], sent), ([], []))
                 hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": False}))
                 entry, on_disk = sent[-1]
                 self.assertEqual(on_disk[0]["q"], 1023)

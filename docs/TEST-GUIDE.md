@@ -74,7 +74,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 186 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 188 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -86,6 +86,18 @@ Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 16 checks pass (L
 authorization, both frame transaction codecs, the journal, seed files, networks). With `tools/devnode.py` running too,
 21: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
 EIP-1193 provider, against the real contracts on the local chain.
+
+To also run the Daisugi account flows on the real devnet (three more checks, 24 in all), start the server with
+`--daisugi`: it relays to the Daisugi RPC and funds each new test account with 0.02 devnet ETH from the local throwaway
+key in `.devnet/daisugi/state.json`.
+
+```bash
+.venv\Scripts\python tools/sdk_test_server.py 8096 --daisugi
+```
+
+Open `http://127.0.0.1:8096/packages/sdk/test/`. The Daisugi checks create a fresh account that deploys itself with
+its first frame transaction, send from it, restore it from a second journal (the first one then locks itself), and
+lock an address that received funds nobody asked for.
 
 ## Evidence
 

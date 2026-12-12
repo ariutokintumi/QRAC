@@ -12,6 +12,9 @@ any wallet, dApp or agent that wants accounts whose only key is hash-based.
 - **Seed files**, plain or encrypted with a password (AES-256-GCM, PBKDF2).
 - **Account flows on Sepolia** (and any EVM chain): mint, send, cancel, rotate and restore from the chain, with
   every key-safety check of the wallet, and an **EIP-1193 provider** so any dApp can use the account.
+- **Account flows on Daisugi**, the EF devnet with [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame
+  transactions: the account creates itself with its first transaction, pays its own gas and never touches ECDSA; send
+  and restore from the chain, with the same checks as the wallet's Daisugi page.
 - **Transaction formats** of the networks QRAC runs on: Sepolia (an ordinary wallet delivers the signed action),
   Daisugi ([EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions with
   [EIP-8250](https://eips.ethereum.org/EIPS/eip-8250) keyed nonces) and hegota-devnet-0 (EIP-8141 proof frames).
@@ -60,6 +63,28 @@ await acct.rotate().then((e) => acct.submit(e, signer)); // before the keys run 
 await acct.restore(signer);                              // when locked: another device signed, or the journal is lost
 ```
 
+On Daisugi there is no other wallet at all: the account's own LMS signature, inside its frame transaction, approves
+the action and the gas.
+
+```js
+import { daisugi, journal } from '@qrac/sdk';
+
+const acct = daisugi.frameSigAccount({
+  rpc: 'https://rpc.daisugi-devnet-0.ethpandaops.io',    // or a function (method, params) => result
+  mnemonic: words, accountIndex: 0, journal: journal.createJournal({ store: journal.webStorageStore() }),
+});
+const { address } = await acct.open();                   // the address, before the account exists
+await acct.expectFunding('faucet');                      // then send devnet ETH to `address`; a funder that says it
+                                                         // already paid it for another request: noteFunding(tx, { repeat: true }) locks it
+await acct.create();                                     // its first frame transaction creates it
+await acct.send({ to, value: 10n ** 15n });              // one action per transaction; resolves when included
+await acct.state();                                      // { onChain, balance, nextLeaf, locked, inFlight, ... }
+await acct.restore();                                    // when locked: another device signed, or the journal is lost
+```
+
+Until a transaction has a receipt, or its deadline (5 minutes) has passed with its nonce key unused, nothing new is
+signed: `settle()` re-sends the same bytes, never a new signature for the same one-time key.
+
 For dApps, wrap the account in an EIP-1193 provider and announce it (EIP-6963), as any browser wallet does:
 
 ```js
@@ -95,6 +120,8 @@ one file with a path to its own copy.
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim (moving an existing EOA to QRAC is in Python only for now, `tools/qrac/frametx_proof.py`) |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |
+| `daisugi` | `frameSigAccount`: the Daisugi flows (open, expectFunding, noteFunding, create, prepare, signAndSend, send, settle, state, restore); `findAccounts` (read only) |
+| `rpc` | `httpRpc`: a small JSON-RPC client that keeps the node's error object, with batches |
 | `eip1193` | `qracProvider`: the account as an EIP-1193 provider (eth_sendTransaction, wallet_sendCalls for atomic batches, reads forwarded; no ECDSA signing); `announceProvider` (EIP-6963) |
 | `networks` | Chain ids, contract addresses and the profile each network uses |
 | `lms-worker` | A Web Worker that builds a key tree off the main thread |
@@ -126,9 +153,18 @@ with the verifier and the factory), five more checks run the account flows again
 cancel, a second device that restores from the chain while the first one locks itself, a rotation, and the EIP-1193
 provider as a dApp sees it.
 
+With `--daisugi` (port 8096 in the example below), the server also relays to the Daisugi devnet and funds new test
+accounts from a local sponsor (the repository's throwaway devnet key in `.devnet/`, outside git), and three more
+checks run on the real network: an account that creates itself and sends, a second device that restores from the chain
+while the first one locks itself, and the lock for funds nobody asked for.
+
+```
+.venv\Scripts\python tools/sdk_test_server.py 8096 --daisugi
+```
+
 ## Next
 
-The same account flows for Daisugi and hegota-devnet-0, a file store for Node agents, and the QRAC.me wallet itself
-running on the SDK.
+The account flows for hegota-devnet-0 (including moving an existing EOA to QRAC with EIP-7851), a file store for
+Node agents, and the QRAC.me wallet itself running on the SDK.
 
 MIT license. Part of [QRAC.me](https://github.com/ariutokintumi/QRAC).

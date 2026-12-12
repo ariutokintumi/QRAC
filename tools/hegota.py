@@ -417,8 +417,23 @@ def describe(tx, steps=None, claim_index=0):
     print(f"  gas         intrinsic {tx.intrinsic_gas():,}, floor {tx.floor_gas():,}, max {tx.max_gas():,}")
     print(f"  max fee     {tx.max_fee / 1e18:.6f} ETH | sig hash 0x{tx.sig_hash().hex()}")
     if not tx.fits_public_mempool():
-        print(f"  mempool     validation prefix over MAX_VERIFY_GAS ({fp.MAX_VERIFY_GAS:,}): the public mempool may refuse"
-              " it; it needs a node that includes it directly")
+        print(f"  mempool     validation prefix over MAX_VERIFY_GAS ({fp.MAX_VERIFY_GAS:,}): the public mempool refuses"
+              " it, and geth hegota-devnet-0 refuses it at eth_sendRawTransaction too; it needs a node that includes"
+              " it directly (--over-limit)")
+
+
+# An LMS claim verified by a contract costs about 180,000 to 215,000 gas (measured on geth hegota-devnet-0, 12 Dec), so
+# every LMS transaction is over MAX_VERIFY_GAS. geth hegota-devnet-0 refuses such a transaction at eth_sendRawTransaction
+# ("frame validation prefix exceeds gas limit"), and reth and ethrex carry the same rule. Signing it there would only
+# reserve a one-time key for nothing, so send and migrate stop before reserving unless --over-limit says this RPC
+# includes such transactions.
+OVER_LIMIT = ("not sent, no key used: the validation prefix is over MAX_VERIFY_GAS ({:,}), and public mempool nodes "
+              "refuse it (geth hegota-devnet-0 does at eth_sendRawTransaction). Pass --over-limit only with an RPC that "
+              "includes such transactions directly.")
+
+
+def over_limit_refused(tx, a):
+    return not tx.fits_public_mempool() and not getattr(a, "over_limit", False)
 
 
 # ------------------------------------------------------------------------------------------------ commands
@@ -428,14 +443,14 @@ def cmd_init(a):
         if "migrated" in load():
             sys.exit("this is a migrated EOA's state: its LMS key is its only key, never replace it")
         if not a.force:
-            sys.exit("state exists (.devnet/hegota/state.json); use --force to start over")
+            sys.exit(f"state exists ({rel(STATE)}); use --force to start over")
         archive_state("before-init")
     acct = Account.create()
     s = {"eoa_key": acct.key.hex(), "eoa": acct.address}
     new_lms_key(s)
     save(s)
     print("throwaway EOA (pays for setup only):", acct.address)
-    print("QRAC LMS key created (H10/W4, 1,024 one-time keys). State: .devnet/hegota/state.json (git-ignored)")
+    print(f"QRAC LMS key created (H10/W4, 1,024 one-time keys). State: {rel(STATE)} (git-ignored)")
 
 
 def cmd_status(a):
@@ -546,6 +561,8 @@ def cmd_send(a):
             print(f"dry run: nonce {nonce}, one-time key {q} (not reserved, nothing signed)")
             describe(tx, steps)
             return
+        if over_limit_refused(tx, a):
+            sys.exit(OVER_LIMIT.format(fp.MAX_VERIFY_GAS))
         reserve_key(s, nonce, q, epoch)  # on disk before the signature exists
         signed = fp.sign_claim(tx, lms_key(s), q)
         entry = {"q": q, "raw": "0x" + signed.raw().hex(), "tx_hash": "0x" + signed.tx_hash().hex()}
@@ -724,6 +741,8 @@ def cmd_migrate(a):
         if a.dry_run:
             print("dry run: nothing reserved, nothing signed")
             return
+        if over_limit_refused(tx, a):
+            sys.exit(OVER_LIMIT.format(fp.MAX_VERIFY_GAS))
         try:
             reserve_key(m, nonce, fp.POSSESSION_KEY)  # on disk before the signature exists
         except SendRefused as e:
@@ -765,6 +784,9 @@ def main():
     sn.add_argument("--dry-run", action="store_true")
     sn.add_argument("--new-key", action="store_true", help="sign a replacement with the next key (fees 10%% higher)")
     sn.add_argument("--last-key", action="store_true", help="allow the last key of this nonce (signed without expiry)")
+    sn.add_argument("--over-limit", action="store_true",
+                    help="sign even though the validation prefix is over MAX_VERIFY_GAS: only with an RPC that includes "
+                         "such transactions directly (public mempool nodes refuse them)")
     sn.add_argument("--claim-gas", type=int, default=fp.FIRST_SEND_CLAIM_GAS,
                     help="PROOF frame limit to start from (default %(default)s until the devnet's real cost is known)")
     dw = sub.add_parser("deploy-wallet")
@@ -778,6 +800,9 @@ def main():
     mg.add_argument("--check-ecdsa", action="store_true",
                     help="afterwards, ask the node to take an ordinary ECDSA transaction from the migrated EOA (it "
                          "must refuse it)")
+    mg.add_argument("--over-limit", action="store_true",
+                    help="sign even though the validation prefix is over MAX_VERIFY_GAS: only with an RPC that includes "
+                         "such transactions directly (public mempool nodes refuse them)")
     mg.add_argument("--claim-gas", type=int, default=fp.FIRST_SEND_CLAIM_GAS)
     sub.add_parser("inspect").add_argument("raw")
     a = p.parse_args()

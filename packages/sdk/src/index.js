@@ -1,6 +1,6 @@
 // @qrac/sdk: post-quantum (LMS, RFC 8554) accounts for Ethereum, without a build step.
 //
-//   import { bip39, keys, journal, seed, authorization, networks, relay, frameSig, frameProof } from '@qrac/sdk';
+//   import { bip39, keys, journal, seed, authorization, networks, relay, daisugi, frameSig, frameProof } from '@qrac/sdk';
 //
 // The signed domains ('QRAC.Authorization.v1', 'QRAC.FrameTx.v1', 'QRAC.FrameClaim.v1'), the derivation tags
 // ('QRAC/v1/...') and the seed file labels are frozen: changing them would change every account.
@@ -17,6 +17,8 @@ export * as seed from './seed.js';
 export * as authorization from './encoding.js';
 export * as networks from './networks.js';
 export * as relay from './relay.js';
+export * as daisugi from './daisugi.js';
+export * as rpc from './rpc.js';
 export * as eip1193 from './eip1193.js';
 export * as frameSig from './frametx-sig.js';
 export * as frameProof from './frametx-proof.js';

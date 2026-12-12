@@ -435,8 +435,9 @@ def sign_claim(tx: FrameTx, key: lms.LmsPrivateKey, q: int, proof_index: int = 0
 POSSESSION_KEY = 1023
 SECP256K1_PROOF_LENGTH = 65
 SECP256K1N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-# The spec's own example gives this proof frame 3,100 (3,000 to verify plus a warm access); the margin covers a cold
-# access of the verifier address if a client charges one. Unused gas is refunded.
+# The spec's own example gives this proof frame 3,100 (3,000 to verify plus a warm access); geth hegota-devnet-0 takes
+# exactly that and refuses 3,000 ("proof frame cannot cover its verifier", 12 Dec). The margin covers a client that
+# charges a cold access of the verifier address. A proof frame is charged its full limit, so the margin costs 3,000 gas.
 SECP256K1_PROOF_GAS = 6_100
 DEFAULT_VERIFY_GAS = 10_000  # the default code: entry access of the sender, the claim lookup and APPROVE
 SET_DELEGATE_GAS = 15_000  # SETSELFDELEGATE_WRITE_GAS (9,000) plus the frame's entry access

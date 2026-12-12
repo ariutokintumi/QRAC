@@ -1,9 +1,9 @@
 // @qrac/sdk browser tests. Vectors: the site's test/*.json (produced by the Python references, tools/gen_web_fixtures.py).
 import * as sdk from '../src/index.js';
-import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes } from 'ethers';
+import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes, concat, toUtf8Bytes, toBeHex } from 'ethers';
 
 const { sha256, lms, bip39, deriveTree, keys, journal: J, seed: S, authorization: A, networks: N, frameSig: F,
-  frameProof: P, relay: R, eip1193: X } = sdk;
+  frameProof: P, relay: R, eip1193: X, daisugi: DS, rpc: RPC } = sdk;
 
 const rows = document.getElementById('rows');
 const summary = document.getElementById('summary');
@@ -382,8 +382,109 @@ async function providerChecks() {
 }
 const toBeHexQ = (n) => '0x' + BigInt(n).toString(16);
 
+// ---- frame-sig-8250 profile on the Daisugi devnet (tools/sdk_test_server.py --daisugi: relay and a test sponsor) ----
+const DAISUGI_CHAIN = 701563864n;
+const SPONSOR_BITS = 16; // the test sponsor's proof of work (tools/sdk_test_server.py)
+const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+/** The sponsor's proof of work: sha256("QRAC.Sponsor.v1" || chainId u64 || address || day u32 || nonce u64). */
+function sponsorWork(address, day) {
+  const prefix = getBytes(concat([toUtf8Bytes('QRAC.Sponsor.v1'), toBeHex(DAISUGI_CHAIN, 8), address, toBeHex(day, 4)]));
+  const buf = new Uint8Array(prefix.length + 8);
+  buf.set(prefix);
+  const view = new DataView(buf.buffer);
+  for (let n = 0; ; n++) {
+    view.setUint32(prefix.length, Math.floor(n / 2 ** 32));
+    view.setUint32(prefix.length + 4, n >>> 0);
+    let z = 0;
+    for (const b of sha256(buf)) { if (b === 0) { z += 8; continue; } z += Math.clz32(b) - 24; break; }
+    if (z >= SPONSOR_BITS) return n;
+  }
+}
+
+/** Ask the test sponsor for devnet ETH and wait until the address shows it, plus two blocks. */
+async function sponsorFund(rpc, address, publicKey) {
+  const day = Math.floor(Date.now() / 86400000);
+  const res = await fetch('/api/daisugi/fund', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ chainId: String(DAISUGI_CHAIN), publicKey, day, nonce: sponsorWork(address, day) }) });
+  const j = await res.json();
+  if (!res.ok || j.error) throw new Error(`sponsor: ${j.error || res.status}`);
+  let seenAt = null;
+  for (let i = 0; i < 90; i++) {
+    const [bal, num] = await rpc.batch([['eth_getBalance', [address, 'latest']], ['eth_blockNumber', []]]);
+    if (BigInt(bal) > 0n && seenAt == null) seenAt = BigInt(num);
+    if (seenAt != null && BigInt(num) >= seenAt + 2n) return j;
+    await wait(2000);
+  }
+  throw new Error('the sponsor transfer did not show up');
+}
+
+async function daisugiChecks() {
+  const rpc = RPC.httpRpc(`${location.origin}/rpc/daisugi`);
+  let live = false;
+  try { live = BigInt(await rpc('eth_chainId')) === DAISUGI_CHAIN; } catch { live = false; } // no relay without --daisugi
+  if (!live) {
+    report('Frame profile (EIP-8141 + EIP-8250) on the Daisugi devnet', null, 'start tools/sdk_test_server.py --daisugi to run these');
+    return;
+  }
+  const words = bip39.generateMnemonic();
+  const buildTree = async (I, seed) => (await treeInWorker(keys.LMS_TYPE, keys.OTS_TYPE, I, seed)).T;
+  const make = (journal, mnemonic = words) => DS.frameSigAccount({ rpc, mnemonic, journal, buildTree, pollMs: 2000 });
+  const jA = J.createJournal({ lockName: 'qrac-sdk-daisugi-A' });
+  const A1 = make(jA);
+
+  // open, expect the funds, fund, create: the first transaction creates the account and pays its own gas, no ECDSA
+  const a = await A1.open();
+  const net = N.network(Number(DAISUGI_CHAIN));
+  let ok = a.address === F.predictAddress(net.factory, net.implementation, a.trees[0].publicKey) && !a.locked;
+  ok &&= await A1.expectFunding('sponsor');
+  const funded = await sponsorFund(rpc, a.address, a.trees[0].publicKey);
+  await A1.noteFunding(funded.txHash, { repeat: !!funded.repeat });
+  const created = await A1.create();
+  let st = await A1.state();
+  ok &&= created.ok && created.leaf === 0 && st.onChain && st.activated && st.nextLeaf === 1 && !st.locked && !st.inFlight;
+  const to = getAddress(hexlify(randomBytes(20)));
+  const sent = await A1.send({ to, value: 10n ** 15n });
+  ok &&= sent.ok && sent.leaf === 1 && BigInt(await rpc('eth_getBalance', [to, 'latest'])) === 10n ** 15n;
+  const logged = (await jA.read()).log.filter((e) => e.accountId === A1.id).map((e) => e.status).join();
+  ok &&= logged === 'confirmed,confirmed';
+  report('Daisugi: the account creates itself with its first frame transaction, then sends (LMS only, no ECDSA)', ok,
+    `account ${a.address.slice(0, 10)}…, keys #0 and #1, gas per frame ${(await jA.read()).log.at(-1).frameGas?.join(' · ')}`);
+
+  // another device with the same words: locked until it restores from the chain; then the first one locks itself
+  const jB = J.createJournal({ lockName: 'qrac-sdk-daisugi-B' });
+  const B = make(jB);
+  let dev = !!(await B.open()).locked;
+  dev &&= await throws(() => B.send({ to, value: 1n }));
+  const restored = await B.restore();
+  const lastB = (await jB.read()).log.find((e) => e.anchor);
+  dev &&= restored.ok && restored.leaf === 1 + 1 + DS.RESTORE_GAP && lastB.last === 1 && !(await B.record()).locked;
+  const afterB = await B.send({ to, value: 1n });
+  dev &&= afterB.ok && afterB.leaf === restored.leaf + 1;
+  dev &&= await throws(() => A1.send({ to, value: 1n }));
+  dev &&= !!(await A1.record()).locked;
+  // a plan that did not come from prepare() of this account is never signed, and touches nothing
+  const plan = await B.prepare({ to, value: 1n });
+  const before = (await jB.read()).log.length;
+  dev &&= await throws(() => B.signAndSend({ ...plan })) && (await jB.read()).log.length === before;
+  report('Daisugi: a second device is locked, restores from the chain (fixed restoring transaction), and the first one then locks itself', dev,
+    `restoring key #${restored.leaf} after the last used #${lastB.last}; foreign plans refused`);
+
+  // funds nobody asked for, on an address not created yet: locked (another device may be creating it); the user can lift it
+  const jC = J.createJournal({ lockName: 'qrac-sdk-daisugi-C' });
+  const C = make(jC, bip39.generateMnemonic());
+  const c = await C.open();
+  await sponsorFund(rpc, c.address, c.trees[0].publicKey);
+  let funds = await throws(() => C.create());
+  funds &&= (await C.record()).lockKind === 'unexpected-funds';
+  await C.unlockOwnFunds();
+  funds &&= !(await C.record()).locked && (await C.state()).balance > 0n;
+  report('Daisugi: unexpected funds on an address not created yet lock it, until the user says they sent them', funds,
+    `${c.address.slice(0, 10)}…`);
+}
+
 (async () => {
-  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, relayChecks, providerChecks]) {
+  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, relayChecks, providerChecks, daisugiChecks]) {
     try {
       await group();
     } catch (e) {

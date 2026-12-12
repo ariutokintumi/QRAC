@@ -17,6 +17,8 @@
     "./authorization": "./src/encoding.js",
     "./networks": "./src/networks.js",
     "./relay": "./src/relay.js",
+    "./daisugi": "./src/daisugi.js",
+    "./rpc": "./src/rpc.js",
     "./eip1193": "./src/eip1193.js",
     "./frame-sig": "./src/frametx-sig.js",
     "./frame-proof": "./src/frametx-proof.js",

@@ -60,6 +60,37 @@ class SdkTest(unittest.TestCase):
             sdk_abi = json.loads(line[len(f"export const {const} = "):].rstrip(";"))
             self.assertEqual(sdk_abi, json.loads(read(WEB, "artifacts", f"{name}.json"))["abi"], name)
 
+    def test_daisugi_rules_match_the_page(self):
+        """The SDK's Daisugi flow keeps the page's limits: same keys ahead, deadlines, fees and gas, same lock texts' rules."""
+        page = read(WEB, "js", "daisugi-app.js")
+        sdk = read(SDK, "src", "daisugi.js")
+        names = ("PRIORITY_FEE", "INTRINSIC_MARGIN", "EXPIRY_SECONDS", "SENDER_GAS", "ACTIVATION_GAS", "STALE_RESERVED_MS",
+                 "MAX_AHEAD", "RESTORE_GAP")
+        for name in names:
+            on_page = re.search(rf"^const {name} = ([^;]+);", page, re.M)
+            in_sdk = re.search(rf"^export const {name} = ([^;]+);", sdk, re.M)
+            self.assertTrue(on_page and in_sdk, name)
+            self.assertEqual(in_sdk.group(1).strip(), on_page.group(1).strip(), name)
+        self.assertIn("const BLOCKING = ['signed', 'submitted', 'rejected'];", page)
+        self.assertIn("const BLOCKING = ['signed', 'submitted', 'rejected'];", sdk)
+        self.assertIn("F.anchorTx(CHAIN, a.address, leaf, SIG_LEN)", page)
+        self.assertIn("F.anchorTx(CHAIN, a.address, leaf, SIG_LEN)", sdk)  # restoring signs the frozen ANCHOR_V1 bytes
+
+    def test_test_server_serves_only_allowed_paths(self):
+        import sys
+        sys.path.insert(0, os.path.dirname(HERE))
+        from sdk_test_server import allowed
+        for ok in ("/packages/sdk/test/", "/packages/sdk/src/daisugi.js?x=1", "/apps/web/test/fixtures.json",
+                   "/apps/web/vendor/ethers-6.13.4.min.js", "/apps/web/assets/bip39-english.txt"):
+            self.assertTrue(allowed(ok), ok)
+        for bad in ("/", "/README.md", "/.devnet/daisugi/state.json", "/packages/sdk/../../README.md",
+                    "/packages/sdk/%2e%2e/%2e%2e/README.md", "/packages/sdk/%2E%2E/%2E%2E/.devnet/daisugi/state.json",
+                    "/apps/web/assets/bip39-english.txt%2f%2e%2e%2f%2e%2e%2findex.html",
+                    "/apps/web/assets/bip39-english.txt/../../index.html", "/apps/web/assets/bip39-english.txtx",
+                    "/packages/sdk/..%5c..%5cREADME.md", "/packages/sdk\\..\\..\\README.md", "/packages/sdkx/a.js",
+                    "/_local/context/STATUS.md", "/packages/sdk/./../../CLAUDE.md"):
+            self.assertFalse(allowed(bad), bad)
+
     def test_package_entry_points_exist_and_version(self):
         pkg = json.loads(read(SDK, "package.json"))
         self.assertEqual(pkg["name"], "@qrac/sdk")
