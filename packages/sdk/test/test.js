@@ -1,15 +1,21 @@
 // @qrac/sdk browser tests. Vectors: the site's test/*.json (produced by the Python references, tools/gen_web_fixtures.py).
 import * as sdk from '../src/index.js';
-import { hexlify, getBytes } from 'ethers';
+import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes } from 'ethers';
 
 const { sha256, lms, bip39, deriveTree, keys, journal: J, seed: S, authorization: A, networks: N, frameSig: F,
-  frameProof: P } = sdk;
+  frameProof: P, relay: R, eip1193: X } = sdk;
 
 const rows = document.getElementById('rows');
 const summary = document.getElementById('summary');
 const results = [];
 
 function report(name, ok, detail = '') {
+  if (ok === null) { // skipped: not counted
+    const tr = document.createElement('tr');
+    for (const text of [name, 'SKIP', detail]) { const td = document.createElement('td'); td.textContent = text; tr.appendChild(td); }
+    rows.appendChild(tr);
+    return;
+  }
   results.push({ name, ok: !!ok, detail });
   const tr = document.createElement('tr');
   tr.className = ok ? 'ok' : 'bad';
@@ -170,7 +176,15 @@ async function journalChecks() {
   await j.update((x) => { x.accounts[id].trees[0].nextLeaf = 1016; });
   ok &&= await throws(() => j.reserveLeaf(id, 0, J.KIND.EXECUTE, 1024));
   ok &&= (await j.reserveLeaf(id, 0, J.KIND.ROTATE, 1024)).leaf === 1016;
-  report('Journal: reserved before signing, never released, no two reservations share a key', ok, '32 reservations, 30 at once');
+  // two processes (two journals, separate locks) over one store: compare-and-swap keeps every key unique
+  const shared = J.memoryStore();
+  const p1 = J.createJournal({ store: shared, lockName: 'qrac-sdk-cas-1' });
+  const p2 = J.createJournal({ store: shared, lockName: 'qrac-sdk-cas-2' });
+  await p1.addTree(id, where);
+  const both = await Promise.all(Array.from({ length: 24 }, (_, i) => (i % 2 ? p1 : p2).reserveLeaf(id, 0, J.KIND.EXECUTE, 1024)));
+  ok &&= new Set(both.map((e) => e.leaf)).size === 24 && (await shared.load()).log.length === 24;
+  report('Journal: reserved before signing, never released, no two reservations share a key', ok,
+    '32 reservations in one journal, 24 from two journals over one store');
 
   // another tree for the same account and epoch is refused; a damaged store is an error, never an empty journal
   let safe = await throws(() => j.addTree(id, { ...where, publicKey: '0x0000000600000003' + 'cc'.repeat(48) }));
@@ -226,8 +240,150 @@ async function seedAndNetworkChecks() {
     && typeof sdk.frameProof.qracProofTx === 'function', `version ${sdk.VERSION}`);
 }
 
+// ---- relay profile against the local dev node (tools/devnode.py: in-memory EVM with the verifier and the factory) ----
+const DEVNODE = 'http://127.0.0.1:8545/rpc';
+
+async function relayChecks() {
+  let info;
+  try {
+    const res = await fetch(DEVNODE, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'qrac_devInfo', params: [] }) });
+    info = (await res.json()).result;
+  } catch { info = null; }
+  if (!info) {
+    report('Relay profile on the local dev node', null, 'start tools/devnode.py (port 8545) to run these');
+    return;
+  }
+  const provider = new JsonRpcProvider(DEVNODE, undefined, { staticNetwork: true });
+  provider.pollingInterval = 200;
+  const chainId = Number(info.chainId);
+  const signer = await provider.getSigner(info.accounts[1]);
+  const words = bip39.generateMnemonic();
+  const make = (journal) => R.relayAccount({ provider, chainId, factory: info.factory, mnemonic: words, journal, checkClock: false });
+  const jA = J.createJournal({ lockName: 'qrac-sdk-relay-A' });
+  const A1 = make(jA);
+
+  // mint, fund, send: the wallet only delivers and pays
+  const address = await A1.mint(signer);
+  let ok = address === await A1.predictedAddress();
+  await (await signer.sendTransaction({ to: address, value: parseEther('1') })).wait();
+  const to = getAddress('0x' + '42'.repeat(20));
+  const before = await provider.getBalance(to);
+  const { entry, receipt } = await A1.send(signer, [{ target: to, value: parseEther('0.01'), data: '0x' }]);
+  ok &&= receipt.status === 1 && (await provider.getBalance(to)) - before === parseEther('0.01');
+  const st = await A1.refresh();
+  ok &&= st.nonce === 1n && st.epoch === 0 && !st.locked && st.nextLeaf === 1 && st.how === 'factory account' && st.publicKeyMatches;
+  const logged = (await jA.read()).log.find((e) => e.id === entry.id);
+  ok &&= logged.status === 'confirmed' && logged.leaf === 0;
+  // a signed CANCEL, delivered; then an expired authorization is refused before any gas
+  await A1.submit(await A1.cancel(), signer);
+  ok &&= (await A1.refresh()).nonce === 2n;
+  report('Relay: mint, send and cancel on a local chain (the wallet only delivers and pays)', ok,
+    `account ${address.slice(0, 10)}…, 2 actions, keys #0 and #1`);
+
+  // another device with the same words: locked until it restores from the chain
+  const jB = J.createJournal({ lockName: 'qrac-sdk-relay-B' });
+  const B = make(jB);
+  await B.attach(address);
+  let dev = !!(await B.record()).locked;
+  dev &&= await throws(() => B.execute([{ target: to, value: 1n, data: '0x' }]));
+  const restored = await B.restore(signer);
+  dev &&= restored.ok && restored.last === 1 && restored.leaf === 1 + 1 + R.RESTORE_GAP && !(await B.record()).locked;
+  const afterB = await B.send(signer, [{ target: to, value: 1n, data: '0x' }]);
+  dev &&= afterB.receipt.status === 1 && afterB.entry.leaf === restored.leaf + 1;
+  // the first device is now behind the chain: it locks itself instead of signing an old key
+  await A1.refresh();
+  dev &&= !!(await A1.record()).locked && await throws(() => A1.execute([{ target: to, value: 1n, data: '0x' }]));
+  // a caller cannot vouch for itself: there is no "createdHere" for attach
+  const jC = J.createJournal({ lockName: 'qrac-sdk-relay-C' });
+  const C = make(jC);
+  await C.attach(address, { createdHere: true });
+  dev &&= !!(await C.record()).locked;
+  report('Relay: a second device is locked, restores from the chain, and the first one then locks itself', dev,
+    `restoring key #${restored.leaf} after the last used #${restored.last}`);
+
+  // rotation: the next tree takes over; the old one no longer signs
+  const rot = await B.rotate();
+  await B.submit(rot, signer);
+  const sb = await B.refresh();
+  let r = sb.epoch === 1 && !sb.locked && sb.publicKeyMatches && sb.nextLeaf === 0;
+  const next = await B.send(signer, [{ target: to, value: 1n, data: '0x' }]);
+  r &&= next.receipt.status === 1 && next.entry.epoch === 1 && next.entry.leaf === 0;
+  // a plan that does not match its header, or an entry that is not ours, never touches the journal
+  const plan = await B.prepare({ kind: A.KIND.CANCEL, payload: '0x' });
+  const before2 = (await jB.read()).log.length;
+  r &&= await throws(() => B.sign({ ...plan, kind: A.KIND.ROTATE }));
+  r &&= await throws(() => B.sign({ ...plan, header: { ...plan.header, epoch: '1' } }));
+  r &&= (await jB.read()).log.length === before2;
+  const signedCancel = await B.sign(plan);
+  const forged = { ...signedCancel, signature: next.entry.signature };
+  r &&= await throws(() => B.submit(forged, signer));
+  r &&= (await jB.read()).log.find((e) => e.id === signedCancel.id).status === 'signed';
+  await B.submit(signedCancel, signer);
+  r &&= (await jB.read()).log.find((e) => e.id === signedCancel.id).status === 'confirmed';
+  report('Relay: rotation to the next key tree, a send with it; mismatched plans and foreign entries refused', r,
+    'epoch 0 to 1, key #0 of the new tree');
+}
+
+async function providerChecks() {
+  let info;
+  try {
+    const res = await fetch(DEVNODE, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'qrac_devInfo', params: [] }) });
+    info = (await res.json()).result;
+  } catch { info = null; }
+  if (!info) {
+    report('EIP-1193 provider on the local dev node', null, 'start tools/devnode.py (port 8545) to run these');
+    return;
+  }
+  const provider = new JsonRpcProvider(DEVNODE, undefined, { staticNetwork: true });
+  provider.pollingInterval = 200;
+  const chainId = Number(info.chainId);
+  const signer = await provider.getSigner(info.accounts[2]);
+  const account = R.relayAccount({ provider, chainId, factory: info.factory, mnemonic: bip39.generateMnemonic(),
+    journal: J.createJournal({ lockName: 'qrac-sdk-1193' }), checkClock: false });
+  const address = await account.mint(signer);
+  await (await signer.sendTransaction({ to: address, value: parseEther('1') })).wait();
+  const asked = [];
+  const qp = X.qracProvider({ account, signer, provider, chainId, confirm: async (r) => { asked.push(r.method); return r.method !== 'wallet_sendCalls' || r.params[0].calls.length < 5; } });
+
+  // the dApp side: discover it (EIP-6963), then talk EIP-1193
+  let found = null;
+  const onAnnounce = (ev) => { if (ev.detail.info.rdns === 'me.qrac') found = ev.detail; };
+  window.addEventListener('eip6963:announceProvider', onAnnounce);
+  const stop = X.announceProvider(qp);
+  window.dispatchEvent(new Event('eip6963:requestProvider'));
+  window.removeEventListener('eip6963:announceProvider', onAnnounce);
+  stop();
+  let ok = found?.provider === qp && found.info.name === 'QRAC.me' && found.info.icon.startsWith('data:image/svg+xml');
+  const dapp = found.provider;
+  ok &&= (await dapp.request({ method: 'eth_requestAccounts' }))[0] === address
+    && BigInt(await dapp.request({ method: 'eth_chainId' })) === BigInt(chainId);
+  const to = getAddress(hexlify(randomBytes(20))); // the local chain keeps its state between runs
+  const hash = await dapp.request({ method: 'eth_sendTransaction', params: [{ from: address, to, value: '0x2386f26fc10000' }] });
+  const receipt = await provider.getTransactionReceipt(hash);
+  ok &&= receipt.status === 1 && (await provider.getBalance(to)) === 10n ** 16n
+    && BigInt(await dapp.request({ method: 'eth_getBalance', params: [to, 'latest'] })) === 10n ** 16n; // a forwarded read
+  report('EIP-1193 provider: found through EIP-6963, sends a transaction from the QRAC account, forwards reads', ok,
+    `delivery ${hash.slice(0, 10)}…`);
+
+  const { id } = await dapp.request({ method: 'wallet_sendCalls', params: [{ version: '2.0.0', from: address, chainId: toBeHexQ(chainId),
+    atomicRequired: true, calls: [{ to, value: '0x1' }, { to, value: '0x2' }] }] });
+  const status = await dapp.request({ method: 'wallet_getCallsStatus', params: [id] });
+  let batch = status.status === 200 && status.atomic && (await provider.getBalance(to)) === 10n ** 16n + 3n;
+  batch &&= await throws(() => dapp.request({ method: 'wallet_sendCalls', params: [{ from: address, calls: Array(5).fill({ to, value: '0x1' }) }] }));
+  let refused = false;
+  try { await dapp.request({ method: 'personal_sign', params: ['0x00', address] }); } catch (e) { refused = e.code === 4200; }
+  let other = false;
+  try { await dapp.request({ method: 'eth_sendTransaction', params: [{ from: info.accounts[3], to, value: '0x1' }] }); } catch (e) { other = e.code === 4100; }
+  batch &&= refused && other && asked.join() === 'eth_sendTransaction,wallet_sendCalls,wallet_sendCalls';
+  report('EIP-1193 provider: atomic batch (EIP-5792), the wallet\'s refusal, no ECDSA signing, only its own address', batch,
+    '2 calls in one signed action');
+}
+const toBeHexQ = (n) => '0x' + BigInt(n).toString(16);
+
 (async () => {
-  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks]) {
+  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, relayChecks, providerChecks]) {
     try {
       await group();
     } catch (e) {

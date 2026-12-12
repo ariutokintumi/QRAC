@@ -7,7 +7,9 @@
 //  - nextLeaf only moves forward; importing an older journal never moves it back.
 //  - The exported journal contains NO secrets (the 24 words are never written into it).
 //  - Every change runs under one lock (Web Locks across tabs when available, else one queue per journal), re-reading
-//    the stored journal inside it.
+//    the stored journal inside it, and is saved only if nobody else saved since it was read (a revision number,
+//    compare-and-swap); otherwise it runs again on the fresh journal. The bundled stores do this; a store of your own
+//    must too (save(journal, expectedRevision) throws JournalConflict), or be used by one process only.
 //  - A stored journal that cannot be read is an error, never an empty journal: an empty one would hand out used keys.
 
 export const RENEWAL_RESERVE = 8; // last leaves of each tree are kept for ROTATE only
@@ -21,14 +23,23 @@ export function accountId(chainId, accountIndex) {
   return `${chainId}:${accountIndex}`;
 }
 
-// ---- stores: { load(): Promise<object|null>, save(journal): Promise<void> } ------------------------------------------
+// ---- stores: { load(): Promise<object|null>, save(journal, expectedRevision): Promise<void> } ------------------------
+
+/** Thrown by a store when the journal was saved by someone else since it was read. */
+export class JournalConflict extends Error {
+  constructor() { super('the journal changed since it was read'); this.name = 'JournalConflict'; }
+}
+const revisionOf = (text) => (text == null ? 0 : (JSON.parse(text).rev || 0));
 
 /** In memory (tests, short-lived agents). Saves a deep copy, as a real store would. */
 export function memoryStore(initial = null) {
   let value = initial == null ? null : JSON.stringify(initial);
   return {
     async load() { return value == null ? null : JSON.parse(value); },
-    async save(j) { value = JSON.stringify(j); },
+    async save(j, expected) {
+      if (expected !== undefined && revisionOf(value) !== expected) throw new JournalConflict();
+      value = JSON.stringify(j);
+    },
   };
 }
 
@@ -40,7 +51,11 @@ export function webStorageStore(storage = globalThis.localStorage, key = 'qrac.v
       const text = storage.getItem(key);
       return text == null ? null : JSON.parse(text); // a damaged value throws: never treated as empty
     },
-    async save(j) { storage.setItem(key, JSON.stringify(j)); },
+    async save(j, expected) {
+      // read and write in one synchronous step: another tab cannot run in between
+      if (expected !== undefined && revisionOf(storage.getItem(key)) !== expected) throw new JournalConflict();
+      storage.setItem(key, JSON.stringify(j));
+    },
   };
 }
 
@@ -76,10 +91,19 @@ export function createJournal({ store = memoryStore(), lockName = 'qrac-signer-j
 
   async function update(fn) {
     return exclusive(async () => {
-      const j = await read();
-      const result = await fn(j);
-      await store.save(j);
-      return result;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const j = await read();
+        const expected = j.rev || 0;
+        const result = await fn(j); // fn only changes j: running it again on a fresh journal is safe
+        j.rev = expected + 1;
+        try {
+          await store.save(j, expected);
+          return result;
+        } catch (e) {
+          if (!(e instanceof JournalConflict) && e?.name !== 'JournalConflict') throw e;
+        }
+      }
+      throw new Error('the journal kept changing under this process (another process writing it): try again');
     });
   }
 

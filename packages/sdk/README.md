@@ -10,6 +10,8 @@ any wallet, dApp or agent that wants accounts whose only key is hash-based.
 - **A signer journal** that reserves each one-time key before it signs and never releases it, the rule that keeps a
   stateful hash-based key safe.
 - **Seed files**, plain or encrypted with a password (AES-256-GCM, PBKDF2).
+- **Account flows on Sepolia** (and any EVM chain): mint, send, cancel, rotate and restore from the chain, with
+  every key-safety check of the wallet, and an **EIP-1193 provider** so any dApp can use the account.
 - **Transaction formats** of the networks QRAC runs on: Sepolia (an ordinary wallet delivers the signed action),
   Daisugi ([EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions with
   [EIP-8250](https://eips.ethereum.org/EIPS/eip-8250) keyed nonces) and hegota-devnet-0 (EIP-8141 proof frames).
@@ -39,6 +41,38 @@ const entry = await j.reserveLeaf(id, 0, journal.KIND.EXECUTE, keys.CAPACITY);
 const signature = key.sign(entry.leaf, message);                  // message: the bytes the account checks
 ```
 
+On Sepolia, the account flows do the journal and the checks for you; any ethers `Signer` delivers and pays gas:
+
+```js
+import { journal, networks, relay } from '@qrac/sdk';
+import { BrowserProvider } from 'ethers';
+
+const provider = new BrowserProvider(window.ethereum);   // or a JsonRpcProvider
+const signer = await provider.getSigner();               // the wallet that pays gas; it gets no power over the account
+const acct = relay.relayAccount({
+  provider, chainId: 11155111, factory: networks.network(11155111).factory,
+  mnemonic: words, accountIndex: 0, journal: journal.createJournal({ store: journal.webStorageStore() }),
+});
+const address = await acct.mint(signer);                 // or acct.attach(address) for an existing one
+await acct.send(signer, [{ target: to, value: 10n ** 15n, data: '0x' }]);
+await acct.refresh();                                    // { epoch, nonce, keysLeft, locked, ... }
+await acct.rotate().then((e) => acct.submit(e, signer)); // before the keys run out
+await acct.restore(signer);                              // when locked: another device signed, or the journal is lost
+```
+
+For dApps, wrap the account in an EIP-1193 provider and announce it (EIP-6963), as any browser wallet does:
+
+```js
+import { eip1193 } from '@qrac/sdk';
+const qrac = eip1193.qracProvider({ account: acct, signer, provider, chainId: 11155111,
+  confirm: async (request) => window.confirm(`Sign ${request.method} with your QRAC account?`) });
+eip1193.announceProvider(qrac);   // dApps find it next to MetaMask; eth_sendTransaction and wallet_sendCalls work
+```
+
+`send` reserves a one-time key, checks the chain for it, signs, verifies its own signature, simulates and delivers.
+It refuses to sign for an address that is not this seed's account, and locks the account, instead of signing, when the
+chain shows another device ahead of this journal; `restore` unlocks it.
+
 In a browser without a bundler, map the bare name `ethers` once, with an import map:
 
 ```html
@@ -60,6 +94,8 @@ one file with a path to its own copy.
 | `authorization` | The message a Sepolia `QRACAccount` checks (`QRAC.Authorization.v1`): execute, rotate, cancel |
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim (moving an existing EOA to QRAC is in Python only for now, `tools/qrac/frametx_proof.py`) |
+| `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |
+| `eip1193` | `qracProvider`: the account as an EIP-1193 provider (eth_sendTransaction, wallet_sendCalls for atomic batches, reads forwarded; no ECDSA signing); `announceProvider` (EIP-6963) |
 | `networks` | Chain ids, contract addresses and the profile each network uses |
 | `lms-worker` | A Web Worker that builds a key tree off the main thread |
 
@@ -69,6 +105,8 @@ one file with a path to its own copy.
   even if the transaction fails.
 - One journal per seed and device. A journal from another device is a snapshot: importing it locks the accounts it
   shows activity for, until they are restored from the chain.
+- A journal store shared by several processes must save with compare-and-swap (`save(journal, expectedRevision)`
+  throwing `JournalConflict`), as the bundled stores do; otherwise use it from one process only.
 - A store that cannot be read is an error, never an empty journal: an empty journal would hand out used keys.
 - The signed domains (`QRAC.Authorization.v1`, `QRAC.FrameTx.v1`, `QRAC.FrameClaim.v1`), the derivation tags
   (`QRAC/v1/...`) and the seed file labels are frozen: changing them changes every account.
@@ -83,11 +121,14 @@ The SDK's own tests run in a browser against the same vectors as the Python refe
 ```
 
 then open `http://127.0.0.1:8094/packages/sdk/test/`. The server only serves the SDK, the test vectors and the
-vendored ethers build.
+vendored ethers build. With the local dev node running (`.venv\Scripts\python tools/devnode.py`, an in-memory chain
+with the verifier and the factory), five more checks run the account flows against the real contracts: mint, send,
+cancel, a second device that restores from the chain while the first one locks itself, a rotation, and the EIP-1193
+provider as a dApp sees it.
 
 ## Next
 
-Account flows per network (deploy, send, rotate, restore from the chain), an EIP-1193 provider for dApps, a file store
-for Node agents, and the QRAC.me wallet itself running on the SDK.
+The same account flows for Daisugi and hegota-devnet-0, a file store for Node agents, and the QRAC.me wallet itself
+running on the SDK.
 
 MIT license. Part of [QRAC.me](https://github.com/ariutokintumi/QRAC).

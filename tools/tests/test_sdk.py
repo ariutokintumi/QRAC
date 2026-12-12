@@ -53,6 +53,13 @@ class SdkTest(unittest.TestCase):
                 self.assertEqual(values[sdk_name], deployed[str(chain)][deployed_name], f"{chain} {sdk_name}")
         self.assertTrue(found)
 
+    def test_relay_abis_are_the_compiled_ones(self):
+        module = read(SDK, "src", "relay-abi.js")
+        for name, const in (("QRACAccount", "ACCOUNT_ABI"), ("QRACFactory", "FACTORY_ABI")):
+            line = next(ln for ln in module.splitlines() if ln.startswith(f"export const {const} = "))
+            sdk_abi = json.loads(line[len(f"export const {const} = "):].rstrip(";"))
+            self.assertEqual(sdk_abi, json.loads(read(WEB, "artifacts", f"{name}.json"))["abi"], name)
+
     def test_package_entry_points_exist_and_version(self):
         pkg = json.loads(read(SDK, "package.json"))
         self.assertEqual(pkg["name"], "@qrac/sdk")
