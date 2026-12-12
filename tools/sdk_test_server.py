@@ -11,7 +11,7 @@ sponsor of tools/daisugi_sponsor.py (the throwaway devnet key in .devnet/daisugi
 test account, 16-bit proof of work, its own registry). Test network only; listens on 127.0.0.1 only.
 
 With --hegota URL (a local hegota-devnet-0 dev node, chain id 1337 only) it relays POST /rpc/hegota to it and answers
-POST /api/hegota/setup {publicKey, eoa}: deploys a QRACProofAccount with that LMS key (helper and verifier from
+POST /api/hegota/setup {publicKey | leanPublicKey, eoa}: deploys a QRACProofAccount with that key (LMS, or leanSPHINCS) (helper and verifier from
 .devnet/hegota/local-geth.json, written by tools/hegota.py) and funds it and the EOA with 1 dev ETH each.
 """
 
@@ -82,6 +82,7 @@ def daisugi_handler(port: int):
 def hegota_handler(base, url: str, port: int):
     sys.path.insert(0, HERE)
     import hegota as hg  # noqa: PLC0415 - only with --hegota
+    from eth_utils import keccak  # noqa: PLC0415
 
     host = urllib.parse.urlsplit(url).hostname
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -122,10 +123,18 @@ def hegota_handler(base, url: str, port: int):
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
 
     def setup(body: dict) -> dict:
-        pk = bytes.fromhex(str(body.get("publicKey", ""))[2:])
         eoa = str(body.get("eoa", ""))
-        if len(pk) != 56 or pk[:8] != bytes.fromhex("0000000600000003") or not re.fullmatch(r"0x[0-9a-fA-F]{40}", eoa):
-            raise ValueError("publicKey (LMS H10/W4) and eoa are required")
+        if body.get("leanPublicKey"):  # a 36-byte leanSPHINCS public key: the account stores its claim key, computed here
+            lean_pk = bytes.fromhex(str(body["leanPublicKey"])[2:])
+            if len(lean_pk) != 36:
+                raise ValueError("a leanSPHINCS public key is 36 bytes")
+            pk = keccak(lean_pk)
+        else:
+            pk = bytes.fromhex(str(body.get("publicKey", ""))[2:])
+            if len(pk) != 56 or pk[:8] != bytes.fromhex("0000000600000003"):
+                raise ValueError("publicKey (LMS H10/W4) or leanPublicKey (leanSPHINCS, 36 bytes) is required")
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", eoa):
+            raise ValueError("eoa is required")
         with lock, hg.state_lock(state["_path"]):  # tools/hegota.py signs with the same key: one at a time
             if hg.balance(state["eoa"]) < 10**19:
                 dev = hg.rpc("eth_accounts")[0]

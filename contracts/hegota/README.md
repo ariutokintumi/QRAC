@@ -30,7 +30,8 @@ a local EVM with stand-in opcodes of the same stack shape.
   limit is signed and charged in full, so the wallet computes the steps before signing (the randomizer C is
   deterministic) and sets the limit from them (`fit_claim_gas`). This is above the public mempool's `MAX_VERIFY_GAS` of
   100,000: until that limit rises (EIPs PR 12644 proposes 300,000), these transactions need a node that includes them
-  directly. A protocol leanSPHINCS claim costs 21,200 gas and fits (EIPs commit 2a8d5a46: the proof is the 36-byte
+  directly. Measured on geth hegota-devnet-0 (12 Dec 2026): 181,653 to 212,188 gas, and geth refuses such a
+  transaction at `eth_sendRawTransaction`. A protocol leanSPHINCS claim costs 21,200 gas and fits (EIPs commit 2a8d5a46: the proof is the 36-byte
   public key and a 5,646-byte signature, and the claim key, which the account stores, is the key's keccak256).
 - **Transaction gas:** since `4ac9c0fd` the floor charges 64 gas per encoded byte of every frame, not only data. A QRAC
   transfer is about 2.8 KB, so its floor is about 188,000 gas, below the standard total (about 355,000 with the claim
@@ -50,6 +51,18 @@ a local EVM with stand-in opcodes of the same stack shape.
 - The PROOF frame carries `msg = 0`, which the protocol resolves to the signature hash (an explicit hash could never
   match: the hash covers the frame); the account asks `HASCLAIM` for `TXPARAM(0x08)`. To confirm on the live client.
 
+## leanSPHINCS from the start
+
+`QRACProofAccount`'s constructor and the wallet's `initialize` take either an LMS public key (56 bytes) or a leanSPHINCS
+claim key (32 bytes: keccak256 of the 36-byte public key). With leanSPHINCS the protocol checks the claim itself
+(`LEANSPHINCS_VERIFIER`, 21,200 gas), so the validation prefix fits the public mempool: 71,300 gas for a send
+(`[proof 21,300, expiry 10,000, validate 40,000]`) and 37,400 for a migration, whose frame 1 is then the leanSPHINCS
+claim and frame 4 `initialize(claimKey)`. The scheme is stateless: no one-time key window, `validate`'s `q` is ignored.
+Tested end to end on a local geth hegota-devnet-0 dev node (12 Dec 2026): a send from an account deployed with a
+leanSPHINCS key, an EIP-7851 migration of a fresh EOA, a send from it, and its old ECDSA key refused ("sender not an
+eoa"). The SDK has the flows (`packages/sdk`: `leanAccount`, `migrateEoaLean`) and the scheme (`leansphincs.js`; Python
+reference `tools/qrac/leansphincs.py`).
+
 ## Moving an existing EOA to QRAC (EIP-7851)
 
 An account without code can move to a wallet and turn ECDSA off for good, keeping its address and its funds, in one
@@ -61,7 +74,7 @@ frame transaction signed by its ECDSA key (EIP-8141 example 1c):
 | 1 | PROOF | `QRACLMSClaimVerifier` | the new tree's key 1023 over the same hash: proof of possession |
 | 2 | VERIFY | the EOA (default code) | approves execution and payment on frame 0's claim |
 | 3 | SENDER, atomic batch | the EOA | set-delegate operation to `QRACDelegateWallet`: code `0xef0101 \|\| wallet`, ECDSA off |
-| 4 | SENDER | the EOA | `initialize(newLmsPublicKey)`, already running the wallet |
+| 4 | SENDER | the EOA | `initialize(newPublicKey)`, already running the wallet (56 bytes LMS, or a 32-byte leanSPHINCS claim key whose proof frame 1 targets `LEANSPHINCS_VERIFIER`) |
 
 `initialize` runs only when the account calls itself, holds an ECDSA-disabled delegation to this very wallet (so a
 plain EIP-7702 delegation, ECDSA still on, cannot set it up), has no scheme yet, and the transaction carries the

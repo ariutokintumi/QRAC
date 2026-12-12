@@ -342,6 +342,35 @@ class NetworkBuildTest(unittest.TestCase):
         print(f"\n  [hegota] network build: QRACProofAccount {self.account_size:,} bytes, "
               f"QRACFrameOps {len(self.real['runtime']) // 2} bytes")
 
+    def test_network_account_with_a_leansphincs_key_from_the_constructor(self):
+        """A 32-byte key installs leanSPHINCS (its claim key) from nonce 0: the protocol claim approves, any q, no window."""
+        chain = Chain()
+        verifier = chain.deploy(self.verifier_bin)
+        mock = chain.deploy(self.mock_bin)
+        lean = keccak(b"a 36-byte leanSPHINCS public key")
+        acct = chain.deploy(self.account_bin, ["address", "address", "bytes"], [verifier, mock, lean])
+        get = lambda sig, out: decode_output(out, chain.call(acct, calldata(sig, [], [])))[0]  # noqa: E731
+        self.assertEqual((get("scheme()", ["uint8"]), get("leanPublicKey()", ["bytes32"]), get("lmsPublicKey()", ["bytes"])),
+                         (2, lean, b""))
+        h = keccak(b"a leanSPHINCS frame transaction")
+        chain.transact(mock, calldata("setTx(uint256,bytes32)", ["uint256", "bytes32"], [900, h]))
+        validate = lambda q: chain.transact(acct, calldata("validate(uint32)", ["uint32"], [q]))  # noqa: E731
+        self.assertEqual(validate(0).status, 0)  # no claim yet
+        set_claim = lambda v, k, m: chain.transact(mock, calldata("setClaim(address,bytes32,bytes32,bool)",  # noqa: E731
+                                                                  ["address", "bytes32", "bytes32", "bool"], [v, k, m, True]))
+        set_claim(verifier, lean, h)  # an LMS-verifier claim of the same key does not count
+        self.assertEqual(validate(0).status, 0)
+        set_claim(LEANSPHINCS, keccak(b"another key"), h)
+        self.assertEqual(validate(0).status, 0)
+        set_claim(LEANSPHINCS, lean, keccak(b"another transaction"))
+        self.assertEqual(validate(0).status, 0)
+        set_claim(LEANSPHINCS, lean, h)
+        self.assertEqual(validate(0).status, 1)
+        self.assertEqual(validate(1023).status, 1)  # stateless: q is not a one-time key here
+        for bad in (bytes(32), b"\x01" * 31, b"\x01" * 33):  # a zero key, and lengths that are neither LMS nor leanSPHINCS
+            with self.assertRaises(Exception):
+                chain.deploy(self.account_bin, ["address", "address", "bytes"], [verifier, mock, bad])
+
 
 if __name__ == "__main__":
     unittest.main()

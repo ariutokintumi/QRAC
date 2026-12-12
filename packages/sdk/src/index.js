@@ -19,6 +19,8 @@ export * as networks from './networks.js';
 export * as relay from './relay.js';
 export * as daisugi from './daisugi.js';
 export * as hegota from './hegota.js';
+export * as leanSphincs from './leansphincs.js';
+export * as keccak from './keccak.js';
 export * as rpc from './rpc.js';
 export * as eip1193 from './eip1193.js';
 export * as frameSig from './frametx-sig.js';

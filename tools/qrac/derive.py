@@ -4,6 +4,7 @@ BIP-39 (24 words) and QRAC key derivation v1. Python reference for apps/web/js/b
     ctx      = u64be(chainId) || u32be(accountIndex) || u32be(epoch)
     treeSeed = HMAC-SHA256(key = bip39Seed, "QRAC/v1/lms-seed" || 0x00 || ctx)
     I        = HMAC-SHA256(key = bip39Seed, "QRAC/v1/lms-I"    || 0x00 || ctx)[0:16]
+    leanSeed = HMAC-SHA256(key = bip39Seed, "QRAC/v1/leansphincs-seed" || 0x00 || ctx)   (leanSPHINCS, 32 bytes)
 """
 
 from __future__ import annotations
@@ -49,3 +50,8 @@ def derive_tree(bip39_seed: bytes, chain_id: int, account_index: int, epoch: int
     seed = hmac.new(bip39_seed, _ctx("lms-seed", chain_id, account_index, epoch), hashlib.sha256).digest()
     ident = hmac.new(bip39_seed, _ctx("lms-I", chain_id, account_index, epoch), hashlib.sha256).digest()[:16]
     return seed, ident
+
+
+def derive_leansphincs_seed(bip39_seed: bytes, chain_id: int, account_index: int, epoch: int) -> bytes:
+    """The 32-byte seed of the leanSPHINCS key of (chain, account, key epoch) (tools/qrac/leansphincs.py keygen)."""
+    return hmac.new(bip39_seed, _ctx("leansphincs-seed", chain_id, account_index, epoch), hashlib.sha256).digest()

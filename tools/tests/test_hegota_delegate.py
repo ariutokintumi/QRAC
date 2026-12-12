@@ -142,6 +142,44 @@ class DelegateWalletTest(unittest.TestCase):
         self.assertEqual(self.initialize(self.pk[:55]).status, 0)
         self.assertEqual(self.get("scheme()", ["uint8"]), 0)
 
+    def lean_initialize(self, lean, nonce=7, label=b"lean migration", possession=True):
+        """The migration transaction with a leanSPHINCS key: its protocol claim over the same signature hash."""
+        h = keccak(label)
+        self.tx(nonce, h)
+        if possession:
+            self.claim(LEANSPHINCS, lean, h)
+        return self.self_call(calldata("initialize(bytes)", ["bytes"], [lean]))
+
+    def test_initialize_with_a_leansphincs_key(self):
+        lean = keccak(b"a 36-byte leanSPHINCS public key")
+        self.assertEqual(self.lean_initialize(lean, possession=False).status, 0)  # no claim by the key
+        h = keccak(b"lean migration")
+        self.claim(self.verifier, lean, h)  # a claim of that key at another verifier does not count
+        self.assertEqual(self.self_call(calldata("initialize(bytes)", ["bytes"], [lean])).status, 0)
+        self.assertEqual(self.lean_initialize(bytes(32)).status, 0)  # a zero key
+        r = self.lean_initialize(lean, nonce=7)
+        self.assertEqual(r.status, 1)
+        self.assertEqual((self.get("scheme()", ["uint8"]), self.get("leanPublicKey()", ["bytes32"]),
+                          self.get("epochNonceBase()", ["uint64"])), (2, lean, 8))
+        self.assertEqual(len([lg for lg in r.logs if lg["topics"][0] == topic("Initialized(bytes32,uint64)")]), 1)
+        # from here a protocol leanSPHINCS claim of the key approves; an LMS one-time key does not
+        h2 = keccak(b"first leanSPHINCS send")
+        self.tx(8, h2)
+        self.assertEqual(self.send("validate(uint32)", ["uint32"], [0]).status, 0)
+        self.claim(self.verifier, claim_key(self.pk, 0), h2)
+        self.assertEqual(self.send("validate(uint32)", ["uint32"], [0]).status, 0)
+        self.claim(LEANSPHINCS, lean, h2)
+        self.assertEqual(self.send("validate(uint32)", ["uint32"], [0]).status, 1)
+        # once only, whatever the key type
+        self.assertEqual(self.initialize(self.pk, nonce=9, label=b"again").status, 0)
+        self.assertEqual(self.lean_initialize(keccak(b"other"), nonce=9, label=b"again lean").status, 0)
+        # and back to LMS with a new tree, with its proof of possession
+        h3 = keccak(b"back to LMS")
+        self.tx(9, h3)
+        self.claim(self.verifier, claim_key(pk(5), 1023), h3)
+        self.assertEqual(self.self_call(calldata("rotateLms(bytes)", ["bytes"], [pk(5)])).status, 1)
+        self.assertEqual(self.get("scheme()", ["uint8"]), 1)
+
     def test_initialize_only_once(self):
         self.assertEqual(self.initialize(self.pk, nonce=7).status, 1)
         self.assertEqual(self.initialize(pk(2), nonce=8, label=b"again").status, 0)

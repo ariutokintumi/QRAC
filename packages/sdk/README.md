@@ -15,10 +15,14 @@ any wallet, dApp or agent that wants accounts whose only key is hash-based.
 - **Account flows on Daisugi**, the EF devnet with [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame
   transactions: the account creates itself with its first transaction, pays its own gas and never touches ECDSA; send
   and restore from the chain, with the same checks as the wallet's Daisugi page.
-- **Account flows on hegota-devnet-0** (EIP-8141 proof frames): send from an LMS account, and move an existing EOA to
-  QRAC with [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851) (`migrateEoa`: one ECDSA-signed transaction turns
-  ECDSA off for good and keeps the address). Every LMS transaction there is over the public mempool's validation limit
-  for now, so the SDK refuses before it uses a key unless you pass `overLimit` (see below).
+- **leanSPHINCS**, the stateless hash-based scheme EIP-8141 verifies natively (`LEANSPHINCS_VERIFIER`): keys from the
+  same 24 words, signing and verification, with its own Keccak-256 and SHAKE256. Matches the known answers of the
+  specification ([ethereum/lean-sphincs](https://github.com/ethereum/lean-sphincs) at `e03316d`) byte for byte.
+- **Account flows on hegota-devnet-0** (EIP-8141 proof frames): send from an account, and move an existing EOA to QRAC
+  with [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851): one ECDSA-signed transaction turns ECDSA off for good and
+  keeps the address. With a leanSPHINCS key (`leanAccount`, `migrateEoaLean`) both go through the public mempool, and
+  ran end to end on a local hegota-devnet-0 client. With an LMS key (`proofAccount`, `migrateEoa`) every transaction is
+  over the mempool's validation limit for now, so the SDK refuses before it uses a key unless you pass `overLimit`.
 - **Transaction formats** of the networks QRAC runs on: Sepolia (an ordinary wallet delivers the signed action),
   Daisugi ([EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions with
   [EIP-8250](https://eips.ethereum.org/EIPS/eip-8250) keyed nonces) and hegota-devnet-0 (EIP-8141 proof frames).
@@ -89,12 +93,27 @@ await acct.restore();                                    // when locked: another
 Until a transaction has a receipt, or its deadline (5 minutes) has passed with its nonce key unused, nothing new is
 signed: `settle()` re-sends the same bytes, never a new signature for the same one-time key.
 
-On hegota-devnet-0 the LMS signature travels in an EIP-8141 proof frame. Moving an existing address to QRAC needs its
-ECDSA key once, to sign a raw hash (an ethers `SigningKey`; browser wallets do not sign raw hashes):
+On hegota-devnet-0 the signature travels in an EIP-8141 proof frame. With leanSPHINCS the protocol checks it (21,200
+gas), so the transactions fit the public mempool. Moving an existing address to QRAC needs its ECDSA key once, to sign
+a raw hash (an ethers `SigningKey`; browser wallets do not sign raw hashes):
 
 ```js
 import { hegota, journal } from '@qrac/sdk';
 
+const j = journal.createJournal({ store: journal.webStorageStore() });
+const key = await hegota.leanKeyFromMnemonic(words, chainId, 0);   // about 1.6 s; the same key on every device
+const moved = await hegota.migrateEoaLean({ rpc, chainId, eoa, signDigest: signingKey, wallet, leanKey: key, accountIndex: 0, journal: j });
+// moved.ecdsaOff, moved.keyMatches: the address now runs QRACDelegateWallet with this seed's leanSPHINCS key
+const lean = hegota.leanAccount({ rpc, chainId, address: eoa, leanKey: key, accountIndex: 0, journal: j });
+await lean.open();
+await lean.send({ to, value: 10n ** 15n });   // stateless: no key to reserve; signed bytes are re-sent, not re-signed
+```
+
+A leanSPHINCS key of the standard profile may sign 340,000 distinct messages; the journal counts them on each device (its `lean` section, signed bytes and counts, does not travel with an imported journal file). A key passed as `leanKey` together with the words must be the one they give for that chain and account number. The same flows
+exist for LMS keys, which keep the account stateful and hash-only with SHA-256, but their claim does not fit the
+mempool today:
+
+```js
 const j = journal.createJournal({ store: journal.webStorageStore() });
 const result = await hegota.migrateEoa({ rpc, chainId, eoa, signDigest: signingKey, wallet, mnemonic: words, accountIndex: 0, journal: j });
 // result.ecdsaOff, result.keyMatches: the address now runs QRACDelegateWallet with this seed's LMS key
@@ -103,8 +122,9 @@ await acct.open();
 await acct.send({ to, value: 10n ** 15n });   // four one-time keys per nonce; the same bytes are re-sent, never re-signed
 ```
 
-`migrateEoa` refuses a wallet whose opcode helper or claim verifier is not the compiled one (code hashes), and it needs
-proof that the helper's opcode numbers work on that chain: an included LMS send in the same journal, or
+`migrateEoa` and `migrateEoaLean` refuse a wallet whose opcode helper is not the compiled one (code hash; `migrateEoa`
+also checks the LMS claim verifier), and they need proof that the helper's opcode numbers work on that chain: an
+included send in the same journal, or
 `helperProven: true` if you proved it elsewhere (a wrong opcode would leave an account that can never approve again,
 with ECDSA already off). The `wallet` address itself is trusted as given: use one you deployed or one a network record
 lists. The account stays locked until this journal's own migration is verified on chain.
@@ -147,7 +167,9 @@ one file with a path to its own copy.
 | `authorization` | The message a Sepolia `QRACAccount` checks (`QRAC.Authorization.v1`): execute, rotate, cancel |
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim |
-| `hegota` | `proofAccount` (open, adopt, state, settle, prepare, signAndSend, send) and `migrateEoa` (EIP-7851); the migration codec (`migrationTx`, `signSecp256k1`, `signClaim`) |
+| `hegota` | `leanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
+| `leanSphincs` | leanSPHINCS: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
+| `keccak` | Keccak-f[1600]: `keccak256` and `shake256` on bytes |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |
 | `daisugi` | `frameSigAccount`: the Daisugi flows (open, expectFunding, noteFunding, create, prepare, signAndSend, send, settle, state, restore); `findAccounts` (read only) |
 | `rpc` | `httpRpc`: a small JSON-RPC client that keeps the node's error object, with batches |
@@ -191,11 +213,13 @@ while the first one locks itself, and the lock for funds nobody asked for.
 .venv\Scripts\python tools/sdk_test_server.py 8096 --daisugi
 ```
 
-The hegota-devnet-0 migration is checked byte for byte against the Python reference in every run. With `--hegota URL`
-and a local hegota-devnet-0 dev node (geth image `ethpandaops/geth:hegota-devnet-0` with `--dev`, chain id 1337 only),
-two more checks run against that real client: an LMS account deployed with the test seed's key (refused before a key
-is used, or by the node with `overLimit`), and a migration that passes the wallet and opcode-helper checks and stops
-before signing.
+leanSPHINCS is checked against the specification's known answers, and the hegota-devnet-0 migrations and sends (LMS
+and leanSPHINCS) byte for byte against the Python reference, in every run. With `--hegota URL` and a local
+hegota-devnet-0 dev node (geth image `ethpandaops/geth:hegota-devnet-0` with `--dev`, chain id 1337 only), three more
+checks run against that real client: an LMS account (refused before a key is used, or by the node with `overLimit`),
+an LMS migration that passes the wallet and opcode-helper checks and stops before signing, and leanSPHINCS end to end:
+a send through the public mempool, a migration of a fresh EOA with ECDSA off, a send from it, and its old ECDSA key
+refused by the node.
 
 ```
 .venv\Scripts\python tools/sdk_test_server.py 8097 --hegota http://127.0.0.1:8547
@@ -203,7 +227,7 @@ before signing.
 
 ## Next
 
-The leanSPHINCS signer for hegota (its protocol verifier fits the mempool limit), rotations on hegota, a file store for
-Node agents, and the QRAC.me wallet itself running on the SDK.
+Rotations on hegota, leanSPHINCS key building in a Web Worker, a file store for Node agents, and the QRAC.me wallet
+itself running on the SDK.
 
 MIT license. Part of [QRAC.me](https://github.com/ariutokintumi/QRAC).

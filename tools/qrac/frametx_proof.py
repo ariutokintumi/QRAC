@@ -517,3 +517,62 @@ def secp256k1_verifier(data: bytes) -> bool:
     except BadSignature:
         return False
     return key == bytes(12) + signer
+
+
+# --- leanSPHINCS keys (EIP-8141 LEANSPHINCS_VERIFIER): sends and migrations that fit the public mempool -------------------
+#
+# The protocol checks a leanSPHINCS claim for 21,200 gas, so a transaction validated by one fits MAX_VERIFY_GAS:
+#   send       0 PROOF LEANSPHINCS_VERIFIER (keccak256(pk), pk || signature)  [1 expiry]  VERIFY validate(0)  SENDER...
+#   migration  0 PROOF SECP256K1_VERIFIER  1 PROOF LEANSPHINCS_VERIFIER  2 VERIFY default  3 SENDER set-delegate (atomic)
+#              4 SENDER initialize(keccak256(pk))   (the wallet takes a 32-byte key as leanSPHINCS, with this claim as
+#              its proof of possession)
+# The key signs the signature hash followed by four zero bytes (tools/qrac/leansphincs.py sign_claim_message).
+
+LEANSPHINCS_PROOF_GAS = LEANSPHINCS_GAS + 100  # the verifier plus a warm access, as the spec's secp256k1 example
+LEAN_VERIFY_GAS = 40_000  # validate() on the leanSPHINCS path: the stored key, HASCLAIM and APPROVE
+LEAN_INITIALIZE_GAS = 120_000
+LEAN_INITIALIZE_STATE_GAS = 3 * NEW_SLOT_STATE_GAS  # scheme and nonce base, the key, one slot of margin
+
+
+def lean_send_tx(chain_id: int, account: str, nonce: int, public_key: bytes, actions: list[Frame], max_fee: int,
+                 max_priority_fee_per_gas: int, deadline: int | None = None, verify_gas: int = LEAN_VERIFY_GAS) -> FrameTx:
+    """An unsigned send from an account whose scheme is leanSPHINCS; the proof frame carries a zero placeholder."""
+    frames = [proof_frame(LEANSPHINCS_VERIFIER, leansphincs_claim_key(public_key),
+                          bytes(public_key) + bytes(LEANSPHINCS_SIGNATURE_LENGTH), LEANSPHINCS_PROOF_GAS)]
+    if deadline is not None:
+        frames.append(expiry_frame(deadline))
+    frames.append(Frame(MODE_VERIFY, SCOPE_EXECUTION_AND_PAYMENT, None, verify_gas, 0, 0, validate_data(0)))
+    frames += actions
+    return FrameTx(chain_id=chain_id, sender=to_checksum_address(account), frames=frames, nonce=nonce, max_fee=max_fee,
+                   max_priority_fee_per_gas=max_priority_fee_per_gas)
+
+
+def lean_migration_tx(chain_id: int, eoa: str, nonce: int, wallet: str, public_key: bytes, max_fee: int,
+                      max_priority_fee_per_gas: int) -> FrameTx:
+    """An unsigned migration of `eoa` to `wallet` with a leanSPHINCS key. Sign with sign_secp256k1 (proof 0) and
+    sign_lean_claim(tx, key, proof_index=1), in either order: both sign the same signature hash."""
+    claim = leansphincs_claim_key(public_key)
+    frames = [
+        proof_frame(SECP256K1_VERIFIER, bytes(12) + _bytes(eoa), bytes(SECP256K1_PROOF_LENGTH), SECP256K1_PROOF_GAS),
+        proof_frame(LEANSPHINCS_VERIFIER, claim, bytes(public_key) + bytes(LEANSPHINCS_SIGNATURE_LENGTH), LEANSPHINCS_PROOF_GAS),
+        Frame(MODE_VERIFY, SCOPE_EXECUTION_AND_PAYMENT, None, DEFAULT_VERIFY_GAS, 0, 0, b""),
+        Frame(MODE_SENDER, FLAG_ATOMIC_BATCH, None, SET_DELEGATE_GAS, SET_DELEGATE_STATE_GAS, 0, set_delegate_data(wallet)),
+        Frame(MODE_SENDER, 0, None, LEAN_INITIALIZE_GAS, LEAN_INITIALIZE_STATE_GAS, 0,
+              INITIALIZE_SELECTOR + (32).to_bytes(32, "big") + (32).to_bytes(32, "big") + claim),
+    ]
+    return FrameTx(chain_id=chain_id, sender=to_checksum_address(eoa), frames=frames, nonce=nonce, max_fee=max_fee,
+                   max_priority_fee_per_gas=max_priority_fee_per_gas)
+
+
+def sign_lean_claim(tx: FrameTx, key, proof_index: int = 0) -> FrameTx:
+    """Sign the signature hash with a leanSPHINCS key (tools/qrac/leansphincs.SecretKey) into its proof frame."""
+    from . import leansphincs
+
+    f = tx.frames[proof_index]
+    pk = key.public_key
+    if f.mode != MODE_PROOF or not _same_address(f.target, LEANSPHINCS_VERIFIER) or bytes(f.data)[:32] != leansphincs_claim_key(pk):
+        raise ValueError("this proof frame does not claim this leanSPHINCS key")
+    sig = leansphincs.sign_claim_message(key, tx.sig_hash())
+    if not leansphincs.verify(pk, tx.sig_hash() + bytes(4), sig):
+        raise ValueError("self-verification failed: an inconsistent key")
+    return with_proof(tx, proof_index, pk + sig)

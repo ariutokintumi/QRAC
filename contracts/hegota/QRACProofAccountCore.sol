@@ -176,11 +176,9 @@ abstract contract QRACProofAccountCore {
     function switchToLeanSphincs(bytes32 newLeanPublicKey) external onlySelf {
         AccountStorage storage $ = _s();
         if ($.scheme != SCHEME_LMS && $.scheme != SCHEME_LEANSPHINCS) revert UnknownScheme();
-        if (newLeanPublicKey == bytes32(0)) revert BadPublicKey();
         // proof of possession: this transaction also carries a leanSPHINCS claim by the new key over its signature hash
-        if (!_hasClaim(LEANSPHINCS_VERIFIER, newLeanPublicKey, _sigHash())) revert NoClaim();
-        $.leanPublicKey = newLeanPublicKey;
-        $.scheme = SCHEME_LEANSPHINCS;
+        _requireLeanPossession(newLeanPublicKey);
+        _installLean(newLeanPublicKey, $.epochNonceBase);
         emit SchemeChanged(SCHEME_LEANSPHINCS, $.epoch, $.epochNonceBase);
     }
 
@@ -199,6 +197,22 @@ abstract contract QRACProofAccountCore {
     /// Proof of possession: the new tree's reserved key signed this same transaction.
     function _requirePossession(bytes memory publicKey) internal view {
         if (!_hasClaim(lmsClaimVerifier, claimKeyOf(publicKey, POSSESSION_KEY), _sigHash())) revert NoClaim();
+    }
+
+    /// Proof of possession of a leanSPHINCS key: its protocol claim over this same transaction's signature hash.
+    function _requireLeanPossession(bytes32 leanKey) internal view {
+        if (leanKey == bytes32(0)) revert BadPublicKey();
+        if (!_hasClaim(LEANSPHINCS_VERIFIER, leanKey, _sigHash())) revert NoClaim();
+    }
+
+    /// Install a leanSPHINCS key: its claim key, keccak256 of the 36-byte public key (EIP-8141 2a8d5a46). Stateless: no
+    /// one-time key window; `nonceBase` only records where the scheme started.
+    function _installLean(bytes32 leanKey, uint64 nonceBase) internal {
+        if (leanKey == bytes32(0)) revert BadPublicKey();
+        AccountStorage storage $ = _s();
+        $.leanPublicKey = leanKey;
+        $.epochNonceBase = nonceBase;
+        $.scheme = SCHEME_LEANSPHINCS;
     }
 
     /// The account nonce after this transaction's (a new tree starts there). Reverts instead of wrapping.

@@ -1,9 +1,9 @@
 // @qrac/sdk browser tests. Vectors: the site's test/*.json (produced by the Python references, tools/gen_web_fixtures.py).
 import * as sdk from '../src/index.js';
-import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes, concat, toUtf8Bytes, toBeHex, SigningKey, computeAddress } from 'ethers';
+import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes, concat, toUtf8Bytes, toBeHex, SigningKey, computeAddress, keccak256 as ethersKeccak, Wallet } from 'ethers';
 
 const { sha256, lms, bip39, deriveTree, keys, journal: J, seed: S, authorization: A, networks: N, frameSig: F,
-  frameProof: P, relay: R, eip1193: X, daisugi: DS, rpc: RPC, hegota: HG } = sdk;
+  frameProof: P, relay: R, eip1193: X, daisugi: DS, rpc: RPC, hegota: HG, leanSphincs: LS, keccak: KC } = sdk;
 
 const rows = document.getElementById('rows');
 const summary = document.getElementById('summary');
@@ -483,6 +483,38 @@ async function daisugiChecks() {
     `${c.address.slice(0, 10)}…`);
 }
 
+// ---- leanSPHINCS (EIP-8141's LEANSPHINCS_VERIFIER): the known answers of ethereum/lean-sphincs at e03316d ----
+async function leanSphincsChecks() {
+  const ramp = (n) => Uint8Array.from({ length: n }, (_, i) => i % 256);
+  const utf = (s) => new TextEncoder().encode(s);
+  let k = hx(KC.keccak256(new Uint8Array(0))) === '0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470'
+    && hx(KC.keccak256(utf('abc'))) === '0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45';
+  for (const n of [0, 84, 135, 136, 137, 272, 300, 1000]) k &&= hx(KC.keccak256(ramp(n))) === ethersKeccak(ramp(n));
+  k &&= hx(KC.shake256(new Uint8Array(0), 126)).startsWith('0x46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f')
+    && hx(KC.shake256(utf('abc'), 126)).startsWith('0x483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739')
+    && hx(KC.shake256(ramp(72), 126)).startsWith('0x2bb9aade91b40cfced14ad1fd7e26aa839b5140227fad20311d24db1578a8a55');
+  report('Keccak-256 and SHAKE256 (keccak.js) vs known answers and ethers', k, 'empty, "abc", byte ramps across the 136-byte block');
+
+  const kat = await (await fetch('/packages/sdk/test/leansphincs-kat.json')).json();
+  const m = by('0x' + kat.message);
+  const t0 = performance.now();
+  const sk = LS.keygen(by('0x' + kat.seed), kat.profile_b);
+  const keyMs = performance.now() - t0;
+  let ok = hx(sk.P) === '0x' + kat.P && hx(sk.prf) === '0x' + kat.prf && hx(sk.publicKey) === '0x' + kat.publicKey;
+  const sig = LS.sign(sk, m);
+  ok &&= sig.length === LS.SIG && LS.SIG === 5646 && hx(sig) === '0x' + kat.signature;
+  ok &&= LS.verify(sk.publicKey, m, sig) && LS.verify(by('0x' + kat.highPublicKey), m, by('0x' + kat.highSignature));
+  const flipped = Uint8Array.from(sig); flipped[flipped.length - 1] ^= 1;
+  ok &&= !LS.verify(sk.publicKey, m, flipped) && !LS.verify(sk.publicKey, m.slice().reverse(), sig)
+    && !LS.verify(by('0x' + kat.rootBitPublicKey), m, by('0x' + kat.rootBitSignature));
+  const msg = ramp(32);
+  const claim = LS.signClaimMessage(sk, msg);
+  ok &&= LS.verifier(new Uint8Array([...LS.claimKey(sk.publicKey), ...msg, ...sk.publicKey, ...claim]))
+    && !LS.verifier(new Uint8Array([...new Uint8Array(32), ...msg, ...sk.publicKey, ...claim]));
+  report('leanSPHINCS: key, signature and verification identical to the specification\'s known answers', ok,
+    `key ${(keyMs / 1000).toFixed(2)} s, 5,646-byte signatures, EIP-8141 verifier input`);
+}
+
 // ---- hegota-devnet-0: the EIP-7851 migration, byte for byte against tools/qrac/frametx_proof.py ----
 async function hegotaChecks() {
   const v = await (await fetch('/packages/sdk/test/hegota-migration-vectors.json')).json();
@@ -513,6 +545,31 @@ async function hegotaChecks() {
   ok &&= HG.keyWindow(0).join() === '0,1,2,3' && HG.keyWindow(255).join() === '1020,1021,1022,1023';
   report('hegota: EIP-7851 migration (ECDSA proof, LMS possession claim) identical to Python; over the mempool limit', ok,
     `${steps} chain steps, claim limit ${m.claimGasLimit} gas`);
+
+  // the same EOA with a leanSPHINCS key: migration and a send, byte for byte, both under the mempool limit
+  const lv = v.lean;
+  const dv = lv.derivation;
+  let derived = hx(await LS.deriveSeed(await bip39.mnemonicToSeed(dv.mnemonic), dv.chainId, dv.accountIndex, dv.epoch)) === dv.seed;
+  derived &&= await throws(() => LS.keygen('0x' + '11'.repeat(32), 10)); // a hex string is refused, not read as characters
+  const lk = LS.keygen(by(lv.seed), LS.PROFILES.standard.b);
+  let lean = hx(lk.publicKey) === lv.publicKey.toLowerCase() && hx(LS.claimKey(lk.publicKey)) === lv.claimKey.toLowerCase();
+  const fee = BigInt(m.feeMultiplier);
+  const mig0 = HG.leanMigrationTx({ chainId: m.chainId, eoa: m.eoa, nonce: lv.migration.nonce, wallet: m.wallet, publicKey: lk.publicKey,
+    maxPriorityFeePerGas: BigInt(m.maxPriorityFeePerGas) });
+  const mig = { ...mig0, maxFee: P.maxGas(mig0) * fee };
+  lean &&= mig.maxFee === BigInt(lv.migration.maxFee) && P.sigHash(mig) === lv.migration.sigHash && P.fitsPublicMempool(mig);
+  const migSigned = HG.signLeanClaim(await HG.signSecp256k1(mig, key), lk, 1);
+  lean &&= P.raw(migSigned) === lv.migration.signedRaw && P.txHash(migSigned) === lv.migration.signedTxHash;
+  const action = P.frame(P.MODE.SENDER, 0, lv.send.to, P.SEND_GAS, P.NEW_ACCOUNT_STATE_GAS, BigInt(lv.send.value), '0x');
+  const snd0 = HG.leanSendTx({ chainId: m.chainId, account: m.eoa, nonce: lv.send.nonce, publicKey: lk.publicKey, actions: [action],
+    maxPriorityFeePerGas: BigInt(m.maxPriorityFeePerGas), deadline: BigInt(lv.send.deadline) });
+  const snd = { ...snd0, maxFee: P.maxGas(snd0) * fee };
+  lean &&= snd.maxFee === BigInt(lv.send.maxFee) && P.fitsPublicMempool(snd);
+  const sndSigned = HG.signLeanClaim(snd, lk, 0);
+  lean &&= P.raw(sndSigned) === lv.send.signedRaw && P.txHash(sndSigned) === lv.send.signedTxHash;
+  lean &&= derived;
+  report('hegota: leanSPHINCS seed derivation, migration and send identical to Python, both under MAX_VERIFY_GAS', lean,
+    'validation prefix 37,400 and 71,300 gas');
 }
 
 // ---- hegota-devnet-0 against a real client on this machine (tools/sdk_test_server.py --hegota URL, a local geth) ----
@@ -573,10 +630,43 @@ async function hegotaLiveChecks() {
   m &&= (await rpc('eth_getCode', [eoa, 'latest'])) === '0x';
   report('hegota (local geth): EIP-7851 migration checks the wallet, helper and verifier, needs a proven helper, stops over the limit, a wrong ECDSA key costs no LMS key', m,
     mig.slice(0, 80));
+
+  // leanSPHINCS end to end on the real client: an account deployed with a leanSPHINCS key sends through the public
+  // mempool; then a fresh EOA migrates (EIP-7851, ECDSA off for good) and sends with leanSPHINCS; its old key is refused
+  let e2eGuard = false; // a key the words do not give for that account number is refused
+  const lk2 = await HG.leanKeyFromMnemonic(words, chainId, 2, 0);
+  const lk3 = await HG.leanKeyFromMnemonic(words, chainId, 3, 0);
+  const eoa2Key = new SigningKey(hx(randomBytes(32)));
+  const eoa2 = computeAddress(eoa2Key.publicKey);
+  const res2 = await fetch('/api/hegota/setup', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ leanPublicKey: hx(lk2.publicKey), eoa: eoa2 }) });
+  const env2 = await res2.json();
+  if (!res2.ok) throw new Error(`setup: ${env2.error}`);
+  const LA = HG.leanAccount({ rpc, chainId, address: env2.account, leanKey: lk2, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  e2eGuard = await throws(() => HG.leanAccount({ rpc, chainId, address: env2.account, leanKey: lk3, mnemonic: words, accountIndex: 2, journal }).open());
+  await LA.open();
+  const to2 = getAddress(hx(randomBytes(20)));
+  const sentA = await LA.send({ to: to2, value: 12345n });
+  let e2e = e2eGuard && sentA.ok === true && BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12345n;
+  const migL = await HG.migrateEoaLean({ rpc, chainId, eoa: eoa2, signDigest: eoa2Key, wallet: env2.wallet, leanKey: lk3, mnemonic: words, accountIndex: 3, journal, pollMs: 1000 });
+  e2e &&= migL.ok === true && migL.ecdsaOff && migL.scheme === 2 && migL.keyMatches;
+  e2e &&= (await rpc('eth_getCode', [eoa2, 'latest'])).toLowerCase() === ('0xef0101' + env2.wallet.slice(2)).toLowerCase();
+  const LB = HG.leanAccount({ rpc, chainId, address: eoa2, leanKey: lk3, accountIndex: 3, journal, pollMs: 1000 });
+  await LB.open();
+  const sentB = await LB.send({ to: to2, value: 1n });
+  e2e &&= sentB.ok === true && BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12346n;
+  const head = await rpc('eth_getBlockByNumber', ['latest', false]);
+  const legacy = await new Wallet(eoa2Key.privateKey).signTransaction({ type: 2, chainId, nonce: Number(BigInt(await rpc('eth_getTransactionCount', [eoa2, 'latest']))),
+    to: to2, value: 1n, gasLimit: 21000n, maxFeePerGas: 2n * BigInt(head.baseFeePerGas) + 10n ** 9n, maxPriorityFeePerGas: 10n ** 9n });
+  let ecdsaRefused = '';
+  try { await rpc('eth_sendRawTransaction', [legacy]); } catch (e) { ecdsaRefused = e.message; }
+  e2e &&= !!ecdsaRefused;
+  report('hegota (local geth): leanSPHINCS end to end: a send through the public mempool, an EOA migration with ECDSA off, a send from it', e2e,
+    `send ${Number(sentA.receipt.gasUsed ?? 0).toLocaleString()} gas, migration ${Number(migL.receipt?.gasUsed ?? 0).toLocaleString()}; old key: ${ecdsaRefused.slice(0, 40)}`);
 }
 
 (async () => {
-  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, hegotaChecks, relayChecks, providerChecks, daisugiChecks, hegotaLiveChecks]) {
+  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, leanSphincsChecks, hegotaChecks, relayChecks, providerChecks, daisugiChecks, hegotaLiveChecks]) {
     try {
       await group();
     } catch (e) {

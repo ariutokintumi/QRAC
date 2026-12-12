@@ -30,6 +30,8 @@ import { Interface, Signature, formatEther, getAddress, getBytes, hexlify, isHex
   zeroPadValue } from './eth.js';
 import * as P from './frametx-proof.js';
 import * as lms from './lms.js';
+import * as LS from './leansphincs.js';
+import { mnemonicToSeed } from './bip39.js';
 import { treeSecrets, LMS_TYPE, OTS_TYPE, CAPACITY } from './keys.js';
 import { accountId } from './journal.js';
 import { PROFILE } from './networks.js';
@@ -69,6 +71,7 @@ export const ACCOUNT = new Interface([
   'function epoch() view returns (uint64)',
   'function epochNonceBase() view returns (uint64)',
   'function lmsPublicKey() view returns (bytes)',
+  'function leanPublicKey() view returns (bytes32)',
   'function claimKey(uint32 q) view returns (bytes32)',
   'function lmsClaimVerifier() view returns (address)',
   'function frameOps() view returns (address)',
@@ -203,9 +206,12 @@ const OVER_LIMIT = `not sent, no key used: the validation prefix is over MAX_VER
   + 'mempool nodes refuse it (geth hegota-devnet-0 does at eth_sendRawTransaction). Pass overLimit: true only with an '
   + 'RPC that includes such transactions directly.';
 
-/** Send `raw` and wait for its receipt; a node's refusal is recorded, the key stays used and the bytes can be re-sent. */
-async function deliver({ R, journal, entryId, raw, hash, log, pollMs, sleep }) {
-  const note = (patch) => journal.update((j) => {
+/**
+ * Send `raw` and wait for its receipt; a node's refusal is recorded, the key stays used and the bytes can be re-sent.
+ * `note(patch)` records progress: by default on the journal log entry `entryId` (LMS); leanSPHINCS passes its own.
+ */
+async function deliver({ R, journal, entryId, note, raw, hash, log, pollMs, sleep }) {
+  note ??= (patch) => journal.update((j) => {
     const e = j.log.find((x) => x.id === entryId);
     if (e) Object.assign(e, patch, { updatedAt: new Date().toISOString() });
   });
@@ -215,7 +221,7 @@ async function deliver({ R, journal, entryId, raw, hash, log, pollMs, sleep }) {
   } catch (e) {
     if (verdict(e) && !/already ?known|already imported/i.test(verdict(e))) {
       await note({ status: 'refused', note: explain(e) });
-      throw new Error(`refused by the node: ${explain(e)}. The key stays used; sending again re-sends these same bytes (for example through another RPC), newKey signs a replacement with the next key`);
+      throw new Error(`refused by the node: ${explain(e)}. The key stays used; sending again re-sends these same bytes (for example through another RPC), newKey (LMS) or replace (leanSPHINCS) signs a replacement`);
     }
     if (!verdict(e)) {
       log(`send not confirmed (${explain(e)}); sending again re-sends the same bytes`);
@@ -600,4 +606,348 @@ export async function migrateEoa({ rpc, chainId, eoa, signDigest, wallet, mnemon
   log(`migration of ${eoa} at nonce ${nonce}: ${hash}`);
   const r = await deliver({ R: C.R, journal, entryId, raw, hash, log, pollMs, sleep });
   return { ...r, ...(await verify(nonce)) };
+}
+
+// ---- leanSPHINCS keys: sends and migrations that fit the public mempool -----------------------------------------------------
+//
+// The protocol checks a leanSPHINCS claim (EIP-8141 LEANSPHINCS_VERIFIER, 21,200 gas), so these transactions fit
+// MAX_VERIFY_GAS where an LMS claim does not (tools/qrac/frametx_proof.py lean_send_tx, lean_migration_tx):
+//   send       PROOF leanSPHINCS (keccak256(pk), pk || signature)  [expiry]  VERIFY validate(0)  SENDER...
+//   migration  PROOF secp256k1  PROOF leanSPHINCS  VERIFY default  SENDER set-delegate (atomic)  SENDER initialize(32 bytes)
+// leanSPHINCS is stateless: no one-time key to reserve, and signing the same message again reveals nothing; a key of
+// the standard profile may sign 340,000 distinct messages, which the journal counts when there is one (journal.lean).
+
+export const LEANSPHINCS_PROOF_GAS = 21_300n; // the verifier (21,200) plus a warm access, as the spec's secp256k1 example
+export const LEAN_VERIFY_GAS = 40_000n;
+export const LEAN_INITIALIZE_GAS = 120_000n;
+export const LEAN_INITIALIZE_STATE_GAS = 3n * NEW_SLOT_STATE_GAS;
+export const LEAN_SIGNATURE_LIMIT = LS.PROFILES.standard.limit;
+
+/** The leanSPHINCS key of (chain, account number, epoch) from the 24 words: standard profile, about 1.6 s to build. */
+export async function leanKeyFromMnemonic(mnemonic, chainId, accountIndex = 0, epoch = 0) {
+  return LS.keygen(await LS.deriveSeed(await mnemonicToSeed(mnemonic), chainId, accountIndex, epoch), LS.PROFILES.standard.b);
+}
+
+/** An unsigned send from an account whose scheme is leanSPHINCS; the proof frame carries a zero placeholder. */
+export function leanSendTx({ chainId, account, nonce, publicKey, actions, maxFee = 0n, maxPriorityFeePerGas = 0n, deadline = null,
+  verifyGas = LEAN_VERIFY_GAS }) {
+  const pk = getBytes(publicKey);
+  const frames = [P.proofFrame(P.LEANSPHINCS_VERIFIER, LS.claimKey(pk), new Uint8Array([...pk, ...new Uint8Array(LS.SIG)]), LEANSPHINCS_PROOF_GAS)];
+  if (deadline != null) frames.push(P.expiryFrame(deadline));
+  frames.push(P.frame(P.MODE.VERIFY, P.SCOPE.EXECUTION_AND_PAYMENT, null, verifyGas, 0n, 0n, P.validateData(0)));
+  frames.push(...actions);
+  return { chainId: BigInt(chainId), sender: getAddress(account), nonce: BigInt(nonce), frames, maxFee: BigInt(maxFee),
+    maxPriorityFeePerGas: BigInt(maxPriorityFeePerGas), blobVersionedHashes: [] };
+}
+
+/** The unsigned migration of `eoa` to `wallet` with a leanSPHINCS key (initialize takes its 32-byte claim key). */
+export function leanMigrationTx({ chainId, eoa, nonce, wallet, publicKey, maxFee = 0n, maxPriorityFeePerGas = 0n }) {
+  const pk = getBytes(publicKey);
+  const claim = LS.claimKey(pk);
+  const frames = [
+    P.proofFrame(P.SECP256K1_VERIFIER, zeroPadValue(getAddress(eoa), 32), new Uint8Array(SECP256K1_PROOF_LENGTH), SECP256K1_PROOF_GAS),
+    P.proofFrame(P.LEANSPHINCS_VERIFIER, claim, new Uint8Array([...pk, ...new Uint8Array(LS.SIG)]), LEANSPHINCS_PROOF_GAS),
+    P.frame(P.MODE.VERIFY, P.SCOPE.EXECUTION_AND_PAYMENT, null, DEFAULT_VERIFY_GAS, 0n, 0n, '0x'),
+    P.frame(P.MODE.SENDER, P.FLAG_ATOMIC_BATCH, null, SET_DELEGATE_GAS, SET_DELEGATE_STATE_GAS, 0n, P.setDelegateData(wallet)),
+    P.frame(P.MODE.SENDER, 0, null, LEAN_INITIALIZE_GAS, LEAN_INITIALIZE_STATE_GAS, 0n, ACCOUNT.encodeFunctionData('initialize', [hexlify(claim)])),
+  ];
+  return { chainId: BigInt(chainId), sender: getAddress(eoa), nonce: BigInt(nonce), frames, maxFee: BigInt(maxFee),
+    maxPriorityFeePerGas: BigInt(maxPriorityFeePerGas), blobVersionedHashes: [] };
+}
+
+/** Sign the signature hash with a leanSPHINCS key (leansphincs.js keygen) into its proof frame `index`. */
+export function signLeanClaim(tx, key, index = 0) {
+  const f = tx.frames[index];
+  if (f.mode !== P.MODE.PROOF || lower(f.target) !== lower(P.LEANSPHINCS_VERIFIER) || lower(f.data.slice(0, 66)) !== lower(hexlify(LS.claimKey(key.publicKey)))) {
+    throw new Error('this proof frame does not claim this leanSPHINCS key');
+  }
+  const msg = getBytes(P.sigHash(tx));
+  const sig = LS.signClaimMessage(key, msg);
+  if (!LS.verify(key.publicKey, new Uint8Array([...msg, 0, 0, 0, 0]), sig)) throw new Error('self-verification failed: an inconsistent key object');
+  return P.withProof(tx, index, hexlify(new Uint8Array([...key.publicKey, ...sig])));
+}
+
+/**
+ * A leanSPHINCS key must be of the standard profile (its limit is what the journal counts), and when the 24 words are
+ * at hand it must be the one they give for (chain, account number): a key from elsewhere could otherwise be installed
+ * in an account the words can never sign for again.
+ */
+async function checkLeanKey(key, { mnemonic, chainId, accountIndex }) {
+  if (key.b !== LS.PROFILES.standard.b) throw new Error(`a leanSPHINCS key of the standard profile (b = ${LS.PROFILES.standard.b}) is required`);
+  if (mnemonic) {
+    const seed = await LS.deriveSeed(await mnemonicToSeed(mnemonic), chainId, accountIndex, 0);
+    if (seed.length !== key.S.length || seed.some((v, i) => v !== key.S[i])) {
+      throw new Error(`this leanSPHINCS key is not the one the 24 words give for chain ${chainId}, account ${accountIndex}`);
+    }
+  }
+  return key;
+}
+
+// The journal's `lean` section (counts and signed bytes of leanSPHINCS accounts) is per device: importing a journal file
+// does not carry it. leanSPHINCS needs no shared state to be safe; only the signature count and live re-sends are local.
+function leanJournal(journal, id) {
+  const note = (fn) => (journal ? journal.update((j) => { j.lean ??= {}; return fn(j.lean, j); }) : Promise.resolve(null));
+  const read = async () => (journal ? ((await journal.read()).lean || {})[id] || null : null);
+  return { note, read };
+}
+
+/**
+ * An account whose scheme is leanSPHINCS on a frame-proof chain: a QRACProofAccount deployed with a 32-byte key, or
+ * an EOA migrated with migrateEoaLean. Stateless: several devices may sign with the same key. `journal` (optional)
+ * keeps the signed bytes for re-sends and counts the key's signatures against its limit.
+ */
+export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0, journal = null, leanKey = null, log = () => {},
+  pollMs = 3000 }) {
+  if (!rpc || !address || chainId == null || (!mnemonic && !leanKey)) throw new Error('rpc, chainId, address and mnemonic (or leanKey) are required');
+  const C = client(rpc, chainId);
+  address = getAddress(address);
+  const id = accountId(String(chainId), accountIndex);
+  const J = leanJournal(journal, id);
+  const plans = new WeakSet();
+  const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  let key = null;
+  const getKey = async () => (key ??= await checkLeanKey(leanKey ?? await leanKeyFromMnemonic(mnemonic, chainId, accountIndex, 0),
+    { mnemonic, chainId, accountIndex }));
+
+  /** The account must be leanSPHINCS with this key, on chain, now. */
+  async function checkOnChain(k) {
+    const [scheme, stored] = await Promise.all([C.call(address, 'scheme'), C.call(address, 'leanPublicKey')]);
+    if (Number(scheme) !== SCHEME.LEANSPHINCS) throw new Error(`the account's scheme is ${Number(scheme)}, not leanSPHINCS (2)`);
+    if (lower(stored) !== lower(hexlify(LS.claimKey(k.publicKey)))) throw new Error('the account\'s leanSPHINCS key is not this seed\'s');
+  }
+
+  async function open() {
+    await C.checkChain();
+    const k = await getKey();
+    await checkOnChain(k);
+    await J.note((lean) => {
+      const cur = lean[id];
+      if (cur && cur.address && getAddress(cur.address) !== address) throw new Error(`account ${id} of this seed is ${cur.address}`);
+      if (cur && cur.publicKey && lower(cur.publicKey) !== lower(hexlify(k.publicKey))) throw new Error(`the journal holds another leanSPHINCS key for account ${id}`);
+      lean[id] = { ...(cur || { signed: 0, pending: [] }), id, chainId: String(chainId), accountIndex, address, publicKey: hexlify(k.publicKey) };
+    });
+    return { address, publicKey: hexlify(k.publicKey), scheme: SCHEME.LEANSPHINCS };
+  }
+
+  /** Pending bytes with a receipt, or whose nonce moved on, leave the pending list; those without a receipt yet stay in
+   *  the history as 'nonce-passed' and are checked again here, since one of them may be the one that was included. */
+  async function settle() {
+    const rec = await J.read();
+    if (!rec) return;
+    const open = [...(rec.pending || []), ...(rec.history || []).filter((x) => x.status === 'nonce-passed')];
+    if (!open.length) return;
+    const [nonce, h] = await Promise.all([C.nonce(address), C.head()]);
+    for (const p of open) {
+      let r = null;
+      try { r = await C.R('eth_getTransactionReceipt', [p.txHash]); } catch { continue; } // no answer: decide nothing
+      const passed = p.raw && BigInt(p.nonce) < nonce;
+      const expired = p.raw && p.deadline != null && BigInt(p.deadline) < h.timestamp;
+      if (!r && !passed && !expired) continue;
+      const st = r ? frameStatuses(r) : null;
+      await J.note((lean) => {
+        const cur = lean[id];
+        const x = cur.pending.find((y) => y.txHash === p.txHash) || (cur.history || []).find((y) => y.txHash === p.txHash);
+        if (!x) return;
+        if (r) Object.assign(x, { status: st && !st.every((v) => v === 1) ? 'failed' : 'included', raw: null, frames: st, block: Number(r.blockNumber) });
+        else if (passed) Object.assign(x, { status: 'nonce-passed', raw: null });
+        else Object.assign(x, { status: 'expired', raw: null });
+        if (cur.pending.includes(x)) {
+          cur.pending = cur.pending.filter((y) => y !== x);
+          (cur.history ??= []).push(x);
+          if (cur.history.length > 50) cur.history.shift();
+        }
+      });
+    }
+  }
+
+  async function state() {
+    await C.checkChain();
+    await settle();
+    const [nonce, balance, scheme] = await Promise.all([C.nonce(address), C.balance(address), C.call(address, 'scheme')]);
+    const rec = await J.read();
+    return { address, nonce, balance, scheme: Number(scheme), signed: rec?.signed ?? null, signaturesLeft: rec ? LEAN_SIGNATURE_LIMIT - rec.signed : null,
+      pending: rec?.pending?.length ?? 0 };
+  }
+
+  /** Plan a send: the same bytes again if a signed version of this nonce is still live, unless `replace` (10% more fees). */
+  async function prepare({ to, value = 0n, data = '0x', replace = false, expiry = true } = {}) {
+    await C.checkChain();
+    await settle();
+    const k = await getKey();
+    await checkOnChain(k);
+    const [nonce, h, balance] = await Promise.all([C.nonce(address), C.head(), C.balance(address)]);
+    const live = ((await J.read())?.pending || []).filter((p) => !p.migration && BigInt(p.nonce) === nonce && p.raw
+      && (p.deadline == null || BigInt(p.deadline) > h.timestamp));
+    if (live.length && !replace) {
+      const plan = Object.freeze({ resend: live[live.length - 1].txHash, at: Date.now() });
+      plans.add(plan);
+      return plan;
+    }
+    let priority = PRIORITY_FEE;
+    let floor = 0n;
+    for (const p of live) {
+      const pr = BigInt(p.maxPriorityFeePerGas) * 11n / 10n + 1n;
+      if (pr > priority) priority = pr;
+      const f = BigInt(p.maxFee) * 11n / 10n + 1n;
+      if (f > floor) floor = f;
+    }
+    const fee = 2n * h.baseFee + priority;
+    const deadline = expiry && (await C.code(P.EXPIRY_VERIFIER)) !== '0x' ? h.timestamp + EXPIRY_SECONDS : null;
+    const target = getAddress(String(to));
+    value = BigInt(value);
+    data = String(data || '0x');
+    if (!isHexString(data)) throw new Error('data must be hex (0x…)');
+    let gas = P.SEND_GAS;
+    if (data !== '0x') {
+      const est = BigInt(await C.R('eth_estimateGas', [{ from: address, to: target, value: q(value), data }]).catch((e) => {
+        throw new Error(`this call would fail: ${explain(e)}`);
+      }));
+      if (est + 10_000n > gas) gas = est + 10_000n;
+    }
+    const action = P.frame(P.MODE.SENDER, 0, target, gas, value ? P.NEW_ACCOUNT_STATE_GAS : 0n, value, data);
+    const tx0 = leanSendTx({ chainId, account: address, nonce, publicKey: k.publicKey, actions: [action], maxPriorityFeePerGas: priority, deadline });
+    const mf = P.maxGas(tx0) * fee;
+    const tx = { ...tx0, maxFee: mf > floor ? mf : floor };
+    if (balance < tx.maxFee + value) throw new Error(`the account holds ${formatEther(balance)} ETH; this needs ${formatEther(tx.maxFee + value)} (fee budget and value)`);
+    if (!P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
+    const plan = Object.freeze({ nonce, deadline, tx, summary: `send ${formatEther(value)} ETH to ${target}`, at: Date.now() });
+    plans.add(plan);
+    return plan;
+  }
+
+  async function signAndSend(plan) {
+    if (!plans.has(plan)) throw new Error('sign only a plan made by prepare() of this account');
+    if (Date.now() - plan.at > 60_000) throw new Error('this plan is more than a minute old: prepare again');
+    const note = (hash) => (patch) => J.note((lean) => {
+      const x = lean[id]?.pending.find((y) => y.txHash === hash);
+      if (x) Object.assign(x, patch, { updatedAt: new Date().toISOString() });
+    });
+    if (plan.resend) {
+      const p = ((await J.read())?.pending || []).find((x) => x.txHash === plan.resend);
+      if (!p?.raw) throw new Error('those bytes can no longer be included: prepare again');
+      log(`re-sending the transaction already signed for nonce ${p.nonce} (no new signature)`);
+      return deliver({ R: C.R, note: note(p.txHash), raw: p.raw, hash: p.txHash, log, pollMs, sleep });
+    }
+    if ((await C.nonce(address)) !== plan.nonce) throw new Error('the account nonce moved: prepare again');
+    const k = await getKey();
+    const rec = await J.read();
+    if (rec && rec.signed >= LEAN_SIGNATURE_LIMIT) throw new Error(`this key has signed ${rec.signed} messages, its profile's limit: move to a new key`);
+    const signed = signLeanClaim(plan.tx, k, 0);
+    const raw = P.raw(signed);
+    const hash = P.txHash(signed);
+    await J.note((lean) => { // the bytes are kept before they leave, for re-sends
+      const cur = lean[id] ??= { id, chainId: String(chainId), accountIndex, address, publicKey: hexlify(k.publicKey), signed: 0, pending: [] };
+      cur.signed += 1;
+      cur.pending.push({ nonce: plan.nonce.toString(), raw, txHash: hash, status: 'signed', deadline: plan.deadline == null ? null : plan.deadline.toString(),
+        maxFee: plan.tx.maxFee.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), summary: plan.summary,
+        createdAt: new Date().toISOString() });
+    });
+    log(`nonce ${plan.nonce}, leanSPHINCS: ${hash}`);
+    return deliver({ R: C.R, note: note(hash), raw, hash, log, pollMs, sleep });
+  }
+
+  async function send(opts) {
+    return signAndSend(await prepare(opts));
+  }
+
+  return { id, address, getKey, open, state, settle, prepare, signAndSend, send };
+}
+
+/**
+ * Migrate the EOA `eoa` (no code yet) to `wallet`, a locked QRACDelegateWallet, with this seed's leanSPHINCS key of
+ * (chainId, accountIndex). It fits the public mempool. `signDigest` signs a raw hash with the EOA's key (see
+ * signSecp256k1). A signed migration still live is re-sent as it is; helperProven as in migrateEoa. Afterwards
+ * leanAccount({ address: eoa, ... }) sends from it.
+ */
+export async function migrateEoaLean({ rpc, chainId, eoa, signDigest, wallet, mnemonic, accountIndex = 0, journal = null, leanKey = null,
+  log = () => {}, overLimit = false, helperProven = false, pollMs = 3000, frameOpsRuntimeKeccak = FRAME_OPS_RUNTIME_KECCAK,
+  claimVerifierRuntimeKeccak = CLAIM_VERIFIER_RUNTIME_KECCAK }) {
+  if (!rpc || !eoa || !wallet || !signDigest || chainId == null || (!mnemonic && !leanKey)) throw new Error('rpc, chainId, eoa, signDigest, wallet and mnemonic (or leanKey) are required');
+  const C = client(rpc, chainId);
+  await C.checkChain();
+  eoa = getAddress(eoa);
+  wallet = getAddress(wallet);
+  const id = accountId(String(chainId), accountIndex);
+  const J = leanJournal(journal, id);
+  const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  // with only `leanKey`, the caller must hold the seed it came from: ECDSA goes off under this key
+  const k = await checkLeanKey(leanKey ?? await leanKeyFromMnemonic(mnemonic, chainId, accountIndex, 0), { mnemonic, chainId, accountIndex });
+  const claim = hexlify(LS.claimKey(k.publicKey));
+  const pkHex = hexlify(k.publicKey);
+  const indicator = lower('0xef0101' + wallet.slice(2));
+
+  async function verify(nonceUsed) {
+    const code = lower(await C.code(eoa));
+    if (code !== indicator) {
+      const off = code.startsWith('0xef0101') && code.length === 48;
+      return { ok: false, ecdsaOff: off, delegatedTo: off ? getAddress('0x' + code.slice(8)) : null,
+        why: off ? 'the account delegates to another wallet (ECDSA is off)' : 'the account does not delegate to the wallet' };
+    }
+    const [scheme, stored, base] = await Promise.all([C.call(eoa, 'scheme'), C.call(eoa, 'leanPublicKey'), C.call(eoa, 'epochNonceBase')]);
+    const out = { ecdsaOff: true, scheme: Number(scheme), keyMatches: lower(stored) === lower(claim), nonceBase: base };
+    out.ok = out.scheme === SCHEME.LEANSPHINCS && out.keyMatches && (nonceUsed == null || base === BigInt(nonceUsed) + 1n);
+    if (out.ok) await J.note((lean) => { if (lean[id]) Object.assign(lean[id], { address: eoa, migrated: true }); });
+    return out;
+  }
+
+  if (journal) {
+    const j = await journal.read();
+    const other = j.accounts?.[id]?.address || j.lean?.[id]?.address;
+    if (other && getAddress(other) !== eoa) throw new Error(`account ${id} of this seed is ${other}: use another account number`);
+  }
+  await J.note((lean) => { lean[id] ??= { id, chainId: String(chainId), accountIndex, address: eoa, publicKey: hexlify(k.publicKey), signed: 0, pending: [] }; });
+
+  const code = lower(await C.code(eoa));
+  if (code === indicator) return { already: true, ...(await verify(null)) };
+  if (code !== '0x' && code !== '0x0') throw new Error(`${eoa} has code: only an account without code can migrate this way`);
+  const nonceNow = await C.nonce(eoa);
+  // a live signed migration is re-sent only if it is this one (same wallet and key); otherwise a new one is signed
+  // (leanSPHINCS is stateless) and whichever lands first takes the nonce: verify() reads the result
+  const live = ((await J.read())?.pending || []).find((p) => p.migration && p.raw && BigInt(p.nonce) === nonceNow
+    && p.wallet && getAddress(p.wallet) === wallet && lower(p.publicKey) === lower(pkHex));
+  const note = (hash) => (patch) => J.note((lean) => {
+    const x = lean[id]?.pending.find((y) => y.txHash === hash);
+    if (x) Object.assign(x, patch, { updatedAt: new Date().toISOString() });
+  });
+  if (live) {
+    log('re-sending the migration already signed (no new signature)');
+    const r = await deliver({ R: C.R, note: note(live.txHash), raw: live.raw, hash: live.txHash, log, pollMs, sleep });
+    return { ...r, ...(await verify(live.nonce)) };
+  }
+
+  if ((await C.code(wallet)) === '0x') throw new Error(`no contract at ${wallet}`);
+  const [scheme, frameOps, implementation, lmsVerifier] = await Promise.all([C.call(wallet, 'scheme'), C.call(wallet, 'frameOps'),
+    C.call(wallet, 'implementation'), C.call(wallet, 'lmsClaimVerifier')]);
+  if (Number(scheme) !== SCHEME.LOCKED || getAddress(implementation) !== wallet) throw new Error(`${wallet} is not a locked QRACDelegateWallet`);
+  if (keccak256(await C.code(frameOps)) !== frameOpsRuntimeKeccak) throw new Error('the wallet\'s opcode helper is not the one this SDK knows: refusing to turn ECDSA off with it');
+  // not used by leanSPHINCS, but a later rotateLms trusts it
+  if (keccak256(await C.code(lmsVerifier)) !== claimVerifierRuntimeKeccak) throw new Error('the wallet\'s claim verifier is not the one this SDK knows');
+  const j = journal ? await journal.read() : null;
+  const proven = !!j && (j.log.some((e) => e.op === 'send' && String(e.chainId) === String(chainId) && e.status === 'included' && Array.isArray(e.frames) && e.frames.length && e.frames.every((x) => x === 1))
+    || Object.values(j.lean || {}).some((a) => String(a.chainId) === String(chainId) && [...(a.pending || []), ...(a.history || [])]
+      .some((x) => !x.migration && x.status === 'included' && Array.isArray(x.frames) && x.frames.length && x.frames.every((v) => v === 1))));
+  if (!proven && !helperProven) {
+    throw new Error('not sent: first include one send from an account using the same opcode helper on this chain (it proves the helper\'s '
+      + 'opcode numbers), or pass helperProven: true if you proved it elsewhere. Migrating turns ECDSA off for good.');
+  }
+  const [h, balance] = await Promise.all([C.head(), C.balance(eoa)]);
+  const fee = 2n * h.baseFee + PRIORITY_FEE;
+  const tx0 = leanMigrationTx({ chainId, eoa, nonce: nonceNow, wallet, publicKey: k.publicKey, maxPriorityFeePerGas: PRIORITY_FEE });
+  const tx = { ...tx0, maxFee: P.maxGas(tx0) * fee };
+  if (balance < tx.maxFee) throw new Error(`not sent: ${eoa} holds ${formatEther(balance)} ETH, the migration needs ${formatEther(tx.maxFee)}`);
+  if (!overLimit && !P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
+  const rec = await J.read();
+  if (rec && rec.signed >= LEAN_SIGNATURE_LIMIT) throw new Error(`this key has signed ${rec.signed} messages, its profile's limit: use another account number`);
+  const signed = signLeanClaim(await signSecp256k1(tx, signDigest, 0), k, 1);
+  const raw = P.raw(signed);
+  const hash = P.txHash(signed);
+  await J.note((lean) => {
+    lean[id].signed += 1;
+    lean[id].pending.push({ nonce: nonceNow.toString(), raw, txHash: hash, status: 'signed', migration: true, wallet, publicKey: pkHex, deadline: null,
+      maxFee: tx.maxFee.toString(), maxPriorityFeePerGas: tx.maxPriorityFeePerGas.toString(), summary: `migrate ${eoa} to ${wallet} (EIP-7851, leanSPHINCS)`,
+      createdAt: new Date().toISOString() });
+  });
+  log(`migration of ${eoa} at nonce ${nonceNow} (leanSPHINCS): ${hash}`);
+  const r = await deliver({ R: C.R, note: note(hash), raw, hash, log, pollMs, sleep });
+  return { ...r, ...(await verify(nonceNow)) };
 }

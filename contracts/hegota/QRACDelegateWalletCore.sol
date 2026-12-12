@@ -54,18 +54,30 @@ abstract contract QRACDelegateWalletCore is QRACProofAccountCore {
         _s().scheme = SCHEME_LOCKED;
     }
 
-    /// @notice Set up a delegating account: its first LMS key tree, from the next nonce on (window 0..3).
+    /// @notice Set up a delegating account from the next nonce on, with its first key: an LMS key tree (56 bytes; window
+    ///         0..3), or a leanSPHINCS key given by its claim key (32 bytes: keccak256 of the 36-byte public key).
     /// @dev    Frame 4 of the migration transaction (see above). The possession claim also proves that whoever built
-    ///         the transaction holds the new tree, so a typo can never lock the account with a key nobody has.
-    function initialize(bytes calldata newLmsPublicKey) external onlySelf {
+    ///         the transaction holds the new key, so a typo can never lock the account with a key nobody has. For LMS it
+    ///         is the new tree's key 1023 at the claim verifier; for leanSPHINCS, the protocol verifier's claim of the
+    ///         key (proof frame 1 then targets LEANSPHINCS_VERIFIER), which keeps the whole migration under the public
+    ///         mempool's validation limit.
+    function initialize(bytes calldata newPublicKey) external onlySelf {
         if (_s().scheme != SCHEME_NONE) revert NotInitializable();
         if (!isDisabledDelegation(_accountCode(), implementation)) revert NotEcdsaDisabled();
-        _checkNewTree(newLmsPublicKey);
-        _requirePossession(newLmsPublicKey);
         uint64 base = _nextNonce();
-        _install(newLmsPublicKey, base);
-        emit Initialized(keccak256(newLmsPublicKey), base);
-        emit SchemeChanged(SCHEME_LMS, 0, base);
+        if (newPublicKey.length == 32) {
+            bytes32 leanKey = bytes32(newPublicKey);
+            _requireLeanPossession(leanKey);
+            _installLean(leanKey, base);
+            emit Initialized(leanKey, base);
+            emit SchemeChanged(SCHEME_LEANSPHINCS, 0, base);
+        } else {
+            _checkNewTree(newPublicKey);
+            _requirePossession(newPublicKey);
+            _install(newPublicKey, base);
+            emit Initialized(keccak256(newPublicKey), base);
+            emit SchemeChanged(SCHEME_LMS, 0, base);
+        }
     }
 
     /// @notice Delegate this account to other wallet code, keeping ECDSA off (EIP-7851 SETSELFDELEGATE). The protocol

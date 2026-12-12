@@ -24,14 +24,14 @@ QRAC.me gives you a smart account whose only owner is a post-quantum key. You cr
 |---|---|---|
 | Sepolia (and any EVM chain today) | **Live** | You sign the action with a one-time post-quantum key. Any wallet (Brave, MetaMask) delivers it and pays the gas, with no power over the account. |
 | Daisugi devnet (EIP-8141 with EIP-8250 keyed nonces) | **Live** (test network), in the browser at [qrac.me/daisugi](https://qrac.me/daisugi/) | Native frame transactions: the account verifies its own post-quantum signature and pays its own gas, and a new account creates itself with its first transaction. No ECDSA anywhere in the account. Evidence: [deployments/701563864.md](deployments/701563864.md). |
-| hegota-devnet-0 (EIP-8141 with proof frames, no EIP-8250) | **Ready for the launch** (not deployed yet) | The same idea on the network closest to the Hegota upgrade: the signature travels in a proof frame, checked by an LMS claim verifier, and the account approves when the protocol confirms the claim. An existing EOA can also keep its address and move to an LMS key for good (EIP-7851). Contracts, transaction encoder and command-line tool: [contracts/hegota](contracts/hegota/README.md). |
+| hegota-devnet-0 (EIP-8141 with proof frames, no EIP-8250) | **Ready for the launch** (not deployed yet; tested end to end on a local hegota-devnet-0 client) | The same idea on the network closest to the Hegota upgrade: the signature travels in a proof frame and the account approves when the protocol confirms the claim. An existing EOA can also keep its address and move to a post-quantum key for good (EIP-7851). With leanSPHINCS, which the protocol verifies itself, sends and the migration go through the public mempool; an LMS claim checked by a contract is over its validation limit for now. Contracts, transaction encoder and command-line tool: [contracts/hegota](contracts/hegota/README.md). |
 | EIP-8141 devnet, November 2026 | **Legacy** (offline) | The first working frame-transaction version, kept for reference in [legacy/erc8421-devnet-2026-11](legacy/erc8421-devnet-2026-11/README.md). |
 
 ## Roadmap
 
 - **Wallet:** one site with a simple User mode and a full Developer mode, and one version per network (Sepolia and each post-quantum test network, with and without EIP-8250).
-- **SDK:** [@qrac/sdk](packages/sdk/README.md) 0.1.0 has the core: LMS keys from 24 words, the one-time-key journal with pluggable storage, password-encrypted seed files, the Sepolia account flows (send, rotate, restore from the chain), the Daisugi account flows (an account that creates itself and pays its own gas, no ECDSA), the hegota-devnet-0 flows (including moving an existing address to QRAC with EIP-7851), an EIP-1193 provider for dApps, and the transaction formats of each network. Next: a leanSPHINCS signer for hegota, Node agents and MetaMask Snaps.
-- **Second signature scheme:** leanSPHINCS (stateless, verified natively by EIP-8141 networks) next to LMS.
+- **SDK:** [@qrac/sdk](packages/sdk/README.md) 0.1.0 has the core: LMS keys from 24 words, the one-time-key journal with pluggable storage, password-encrypted seed files, the Sepolia account flows (send, rotate, restore from the chain), the Daisugi account flows (an account that creates itself and pays its own gas, no ECDSA), the hegota-devnet-0 flows (including moving an existing address to QRAC with EIP-7851, with LMS or leanSPHINCS), leanSPHINCS keys, an EIP-1193 provider for dApps, and the transaction formats of each network. Next: Node agents and MetaMask Snaps.
+- **Second signature scheme:** leanSPHINCS (stateless, verified natively by EIP-8141 networks) next to LMS: implemented in Python and in the SDK, matching its specification's known answers; next, in the wallet pages.
 - **Seed encryption:** an optional password to encrypt the seed stored in the browser (the format is in the SDK).
 
 ## Live evidence
@@ -72,7 +72,7 @@ What QRAC.me does not claim: privacy, MEV protection, compatibility with apps th
 | Account action on Sepolia (one transfer) | about 507k gas |
 | Creating an account on Sepolia | 10.5M gas standalone, 738k gas minted (14x cheaper) |
 | Key tree in the browser | 1,024 keys in 1 to 3.5 s, one signature in a few ms |
-| Tests | 189 Python tests, 20 browser checks, 27 SDK browser checks |
+| Tests | 197 Python tests, 20 browser checks, 31 SDK browser checks |
 
 ## Try it
 
@@ -134,7 +134,7 @@ Working with an AI coding assistant? Point it to [AGENTS.md](AGENTS.md).
 
 ## Built with AI
 
-QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests (189 Python tests, 20 browser checks, 27 SDK browser checks).
+QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests (197 Python tests, 20 browser checks, 31 SDK browser checks).
 
 ## Support the project
 

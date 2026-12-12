@@ -19,6 +19,8 @@
     "./relay": "./src/relay.js",
     "./daisugi": "./src/daisugi.js",
     "./hegota": "./src/hegota.js",
+    "./leansphincs": "./src/leansphincs.js",
+    "./keccak": "./src/keccak.js",
     "./rpc": "./src/rpc.js",
     "./eip1193": "./src/eip1193.js",
     "./frame-sig": "./src/frametx-sig.js",
