@@ -122,7 +122,8 @@ const acct = hegota.leanAccount({ rpc, chainId, address, mnemonic: words, accoun
 ```
 
 A signed send still pending for the account's nonce is re-sent as it is only when the caller asks for the same transfer
-(recipient, value, data); `replace: true` signs a new one with fees 10% higher. `sendPlain` signs at the sender's
+(recipient, value, data), with LMS (`proofAccount`) and leanSPHINCS alike; `replace: true` (leanSPHINCS) or `newKey:
+true` (LMS, the next one-time key) signs a new one with fees 10% higher. `sendPlain` signs at the sender's
 latest nonce, so a retry after a lost answer sends the same bytes again instead of paying twice; if a deployment's
 answer is lost, the error names its transaction and the account's address.
 

@@ -613,6 +613,9 @@ async function hegotaLiveChecks() {
   ok &&= e0.leaf === 4 && e0.status === 'refused' && /prefix|gas limit/i.test(e0.note) && !!e0.raw;
   const again = await B.prepare({ to, value: 1n });
   ok &&= again.resend === e0.id;
+  // those bytes are re-sent only for the same transfer: another recipient or value is refused, no key reserved
+  ok &&= await throws(() => B.prepare({ to: getAddress(hx(randomBytes(20))), value: 1n })) && await throws(() => B.prepare({ to, value: 2n }))
+    && (await journal.read()).log.length === 1 && e0.to === to && e0.value === '1';
   report('hegota (local geth): proof account found and checked; an LMS send is refused before a key is used, or by the node with overLimit',
     ok, `node: ${(e0.note || refusal).slice(0, 90)}`);
 

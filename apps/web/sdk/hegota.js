@@ -416,7 +416,15 @@ export function proofAccount({ rpc, chainId, address, mnemonic, accountIndex = 0
     const log0 = mine(await journal.read());
     const live = log0.filter((e) => BigInt(e.nonce) === s.nonce && e.raw && (e.deadline == null || BigInt(e.deadline) > h.timestamp));
     if (live.length && !newKey) {
-      const plan = Object.freeze({ resend: live[live.length - 1].id, nonce: s.nonce, at: Date.now() });
+      const last = live[live.length - 1];
+      // the signed bytes go out as they are: only when this call asks for the same transfer (entries from before this
+      // check carry no `to`)
+      if (to != null && last.to != null && (getAddress(String(to)) !== getAddress(last.to) || BigInt(value) !== BigInt(last.value)
+        || lower(data || '0x') !== lower(last.data || '0x'))) {
+        throw new Error(`nonce ${s.nonce} already has a signed transaction (${last.summary}), which is re-sent as it is: ask for the `
+          + 'same transfer, or sign a replacement with the next one-time key (newKey: true)');
+      }
+      const plan = Object.freeze({ resend: last.id, nonce: s.nonce, summary: last.summary, at: Date.now() });
       plans.add(plan);
       return plan;
     }
@@ -462,7 +470,8 @@ export function proofAccount({ rpc, chainId, address, mnemonic, accountIndex = 0
     if (lower(await C.call(address, 'claimKey', [leaf])) !== lower(P.claimKey(t.publicKey, leaf))) throw new Error('the account\'s LMS key is not this seed\'s');
     if ((await C.code(s.verifier)) === '0x') throw new Error('the claim verifier has no code on this chain');
     if (!overLimit && !P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
-    const plan = Object.freeze({ nonce: s.nonce, epoch: s.epoch, leaf, steps, deadline, tx, summary: `send ${formatEther(value)} ETH to ${target}`, at: Date.now() });
+    const plan = Object.freeze({ nonce: s.nonce, epoch: s.epoch, leaf, steps, deadline, tx, summary: `send ${formatEther(value)} ETH to ${target}`,
+      to: target, value: value.toString(), data, at: Date.now() });
     plans.add(plan);
     return plan;
   }
@@ -490,7 +499,8 @@ export function proofAccount({ rpc, chainId, address, mnemonic, accountIndex = 0
       const t = acct.trees[plan.epoch];
       t.nextLeaf = Math.max(t.nextLeaf || 0, plan.leaf + 1);
       j.log.push({ id: entryId, accountId: id, chainId: String(chainId), account: address, epoch: plan.epoch, leaf: plan.leaf,
-        nonce: plan.nonce.toString(), kind: 1, op: 'send', status: 'reserved', summary: plan.summary, createdAt: new Date().toISOString() });
+        nonce: plan.nonce.toString(), kind: 1, op: 'send', status: 'reserved', summary: plan.summary, to: plan.to, value: plan.value,
+        data: plan.data, createdAt: new Date().toISOString() });
     });
     let signed;
     try {
