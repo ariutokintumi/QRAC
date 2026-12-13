@@ -17,9 +17,10 @@ exists. Everything here follows the EIP-8141 text at EIPs commit `4ac9c0fd` and 
 
 Transactions: `tools/qrac/frametx_proof.py` (Python) and `apps/web/js/frametx-proof.js` (browser), identical byte for
 byte (checked in `test.html`); the migration transaction is in Python only for now. Command line: `tools/hegota.py`
-(`init`, `status`, `deploy`, `send`, `deploy-wallet`, `migrate`, `inspect`). Tests: `tools/tests/test_hegota_proof.py`,
-`tools/tests/test_hegota_delegate.py` and `tools/tests/test_frametx_proof.py`; the helper's operand order is checked on
-a local EVM with stand-in opcodes of the same stack shape.
+(`init`, `status`, `deploy`, `deploy-lean`, `send`, `deploy-wallet`, `migrate`, `inspect`). Tests:
+`tools/tests/test_hegota_proof.py`, `tools/tests/test_hegota_delegate.py`, `tools/tests/test_frametx_proof.py` and
+`tools/tests/test_hegota_lean_cli.py`; the helper's operand order is checked on a local EVM with stand-in opcodes of
+the same stack shape.
 
 ## Status and open points
 
@@ -63,6 +64,19 @@ leanSPHINCS key, an EIP-7851 migration of a fresh EOA, a send from it, and its o
 eoa"). The SDK has the flows (`packages/sdk`: `leanAccount`, `migrateEoaLean`) and the scheme (`leansphincs.js`; Python
 reference `tools/qrac/leansphincs.py`).
 
+The command line has the same path. `tools/hegota.py deploy-lean` deploys a `QRACProofAccount` with a new leanSPHINCS
+key (and the opcode helper and claim verifier, if the chain has none) and funds it; its state is
+`.devnet/hegota/lean.json`, so `tools/hegota.py --state lean send --to ADDRESS` sends from it. `migrate --lean` moves a
+fresh throwaway EOA to the wallet with a leanSPHINCS key (state `migrated-lean.json`), and `--state migrated-lean send`
+sends from it. There are no one-time keys, but the standard profile signs at most 340,000 times per key, so the count
+goes on disk before each signature. Like the LMS path, the tool keeps the signed bytes and re-sends them for the same
+nonce; `--replace` signs a new transaction with fees 10% higher (for a migration, with the same key, so whichever copy is
+included installs the key the state holds). Signed bytes are re-sent only for the same `--to` and `--value`, and every
+run first asks the node for the receipts of earlier sends, so a run after a timeout reports the inclusion instead of
+paying twice. Contracts whose code is gone (a dev chain that restarted, or an RPC behind the chain) are replaced only
+with `--force`. Measured with the tool on the local geth node (12 Dec 2026): a send 573,712 gas when the recipient is
+new (390,112, the frame-byte floor, when it exists) and a migration 634,006.
+
 ## Moving an existing EOA to QRAC (EIP-7851)
 
 An account without code can move to a wallet and turn ECDSA off for good, keeping its address and its funds, in one
@@ -93,10 +107,11 @@ implement ERC-1271 (a claim can only be checked inside a transaction). A key tre
 before the end (`rotateLms`; the tool warns from relative nonce 240 and cannot rotate yet).
 
 `tools/hegota.py deploy-wallet` deploys the wallet; `migrate` creates a second throwaway EOA, funds it, and migrates it
-with a new LMS key (its own state file, `.devnet/hegota/migrated.json`). It refuses to migrate until one LMS transaction
-of the standalone account was included with every frame successful (the opcode helper is proven on that network) and
-the helper on chain is the one it compiles: a helper that read the nonce wrong would leave an account with ECDSA off and
-a key it can never use. It reserves key 1023 on disk before signing, re-sends the same signed bytes until they are
+with a new LMS key (its own state file, `.devnet/hegota/migrated.json`; `--lean` for a leanSPHINCS key, see above). It
+refuses to migrate until one send from an account that uses the same opcode helper was included with every frame
+successful, confirmed by the node's receipt and not only by the local journal (the helper is proven on that network,
+and a local dev chain that restarted proves nothing), and the helper on chain is the one it compiles: a helper that
+read the nonce wrong would leave an account with ECDSA off and a key it can never use. It reserves key 1023 on disk before signing, re-sends the same signed bytes until they are
 included (no expiry: only the EOA's own nonce can invalidate them), and signs another migration only with `--new-tree`,
 a new tree and fees 10% higher, keeping the old state. Afterwards it checks the account's code, key, scheme and first
 nonce; `--check-ecdsa` also asks the node to take an ordinary ECDSA transaction from the EOA, which EIP-7851 makes

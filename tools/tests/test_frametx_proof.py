@@ -296,9 +296,13 @@ class QracTransactionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             helper = "0x" + hegota.opcode_helper(argparse.Namespace())["runtime"].lower()
 
+            receipts = {}
+
             def fake_rpc(method, params=None):
                 if method == "eth_getCode":
                     return helper if params[0] == TO else "0x"  # the opcode helper, and an EOA without code
+                if method == "eth_getTransactionReceipt":
+                    return receipts.get(params[0])
                 return {"eth_chainId": hex(7_000_001), "eth_getTransactionCount": "0x0"}[method]
 
             def fake_call(to, sig, types=(), args=(), out=None):
@@ -323,8 +327,12 @@ class QracTransactionTest(unittest.TestCase):
                                           over_limit=True)
                 with self.assertRaises(SystemExit):  # no LMS transaction included yet: the helper is not proven
                     hegota.cmd_migrate(args)
-                main["journal"] = [{"q": 0, "nonce": 1, "status": "included", "frames": [1, 1, 1]}]
+                proof = "0x" + "ab" * 32
+                main["journal"] = [{"q": 0, "nonce": 1, "status": "included", "frames": [1, 1, 1], "tx_hash": proof}]
                 hegota.save(main)
+                with self.assertRaises(SystemExit):  # the journal alone is not proof: this node has no such receipt
+                    hegota.cmd_migrate(args)
+                receipts[proof] = {"frameReceipts": [{"status": "0x1"}] * 3}
                 hegota.cmd_migrate(argparse.Namespace(**{**vars(args), "dry_run": True}))  # nothing reserved or signed
                 m = hegota.load(hegota.state_path("migrated"))
                 self.assertEqual((m["journal"], m["migrated"], sent), ([], False, []))

@@ -27,9 +27,9 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `apps/web/daisugi/` | The Daisugi devnet page: accounts that check their own signature, pay their own gas and create themselves |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
 | `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `frametx_sig.py` and `frametx_proof.py` (frame transaction codecs), `evm.py` (solc + local EVM) |
-| `tools/tests/` | 197 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
+| `tools/tests/` | 210 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
-| `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, send, deploy-wallet, migrate, inspect), ready for the launch |
+| `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, deploy-lean, send, deploy-wallet, migrate with LMS or leanSPHINCS, inspect), ready for the launch |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |
 | `deployments/` | Deployed addresses and transactions per chain |
 | `legacy/` | Earlier versions kept for reference (`erc8421-devnet-2026-11`: the first EIP-8141 frame account) |
@@ -89,7 +89,7 @@ Each network has a profile that decides how a signed action reaches the chain:
 `frame-sig-8250` is live on Daisugi (`tools/daisugi.py`, `tools/qrac/frametx_sig.py`, `apps/web/js/frametx-sig.js`,
 `apps/web/js/daisugi-app.js`, `deployments/701563864.md`);
 `frame-proof` is ready for the hegota-devnet-0 launch and not deployed yet (`tools/hegota.py`, `tools/qrac/frametx_proof.py`,
-`apps/web/js/frametx-proof.js`, `contracts/hegota/`, spec at EIPs commit `4ac9c0fd`). Specs move fast: check the current EIP-8141 and EIP-8250 texts before changing
+`apps/web/js/frametx-proof.js`, `contracts/hegota/`, spec at EIPs commit `4ac9c0fd`, leanSPHINCS at `2a8d5a46`). Specs move fast: check the current EIP-8141 and EIP-8250 texts before changing
 frame code.
 
 ## Style

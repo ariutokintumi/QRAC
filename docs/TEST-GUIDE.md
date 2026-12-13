@@ -74,7 +74,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 197 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 210 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -114,6 +114,25 @@ refused before any key is used (it is over EIP-8141's public mempool limit), or 
 migration passes the wallet and opcode-helper checks, then stops before signing; and with leanSPHINCS everything lands:
 an account deployed with a leanSPHINCS key sends through the public mempool, a fresh EOA migrates (ECDSA off for good)
 and sends with leanSPHINCS, and the node refuses its old ECDSA key.
+
+The command line does the same against that node. `init` prints a throwaway EOA: fund it from the node's dev account
+(for example with `eth_sendTransaction` from `eth_accounts[0]`), then:
+
+```bash
+.venv\Scripts\python tools/hegota.py --rpc http://127.0.0.1:8547 init
+.venv\Scripts\python tools/hegota.py --rpc http://127.0.0.1:8547 deploy-lean --amount 1
+.venv\Scripts\python tools/hegota.py --rpc http://127.0.0.1:8547 --state lean send --to 0x000000000000000000000000000000000000dEaD --value 0.001
+.venv\Scripts\python tools/hegota.py --rpc http://127.0.0.1:8547 deploy-wallet
+.venv\Scripts\python tools/hegota.py --rpc http://127.0.0.1:8547 migrate --lean --amount 1 --check-ecdsa
+.venv\Scripts\python tools/hegota.py --rpc http://127.0.0.1:8547 --state migrated-lean send --to 0x000000000000000000000000000000000000dEaD --value 0.001
+```
+
+Each send prints its frames, gas and validation prefix (71,300 gas, within the mempool's 100,000) and, once included,
+every frame's status. The migration needs the first send included (it proves the opcode helper on that chain), and
+`--check-ecdsa` confirms the node refuses the old key. The dev node keeps its chain in memory: after a restart, fund the
+EOA again and repeat with `--force` on `deploy-lean` and `deploy-wallet` (the tool never replaces contracts that have
+no code without it, since an RPC behind the chain looks the same; the old states are kept as copies), and a new
+`--name` for `migrate` (it refuses a state whose wallet is gone).
 
 ## Evidence
 
