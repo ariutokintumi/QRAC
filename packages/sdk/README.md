@@ -109,6 +109,23 @@ await lean.open();
 await lean.send({ to, value: 10n ** 15n });   // stateless: no key to reserve; signed bytes are re-sent, not re-signed
 ```
 
+A new account with a leanSPHINCS key is a `QRACProofAccount` deployed by any funded ECDSA key (on a devnet, a
+throwaway funding key: it gets no rights over the account). `deployLeanAccount` checks the network's opcode helper and
+claim verifier (code hashes) before it deploys, and the new account's scheme and key after; `sendPlain` funds it:
+
+```js
+import { Wallet } from 'ethers';
+const funder = new Wallet(throwawayKey);
+const { address } = await hegota.deployLeanAccount({ rpc, chainId, wallet: funder, verifier, frameOps, mnemonic: words, accountIndex: 0 });
+await hegota.sendPlain({ rpc, chainId, wallet: funder, to: address, value: 10n ** 17n });
+const acct = hegota.leanAccount({ rpc, chainId, address, mnemonic: words, accountIndex: 0, journal: j });
+```
+
+A signed send still pending for the account's nonce is re-sent as it is only when the caller asks for the same transfer
+(recipient, value, data); `replace: true` signs a new one with fees 10% higher. `sendPlain` signs at the sender's
+latest nonce, so a retry after a lost answer sends the same bytes again instead of paying twice; if a deployment's
+answer is lost, the error names its transaction and the account's address.
+
 A leanSPHINCS key of the standard profile may sign 340,000 distinct messages; the journal counts them on each device (its `lean` section, signed bytes and counts, does not travel with an imported journal file). A key passed as `leanKey` together with the words must be the one they give for that chain and account number. The same flows
 exist for LMS keys, which keep the account stateful and hash-only with SHA-256, but their claim does not fit the
 mempool today:
@@ -123,9 +140,10 @@ await acct.send({ to, value: 10n ** 15n });   // four one-time keys per nonce; t
 ```
 
 `migrateEoa` and `migrateEoaLean` refuse a wallet whose opcode helper is not the compiled one (code hash; `migrateEoa`
-also checks the LMS claim verifier), and they need proof that the helper's opcode numbers work on that chain: an
-included send in the same journal, or
-`helperProven: true` if you proved it elsewhere (a wrong opcode would leave an account that can never approve again,
+also checks the LMS claim verifier), and they need proof that the helper's opcode numbers work on that chain as it is
+now: a send in the same journal whose receipt the node returns with every frame ok, from an account that uses the same
+helper (a journal entry alone may come from a chain that was reset since), or `helperProven: true` if you proved it
+elsewhere (a wrong opcode would leave an account that can never approve again,
 with ECDSA already off). The `wallet` address itself is trusted as given: use one you deployed or one a network record
 lists. The account stays locked until this journal's own migration is verified on chain.
 
@@ -167,7 +185,7 @@ one file with a path to its own copy.
 | `authorization` | The message a Sepolia `QRACAccount` checks (`QRAC.Authorization.v1`): execute, rotate, cancel |
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim |
-| `hegota` | `leanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
+| `hegota` | `leanAccount`, `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
 | `leanSphincs` | leanSPHINCS: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
 | `keccak` | Keccak-f[1600]: `keccak256` and `shake256` on bytes |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |
@@ -218,8 +236,8 @@ and leanSPHINCS) byte for byte against the Python reference, in every run. With 
 hegota-devnet-0 dev node (geth image `ethpandaops/geth:hegota-devnet-0` with `--dev`, chain id 1337 only), three more
 checks run against that real client: an LMS account (refused before a key is used, or by the node with `overLimit`),
 an LMS migration that passes the wallet and opcode-helper checks and stops before signing, and leanSPHINCS end to end:
-a send through the public mempool, a migration of a fresh EOA with ECDSA off, a send from it, and its old ECDSA key
-refused by the node.
+an account deployed by a funding key, a send through the public mempool, a migration of a fresh EOA with ECDSA off, a
+send from it, and its old ECDSA key refused by the node.
 
 ```
 .venv\Scripts\python tools/sdk_test_server.py 8097 --hegota http://127.0.0.1:8547
@@ -227,7 +245,8 @@ refused by the node.
 
 ## Next
 
-Rotations on hegota, leanSPHINCS key building in a Web Worker, a file store for Node agents, and the QRAC.me wallet
-itself running on the SDK.
+Rotations on hegota, a file store for Node agents, and the rest of the QRAC.me wallet running on the SDK (the
+hegota-devnet-0 page already does: the site serves a copy of `src/` in `apps/web/sdk/`, made by
+`tools/sync_site_sdk.py`, and builds leanSPHINCS keys in a Web Worker).
 
 MIT license. Part of [QRAC.me](https://github.com/ariutokintumi/QRAC).

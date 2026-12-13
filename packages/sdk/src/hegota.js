@@ -26,8 +26,8 @@
 // must have been included first (or the caller says so: helperProven), because a wrong opcode number in the helper
 // would leave an account that can never approve again, with ECDSA already off.
 
-import { Interface, Signature, formatEther, getAddress, getBytes, hexlify, isHexString, keccak256, recoverAddress, toBeHex,
-  zeroPadValue } from './eth.js';
+import { AbiCoder, Interface, Signature, concat, formatEther, getAddress, getBytes, getCreateAddress, hexlify, isHexString,
+  keccak256, recoverAddress, toBeHex, zeroPadValue } from './eth.js';
 import * as P from './frametx-proof.js';
 import * as lms from './lms.js';
 import * as LS from './leansphincs.js';
@@ -36,6 +36,7 @@ import { treeSecrets, LMS_TYPE, OTS_TYPE, CAPACITY } from './keys.js';
 import { accountId } from './journal.js';
 import { PROFILE } from './networks.js';
 import { asRpc, explain, verdict } from './rpc.js';
+import { PROOF_ACCOUNT_CREATION } from './hegota-bytecode.js';
 
 export const PRIORITY_FEE = 2_000_000_000n;
 export const EXPIRY_SECONDS = 600n;
@@ -187,6 +188,40 @@ function client(rpc, chainId) {
       return { timestamp: BigInt(b.timestamp), baseFee: BigInt(b.baseFeePerGas || 0) };
     },
   };
+}
+
+/**
+ * Proof that the opcode helper `frameOps` works on this chain, as the node shows it now: a send from this journal whose
+ * receipt the node returns with every frame ok, from an account whose helper is `frameOps`. A journal entry alone is
+ * not enough: the chain may have been reset since (a dev node that restarted, a devnet relaunched with the same id),
+ * and a helper with other opcode numbers would leave a migrated account that can never approve, with ECDSA off.
+ */
+async function helperProvenOnChain(C, j, chainId, frameOps) {
+  if (!j) return false;
+  const found = [];
+  for (const e of j.log || []) {
+    if (e.op === 'send' && !e.imported && String(e.chainId) === String(chainId) && e.status === 'included' && e.txHash) {
+      found.push({ hash: e.txHash, address: j.accounts?.[e.accountId]?.address });
+    }
+  }
+  for (const a of Object.values(j.lean || {})) {
+    if (String(a.chainId) !== String(chainId) || !a.address) continue;
+    for (const x of [...(a.pending || []), ...(a.history || [])]) {
+      if (!x.migration && x.status === 'included' && x.txHash) found.push({ hash: x.txHash, address: a.address });
+    }
+  }
+  for (const c of found.slice(-20)) {
+    if (!c.address) continue;
+    try {
+      const r = await C.R('eth_getTransactionReceipt', [c.hash]);
+      const st = r ? frameStatuses(r) : null;
+      if (!st || !st.length || !st.every((v) => v === 1)) continue;
+      if (getAddress(await C.call(c.address, 'frameOps')) === getAddress(frameOps)) return true;
+    } catch {
+      // no answer, or no code at that address now: not proof
+    }
+  }
+  return false;
 }
 
 async function seedTree(mnemonic, chainId, accountIndex, epoch, buildTree) {
@@ -563,11 +598,10 @@ export async function migrateEoa({ rpc, chainId, eoa, signDigest, wallet, mnemon
   if (Number(scheme) !== SCHEME.LOCKED || getAddress(implementation) !== wallet) throw new Error(`${wallet} is not a locked QRACDelegateWallet`);
   if (keccak256(await C.code(frameOps)) !== frameOpsRuntimeKeccak) throw new Error('the wallet\'s opcode helper is not the one this SDK knows: refusing to turn ECDSA off with it');
   if (keccak256(await C.code(verifier)) !== claimVerifierRuntimeKeccak) throw new Error('the wallet\'s claim verifier is not the one this SDK knows');
-  const proven = (await journal.read()).log.some((e) => e.op === 'send' && String(e.chainId) === String(chainId) && e.status === 'included'
-    && Array.isArray(e.frames) && e.frames.length && e.frames.every((x) => x === 1));
-  if (!proven && !helperProven) {
-    throw new Error('not sent, no key used: first include one LMS send from an account using the same opcode helper on this chain '
-      + '(it proves the helper\'s opcode numbers), or pass helperProven: true if you proved it elsewhere. Migrating turns ECDSA off for good.');
+  const proven = helperProven || await helperProvenOnChain(C, await journal.read(), chainId, frameOps);
+  if (!proven) {
+    throw new Error('not sent, no key used: first include one send from an account using the same opcode helper on this chain, as it '
+      + 'is now (it proves the helper\'s opcode numbers), or pass helperProven: true if you proved it elsewhere. Migrating turns ECDSA off for good.');
   }
 
   const [nonce, h, balance] = await Promise.all([C.nonce(eoa), C.head(), C.balance(eoa)]);
@@ -779,7 +813,15 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     const live = ((await J.read())?.pending || []).filter((p) => !p.migration && BigInt(p.nonce) === nonce && p.raw
       && (p.deadline == null || BigInt(p.deadline) > h.timestamp));
     if (live.length && !replace) {
-      const plan = Object.freeze({ resend: live[live.length - 1].txHash, at: Date.now() });
+      const last = live[live.length - 1];
+      // the signed bytes go out as they are: only when this call asks for the same transfer (entries from before this
+      // check carry no `to`)
+      if (to != null && last.to != null && (getAddress(String(to)) !== getAddress(last.to) || BigInt(value) !== BigInt(last.value)
+        || lower(data || '0x') !== lower(last.data || '0x'))) {
+        throw new Error(`nonce ${nonce} already has a signed transaction (${last.summary}), which is re-sent as it is: ask for the `
+          + 'same transfer, or replace it (replace: true)');
+      }
+      const plan = Object.freeze({ resend: last.txHash, summary: last.summary, at: Date.now() });
       plans.add(plan);
       return plan;
     }
@@ -810,7 +852,8 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     const tx = { ...tx0, maxFee: mf > floor ? mf : floor };
     if (balance < tx.maxFee + value) throw new Error(`the account holds ${formatEther(balance)} ETH; this needs ${formatEther(tx.maxFee + value)} (fee budget and value)`);
     if (!P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
-    const plan = Object.freeze({ nonce, deadline, tx, summary: `send ${formatEther(value)} ETH to ${target}`, at: Date.now() });
+    const plan = Object.freeze({ nonce, deadline, tx, summary: `send ${formatEther(value)} ETH to ${target}`, to: target,
+      value: value.toString(), data, at: Date.now() });
     plans.add(plan);
     return plan;
   }
@@ -840,7 +883,7 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       cur.signed += 1;
       cur.pending.push({ nonce: plan.nonce.toString(), raw, txHash: hash, status: 'signed', deadline: plan.deadline == null ? null : plan.deadline.toString(),
         maxFee: plan.tx.maxFee.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), summary: plan.summary,
-        createdAt: new Date().toISOString() });
+        to: plan.to, value: plan.value, data: plan.data, createdAt: new Date().toISOString() });
     });
     log(`nonce ${plan.nonce}, leanSPHINCS: ${hash}`);
     return deliver({ R: C.R, note: note(hash), raw, hash, log, pollMs, sleep });
@@ -851,6 +894,99 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
   }
 
   return { id, address, getKey, open, state, settle, prepare, signAndSend, send };
+}
+
+/** Sign a plain EIP-1559 transaction at the sender's latest nonce: a retry after a lost answer signs the same bytes
+ *  (deterministic ECDSA), which a node takes as "already known", instead of a second transaction at the next nonce. */
+async function plainTx(C, chainId, wallet, to, value, data) {
+  const from = getAddress(wallet.address);
+  const call = { from, value: q(value), data };
+  if (to) call.to = getAddress(to);
+  const est = BigInt(await C.R('eth_estimateGas', [call]).catch((e) => { throw new Error(`this transaction would fail: ${explain(e)}`); }));
+  const [nonce, h] = await Promise.all([C.nonce(from), C.head()]);
+  const raw = await wallet.signTransaction({ type: 2, chainId: BigInt(chainId), nonce: Number(nonce), to: to ? getAddress(to) : null,
+    value: BigInt(value), data, gasLimit: est * 12n / 10n + 30_000n, maxFeePerGas: 2n * h.baseFee + PRIORITY_FEE, maxPriorityFeePerGas: PRIORITY_FEE });
+  return { from, nonce, raw, hash: keccak256(raw) };
+}
+
+async function sendAndWait(C, { raw, hash }, pollMs, tries) {
+  try {
+    await C.R('eth_sendRawTransaction', [raw]);
+  } catch (e) {
+    // a node's refusal stops here; "already known", or no answer at all, goes on to look for the receipt
+    if (verdict(e) && !/already ?known|already imported|known transaction/i.test(verdict(e))) throw new Error(`refused by the node: ${explain(e)}`);
+  }
+  for (let i = 0; i < tries; i++) {
+    const r = await C.R('eth_getTransactionReceipt', [hash]).catch(() => null);
+    if (r) {
+      if (r.status !== '0x1') throw new Error(`transaction ${hash} reverted`);
+      return r;
+    }
+    await new Promise((ok) => setTimeout(ok, pollMs));
+  }
+  throw new Error(`transaction ${hash} is not included yet`);
+}
+
+/**
+ * A plain EIP-1559 transaction (a transfer, or a contract creation when `to` is null) from an ECDSA key the caller
+ * holds: on a devnet, the funding key that pays for deployments and funding, which gets no rights over a QRAC account.
+ * `wallet` signs transactions (an ethers Wallet). Waits for the receipt; throws if it reverted.
+ */
+export async function sendPlain({ rpc, chainId, wallet, to = null, value = 0n, data = '0x', pollMs = 3000, tries = 80 }) {
+  if (!rpc || chainId == null || !wallet?.address || typeof wallet.signTransaction !== 'function') throw new Error('rpc, chainId and wallet are required');
+  const C = client(rpc, chainId);
+  await C.checkChain();
+  return sendAndWait(C, await plainTx(C, chainId, wallet, to, value, data), pollMs, tries);
+}
+
+/**
+ * Deploy a QRACProofAccount holding this seed's leanSPHINCS key of (chainId, accountIndex), paid by `wallet` (see
+ * sendPlain), with the network's claim verifier and opcode helper. Both must be the compiled ones (code hashes), the key
+ * must sign and verify here first, and the new account must read scheme 2 and this key. If anything fails after the
+ * deployment is sent, the error names its transaction and the account's address. Fund it afterwards (sendPlain), then
+ * leanAccount({ address }) sends.
+ */
+export async function deployLeanAccount({ rpc, chainId, wallet, verifier, frameOps, mnemonic, accountIndex = 0, leanKey = null, pollMs = 3000,
+  frameOpsRuntimeKeccak = FRAME_OPS_RUNTIME_KECCAK, claimVerifierRuntimeKeccak = CLAIM_VERIFIER_RUNTIME_KECCAK, creationCode = PROOF_ACCOUNT_CREATION }) {
+  if (!rpc || chainId == null || !wallet?.address || typeof wallet.signTransaction !== 'function' || !verifier || !frameOps || (!mnemonic && !leanKey)) {
+    throw new Error('rpc, chainId, wallet, verifier, frameOps and mnemonic (or leanKey) are required');
+  }
+  const C = client(rpc, chainId);
+  await C.checkChain();
+  verifier = getAddress(verifier);
+  frameOps = getAddress(frameOps);
+  if (keccak256(await C.code(frameOps)) !== frameOpsRuntimeKeccak) throw new Error('the opcode helper is not the one this SDK knows');
+  if (keccak256(await C.code(verifier)) !== claimVerifierRuntimeKeccak) throw new Error('the claim verifier is not the one this SDK knows');
+  const k = await checkLeanKey(leanKey ?? await leanKeyFromMnemonic(mnemonic, chainId, accountIndex, 0), { mnemonic, chainId, accountIndex });
+  // a key object from elsewhere (a worker, storage) must sign for its own public key before an account holds it
+  const probe = getBytes(keccak256(new TextEncoder().encode('QRAC leanSPHINCS key check (local only, never sent)')));
+  if (!LS.verify(k.publicKey, new Uint8Array([...probe, 0, 0, 0, 0]), LS.signClaimMessage(k, probe))) throw new Error('this leanSPHINCS key object does not sign for its public key');
+  const claim = hexlify(LS.claimKey(k.publicKey));
+  const data = concat([creationCode, AbiCoder.defaultAbiCoder().encode(['address', 'address', 'bytes'], [verifier, frameOps, claim])]);
+  const t = await plainTx(C, chainId, wallet, null, 0n, data);
+  const predicted = getCreateAddress({ from: t.from, nonce: t.nonce });
+  const where = `the deployment is ${t.hash}; once included, the account is at ${predicted}`;
+  let r;
+  try {
+    r = await sendAndWait(C, t, pollMs, 80);
+  } catch (e) {
+    throw new Error(`${e.message} (${where})`);
+  }
+  const address = getAddress(r.contractAddress || predicted);
+  let read = null;
+  for (let i = 0; i < 5 && !read; i++) { // a node behind the relay may not have the block yet
+    try {
+      read = await Promise.all([C.call(address, 'scheme'), C.call(address, 'leanPublicKey'), C.call(address, 'frameOps'), C.call(address, 'lmsClaimVerifier')]);
+    } catch {
+      await new Promise((ok) => setTimeout(ok, pollMs));
+    }
+  }
+  if (!read) throw new Error(`the new account does not answer yet (${where}): check it before using it`);
+  const [scheme, stored, ops, ver] = read;
+  if (Number(scheme) !== SCHEME.LEANSPHINCS || lower(stored) !== lower(claim) || getAddress(ops) !== frameOps || getAddress(ver) !== verifier) {
+    throw new Error(`the account at ${address} does not hold this key with this helper and verifier: do not use it`);
+  }
+  return { address, txHash: t.hash, publicKey: hexlify(k.publicKey), claimKey: claim, gasUsed: BigInt(r.gasUsed) };
 }
 
 /**
@@ -922,11 +1058,8 @@ export async function migrateEoaLean({ rpc, chainId, eoa, signDigest, wallet, mn
   if (keccak256(await C.code(frameOps)) !== frameOpsRuntimeKeccak) throw new Error('the wallet\'s opcode helper is not the one this SDK knows: refusing to turn ECDSA off with it');
   // not used by leanSPHINCS, but a later rotateLms trusts it
   if (keccak256(await C.code(lmsVerifier)) !== claimVerifierRuntimeKeccak) throw new Error('the wallet\'s claim verifier is not the one this SDK knows');
-  const j = journal ? await journal.read() : null;
-  const proven = !!j && (j.log.some((e) => e.op === 'send' && String(e.chainId) === String(chainId) && e.status === 'included' && Array.isArray(e.frames) && e.frames.length && e.frames.every((x) => x === 1))
-    || Object.values(j.lean || {}).some((a) => String(a.chainId) === String(chainId) && [...(a.pending || []), ...(a.history || [])]
-      .some((x) => !x.migration && x.status === 'included' && Array.isArray(x.frames) && x.frames.length && x.frames.every((v) => v === 1))));
-  if (!proven && !helperProven) {
+  const proven = helperProven || await helperProvenOnChain(C, journal ? await journal.read() : null, chainId, frameOps);
+  if (!proven) {
     throw new Error('not sent: first include one send from an account using the same opcode helper on this chain (it proves the helper\'s '
       + 'opcode numbers), or pass helperProven: true if you proved it elsewhere. Migrating turns ECDSA off for good.');
   }

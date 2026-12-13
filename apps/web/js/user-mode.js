@@ -66,6 +66,7 @@ function shell() {
         <div class="ua-net">
           <a href="${UP}index.html" class="${PAGE === 'sepolia' ? 'on' : ''}">Sepolia</a>
           <a href="${UP}daisugi/" class="${PAGE === 'daisugi' ? 'on' : ''}">PQ devnet</a>
+          <a href="${UP}hegota/">hegota</a>
           <a href="${UP}legacy/" class="${PAGE === 'frame' ? 'on' : ''}">Legacy</a>
         </div>
       </div>

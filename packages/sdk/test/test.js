@@ -625,7 +625,7 @@ async function hegotaLiveChecks() {
   const mig = await tryMsg(() => migrate({ helperProven: true }));
   const wrongKey = await tryMsg(() => migrate({ helperProven: true, overLimit: true, signDigest: new SigningKey(hx(randomBytes(32))) }));
   const j1 = await journal.read();
-  let m = /LMS send/.test(notProven) && /MAX_VERIFY_GAS/.test(mig) && /ECDSA key/.test(wrongKey);
+  let m = /first include one send/.test(notProven) && /MAX_VERIFY_GAS/.test(mig) && /ECDSA key/.test(wrongKey);
   m &&= !j1.log.some((e) => e.leaf === HG.POSSESSION_KEY) && j1.accounts['1337:1'].lockKind === 'migrating';
   m &&= (await rpc('eth_getCode', [eoa, 'latest'])) === '0x';
   report('hegota (local geth): EIP-7851 migration checks the wallet, helper and verifier, needs a proven helper, stops over the limit, a wrong ECDSA key costs no LMS key', m,
@@ -638,16 +638,23 @@ async function hegotaLiveChecks() {
   const lk3 = await HG.leanKeyFromMnemonic(words, chainId, 3, 0);
   const eoa2Key = new SigningKey(hx(randomBytes(32)));
   const eoa2 = computeAddress(eoa2Key.publicKey);
+  // the dev node funds eoa2 only; eoa2 then deploys and funds the leanSPHINCS account itself (deployLeanAccount, sendPlain)
   const res2 = await fetch('/api/hegota/setup', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ leanPublicKey: hx(lk2.publicKey), eoa: eoa2 }) });
+    body: JSON.stringify({ eoa: eoa2 }) });
   const env2 = await res2.json();
   if (!res2.ok) throw new Error(`setup: ${env2.error}`);
-  const LA = HG.leanAccount({ rpc, chainId, address: env2.account, leanKey: lk2, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
-  e2eGuard = await throws(() => HG.leanAccount({ rpc, chainId, address: env2.account, leanKey: lk3, mnemonic: words, accountIndex: 2, journal }).open());
+  const funder = new Wallet(eoa2Key.privateKey);
+  e2eGuard = await throws(() => HG.deployLeanAccount({ rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
+    leanKey: lk3, mnemonic: words, accountIndex: 2, pollMs: 1000 })); // a key the words do not give for that number
+  const dep = await HG.deployLeanAccount({ rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
+    mnemonic: words, accountIndex: 2, pollMs: 1000 });
+  await HG.sendPlain({ rpc, chainId, wallet: funder, to: dep.address, value: 10n ** 17n, pollMs: 1000 });
+  const LA = HG.leanAccount({ rpc, chainId, address: dep.address, leanKey: lk2, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  e2eGuard &&= await throws(() => HG.leanAccount({ rpc, chainId, address: dep.address, leanKey: lk3, mnemonic: words, accountIndex: 2, journal }).open());
   await LA.open();
   const to2 = getAddress(hx(randomBytes(20)));
   const sentA = await LA.send({ to: to2, value: 12345n });
-  let e2e = e2eGuard && sentA.ok === true && BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12345n;
+  let e2e = e2eGuard && dep.publicKey === hx(lk2.publicKey) && sentA.ok === true && BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12345n;
   const migL = await HG.migrateEoaLean({ rpc, chainId, eoa: eoa2, signDigest: eoa2Key, wallet: env2.wallet, leanKey: lk3, mnemonic: words, accountIndex: 3, journal, pollMs: 1000 });
   e2e &&= migL.ok === true && migL.ecdsaOff && migL.scheme === 2 && migL.keyMatches;
   e2e &&= (await rpc('eth_getCode', [eoa2, 'latest'])).toLowerCase() === ('0xef0101' + env2.wallet.slice(2)).toLowerCase();
@@ -661,8 +668,8 @@ async function hegotaLiveChecks() {
   let ecdsaRefused = '';
   try { await rpc('eth_sendRawTransaction', [legacy]); } catch (e) { ecdsaRefused = e.message; }
   e2e &&= !!ecdsaRefused;
-  report('hegota (local geth): leanSPHINCS end to end: a send through the public mempool, an EOA migration with ECDSA off, a send from it', e2e,
-    `send ${Number(sentA.receipt.gasUsed ?? 0).toLocaleString()} gas, migration ${Number(migL.receipt?.gasUsed ?? 0).toLocaleString()}; old key: ${ecdsaRefused.slice(0, 40)}`);
+  report('hegota (local geth): leanSPHINCS end to end: an account deployed by a funding key, a send through the public mempool, an EOA migration with ECDSA off, a send from it', e2e,
+    `deploy ${Number(dep.gasUsed).toLocaleString()} gas, send ${Number(sentA.receipt.gasUsed ?? 0).toLocaleString()}, migration ${Number(migL.receipt?.gasUsed ?? 0).toLocaleString()}; old key: ${ecdsaRefused.slice(0, 40)}`);
 }
 
 (async () => {

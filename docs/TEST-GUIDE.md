@@ -74,7 +74,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 210 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 213 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -102,18 +102,35 @@ lock an address that received funds nobody asked for.
 
 To run the hegota-devnet-0 flows against a real client (three more checks), start a local dev node and the server with
 `--hegota` (chain id 1337 only; the server deploys what is missing with the throwaway key of
-`.devnet/hegota/local-geth.json`, funded from the node's dev account):
+`.devnet/hegota/local-geth.json`, funded from the node's dev account). The node listens on 127.0.0.1 only and keeps
+geth's default host check (no `--http.vhosts '*'`): its dev account is unlocked, and a web page must not reach it.
 
 ```bash
-docker run -d --name qrac-hegota-geth -p 127.0.0.1:8547:8545 ethpandaops/geth:hegota-devnet-0 --dev --dev.period 1 --dev.gaslimit 60000000 --http --http.addr 0.0.0.0 --http.api eth,net,web3,debug,txpool --http.vhosts '*'
+docker run -d --name qrac-hegota-geth -p 127.0.0.1:8547:8545 ethpandaops/geth:hegota-devnet-0 --dev --dev.period 1 --dev.gaslimit 60000000 --http --http.addr 0.0.0.0 --http.api eth,net,web3
 .venv\Scripts\python tools/sdk_test_server.py 8097 --hegota http://127.0.0.1:8547
 ```
 
 Open `http://127.0.0.1:8097/packages/sdk/test/`. The checks deploy an LMS account with the test seed's key: a send is
 refused before any key is used (it is over EIP-8141's public mempool limit), or by the node when forced; an LMS EIP-7851
 migration passes the wallet and opcode-helper checks, then stops before signing; and with leanSPHINCS everything lands:
-an account deployed with a leanSPHINCS key sends through the public mempool, a fresh EOA migrates (ECDSA off for good)
-and sends with leanSPHINCS, and the node refuses its old ECDSA key.
+a funding key deploys an account with a leanSPHINCS key (`deployLeanAccount`), which sends through the public mempool, a
+fresh EOA migrates (ECDSA off for good) and sends with leanSPHINCS, and the node refuses its old ECDSA key.
+
+The site's hegota-devnet-0 page runs against the same node with its own local server, which serves the site, relays to
+the node, lists the node's contracts as a `frame-proof` network and adds a dev faucet:
+
+```bash
+.venv\Scripts\python tools/hegota_site.py 8098 --node http://127.0.0.1:8547
+```
+
+Open `http://127.0.0.1:8098/hegota/`. Expected: the network shows as live with its opcode helper, claim verifier and
+delegate wallet. With a seed in this browser: create the funding key and get 1 dev ETH; deploy account 0 (the key builds
+in a few seconds, the account reads scheme leanSPHINCS and is funded); review and send (frames PROOF, VERIFY, VERIFY,
+SENDER; validation 71,300 gas; all frames ok); in section 4, create the throwaway address, fund it, migrate it (its state
+becomes "delegates to ... ECDSA off") and try its old key (the node refuses it); then send from the migrated address.
+On qrac.me, before the network is live, the page says it is not live yet and its buttons stay off. After the dev node
+restarts (its chain starts empty), the page marks the contracts and the account "no code" and offers to forget the
+account's record; a migration is refused until a send is included on the new chain, since the old receipts are gone.
 
 The command line does the same against that node. `init` prints a throwaway EOA: fund it from the node's dev account
 (for example with `eth_sendTransaction` from `eth_accounts[0]`), then:

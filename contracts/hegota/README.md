@@ -61,8 +61,11 @@ claim key (32 bytes: keccak256 of the 36-byte public key). With leanSPHINCS the 
 claim and frame 4 `initialize(claimKey)`. The scheme is stateless: no one-time key window, `validate`'s `q` is ignored.
 Tested end to end on a local geth hegota-devnet-0 dev node (12 Dec 2026): a send from an account deployed with a
 leanSPHINCS key, an EIP-7851 migration of a fresh EOA, a send from it, and its old ECDSA key refused ("sender not an
-eoa"). The SDK has the flows (`packages/sdk`: `leanAccount`, `migrateEoaLean`) and the scheme (`leansphincs.js`; Python
-reference `tools/qrac/leansphincs.py`).
+eoa"). The SDK has the flows (`packages/sdk`: `deployLeanAccount`, `leanAccount`, `migrateEoaLean`) and the scheme
+(`leansphincs.js`; Python reference `tools/qrac/leansphincs.py`). The site's page `/hegota/` runs them in the browser:
+a throwaway funding key deploys and funds the account (about 8.5 million gas for the deployment on the local node), the
+account sends, and a throwaway address moves to the wallet with EIP-7851; it starts working when the network is live
+and its contracts are listed in `apps/web/deployments.json` (profile `frame-proof`).
 
 The command line has the same path. `tools/hegota.py deploy-lean` deploys a `QRACProofAccount` with a new leanSPHINCS
 key (and the opcode helper and claim verifier, if the chain has none) and funds it; its state is

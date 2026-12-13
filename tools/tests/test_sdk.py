@@ -105,6 +105,37 @@ class SdkTest(unittest.TestCase):
                             ("INITIALIZE_GAS", "200_000n"), ("POSSESSION_KEY", "1023")):
             self.assertIn(f"export const {name} = {value};", module, name)
 
+    def test_proof_account_creation_code_is_current(self):
+        """deployLeanAccount sends the compiled QRACProofAccount: the generated module must match the compiler."""
+        import sys
+        sys.path.insert(0, os.path.dirname(HERE))
+        import gen_sdk_vectors
+        self.assertEqual(read(SDK, "src", "hegota-bytecode.js").replace("\r\n", "\n"), gen_sdk_vectors.bytecode_module())
+
+    def test_site_serves_the_sdk(self):
+        """apps/web/sdk is the SDK as it is (eth.js aside, which loads the site's pinned ethers build)."""
+        import sys
+        sys.path.insert(0, os.path.dirname(HERE))
+        import sync_site_sdk
+        self.assertEqual(sync_site_sdk.differences(), [])
+        self.assertIn("export * from '../vendor/ethers-", read(WEB, "sdk", "eth.js"))
+
+    def test_local_hegota_relay_passes_only_the_pages_methods(self):
+        """tools/hegota_site.py relays to a node whose dev account is unlocked: only reads and raw sends get through."""
+        import sys
+        sys.path.insert(0, os.path.dirname(HERE))
+        from hegota_site import relayable
+
+        def req(*methods):
+            calls = [{"jsonrpc": "2.0", "id": n, "method": m, "params": []} for n, m in enumerate(methods)]
+            return json.dumps(calls[0] if len(calls) == 1 else calls).encode()
+
+        for ok in (req("eth_chainId"), req("eth_sendRawTransaction"), req("eth_call", "eth_getCode")):
+            self.assertTrue(relayable(ok))
+        for bad in (req("eth_sendTransaction"), req("eth_accounts"), req("debug_traceTransaction"), req("personal_unlockAccount"),
+                    req("eth_chainId", "eth_sign"), b"[]", b"not json", b'{"method": 1}', b'"eth_chainId"'):
+            self.assertFalse(relayable(bad), bad)
+
     def test_package_entry_points_exist_and_version(self):
         pkg = json.loads(read(SDK, "package.json"))
         self.assertEqual(pkg["name"], "@qrac/sdk")

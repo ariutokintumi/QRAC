@@ -11,8 +11,9 @@ sponsor of tools/daisugi_sponsor.py (the throwaway devnet key in .devnet/daisugi
 test account, 16-bit proof of work, its own registry). Test network only; listens on 127.0.0.1 only.
 
 With --hegota URL (a local hegota-devnet-0 dev node, chain id 1337 only) it relays POST /rpc/hegota to it and answers
-POST /api/hegota/setup {publicKey | leanPublicKey, eoa}: deploys a QRACProofAccount with that key (LMS, or leanSPHINCS) (helper and verifier from
-.devnet/hegota/local-geth.json, written by tools/hegota.py) and funds it and the EOA with 1 dev ETH each.
+POST /api/hegota/setup {eoa, publicKey | leanPublicKey (optional)}: funds the EOA with 1 dev ETH and, given a key,
+deploys a QRACProofAccount with it (LMS, or leanSPHINCS) and funds that too (helper, verifier and wallet from
+.devnet/hegota/local-geth.json, deployed here when the node lacks them).
 """
 
 import argparse
@@ -79,10 +80,12 @@ def daisugi_handler(port: int):
     return ds.make_handler(ds.Sponsor(a), ROOT, trust_proxy=False, upstream=a.rpc, origins=origins)
 
 
-def hegota_handler(base, url: str, port: int):
+def local_hegota(url: str):
+    """tools/hegota.py pointed at a local hegota-devnet-0 dev node (chain id 1337 only), with the opcode helper, the
+    claim verifier and the delegate wallet deployed (by the throwaway key of .devnet/hegota/local-geth.json, funded from
+    the node's dev account) if the node lacks them. Returns (the hegota module, that state)."""
     sys.path.insert(0, HERE)
-    import hegota as hg  # noqa: PLC0415 - only with --hegota
-    from eth_utils import keccak  # noqa: PLC0415
+    import hegota as hg  # noqa: PLC0415 - only for a local hegota node
 
     host = urllib.parse.urlsplit(url).hostname
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -90,9 +93,11 @@ def hegota_handler(base, url: str, port: int):
     hg.RPC = url
     if hg.chain_id() != 1337:
         sys.exit("--hegota is for a local dev node (chain id 1337) only")
-    state = hg.load(hg.state_path("local-geth"))
-    account_bin = hg.compile_contracts("hegota/QRACProofAccountCore.sol", "hegota/QRACFrameOpsClient.sol",
-                                       "hegota/QRACProofAccount.sol")["QRACProofAccount"]["bin"]
+    path = hg.state_path("local-geth")
+    if not os.path.exists(path):  # first run: a throwaway key for this machine's dev chain
+        acct = hg.Account.create()
+        hg.save({"_path": path, "eoa_key": acct.key.hex(), "eoa": acct.address, "chain_id": 1337, "journal": []})
+    state = hg.load(path)
 
     # a geth --dev chain without a data directory starts empty after every restart: fund the throwaway key from the
     # node's dev account and deploy whatever is missing (the opcode helper, the claim verifier, the delegate wallet)
@@ -118,31 +123,42 @@ def hegota_handler(base, url: str, port: int):
             state["wallet"] = hg.to_checksum_address(r["contractAddress"])
         print(f"hegota local node: deployed helper {state['frame_ops']}, verifier {state['verifier']}, wallet {state['wallet']}",
               flush=True)
+    return hg, state
+
+
+def hegota_handler(base, url: str, port: int):
+    from eth_utils import keccak  # noqa: PLC0415
+
+    hg, state = local_hegota(url)
+    account_bin = hg.account_bin()
     lock = threading.Lock()
     origins = {f"http://{h}:{port}" for h in ("127.0.0.1", "localhost")}
     hosts = {f"{h}:{port}" for h in ("127.0.0.1", "localhost")}
 
     def setup(body: dict) -> dict:
         eoa = str(body.get("eoa", ""))
+        pk = None
         if body.get("leanPublicKey"):  # a 36-byte leanSPHINCS public key: the account stores its claim key, computed here
             lean_pk = bytes.fromhex(str(body["leanPublicKey"])[2:])
             if len(lean_pk) != 36:
                 raise ValueError("a leanSPHINCS public key is 36 bytes")
             pk = keccak(lean_pk)
-        else:
-            pk = bytes.fromhex(str(body.get("publicKey", ""))[2:])
+        elif body.get("publicKey"):
+            pk = bytes.fromhex(str(body["publicKey"])[2:])
             if len(pk) != 56 or pk[:8] != bytes.fromhex("0000000600000003"):
-                raise ValueError("publicKey (LMS H10/W4) or leanPublicKey (leanSPHINCS, 36 bytes) is required")
+                raise ValueError("publicKey must be an LMS H10/W4 key (or leanPublicKey, 36 bytes)")
         if not re.fullmatch(r"0x[0-9a-fA-F]{40}", eoa):
             raise ValueError("eoa is required")
+        account = None
         with lock, hg.state_lock(state["_path"]):  # tools/hegota.py signs with the same key: one at a time
             if hg.balance(state["eoa"]) < 10**19:
                 dev = hg.rpc("eth_accounts")[0]
                 hg.wait_receipt(hg.rpc("eth_sendTransaction", [{"from": dev, "to": state["eoa"], "value": hex(10**21)}]))
-            init = bytes.fromhex(account_bin) + hg.encode(["address", "address", "bytes"], [state["verifier"], state["frame_ops"], pk])
-            _, r = hg.send_plain(state, None, init)
-            account = hg.to_checksum_address(r["contractAddress"])
-            hg.send_plain(state, account, value=10**18)
+            if pk is not None:
+                init = bytes.fromhex(account_bin) + hg.encode(["address", "address", "bytes"], [state["verifier"], state["frame_ops"], pk])
+                _, r = hg.send_plain(state, None, init)
+                account = hg.to_checksum_address(r["contractAddress"])
+                hg.send_plain(state, account, value=10**18)
             hg.send_plain(state, eoa, value=10**18)
         return {"account": account, "wallet": state["wallet"], "verifier": state["verifier"], "frameOps": state["frame_ops"],
                 "chainId": 1337}

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <title>QRAC.me · hegota-devnet-0 (leanSPHINCS)</title>
+  <link rel="icon" type="image/png" href="../assets/brand/favicon-32.png">
+  <link rel="stylesheet" href="../css/styles.css">
+  <link rel="stylesheet" href="../css/user.css">
+</head>
+<body data-page="hegota">
+<main class="wrap">
+  <header class="top">
+    <div class="brand"><img src="../assets/brand/logo-192.png" alt=""><b>QRAC.me</b><span class="muted">Post-quantum authorization for Ethereum accounts</span></div>
+    <div class="row">
+      <span id="netPill" class="pill">hegota-devnet-0: checking…</span>
+      <a class="small" href="../test.html" target="_blank">Self-test</a>
+    </div>
+  </header>
+
+  <nav class="modes">
+    <a href="../index.html">Current Ethereum · Sepolia</a>
+    <a href="../daisugi/">Post-quantum devnet · Daisugi (live)</a>
+    <a href="./" class="active">Post-quantum devnet · hegota-devnet-0 (leanSPHINCS)</a>
+    <a href="../legacy/">Legacy · EIP-8141 devnet (Nov 2026, offline)</a>
+  </nav>
+
+  <div class="banner"><b>hegota-devnet-0</b>, the Ethereum Foundation's devnet for the Hegotá upgrade: EIP-8141 frame
+    transactions with proof frames and EIP-7851. Your account signs with leanSPHINCS, a hash-based signature the protocol
+    itself checks, so its transactions fit the public mempool. No wallet extension and no ECDSA key control it. Your 24
+    words and keys stay in this browser, and signing happens here. Reads and transactions go through this site's relay to
+    the devnet RPC. Test network only, not audited.</div>
+
+  <section class="panel">
+    <h2>Network</h2>
+    <dl class="kv" id="hNet"><dt>Relay</dt><dd class="muted">checking…</dd></dl>
+    <p class="small muted hidden" id="hNotLive">This page starts working when hegota-devnet-0 is live and this site lists
+      its contracts. Until then nothing here can send.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Seed</h2>
+    <dl class="kv" id="hSeed"></dl>
+    <div class="row">
+      <button id="btnHNewSeed" class="secondary">Create new seed (downloads a seed file)</button>
+      <button id="btnHSeedDownload" class="secondary">Download seed file</button>
+      <label class="m0"><input type="file" id="hSeedFile" accept=".json,.txt" class="hidden"><span class="pill clickable">Import seed file…</span></label>
+    </div>
+    <p class="small muted">The same 24 words as the other pages of this site. Each account number gives its own
+      leanSPHINCS key on this network.</p>
+  </section>
+
+  <section class="panel">
+    <h2>1 · Funding key (devnet ETH for setup)</h2>
+    <dl class="kv" id="hFunder"></dl>
+    <div class="row">
+      <button id="btnHFunder" class="secondary">Create funding key</button>
+      <button id="btnHDevFund" class="secondary hidden">Get 1 dev ETH (local node)</button>
+      <a id="hFaucet" class="pill clickable hidden" href="#" target="_blank" rel="noopener">Devnet faucet</a>
+      <button id="btnHCopyFunder" class="secondary">Copy address</button>
+      <button id="btnHRefresh" class="secondary">Refresh</button>
+    </div>
+    <p class="small muted">A throwaway ECDSA key kept in this browser. It pays to deploy your account and to fund it,
+      and nothing else: it has no rights over your accounts. Fund it from the devnet faucet.</p>
+  </section>
+
+  <section class="panel">
+    <h2>2 · Your leanSPHINCS account</h2>
+    <div class="grid">
+      <div><label for="hIndex">Account number</label><input id="hIndex" type="number" min="0" value="0"></div>
+      <div><label for="hDeployAmount">Fund it with (ETH)</label><input id="hDeployAmount" value="0.1"></div>
+      <div><label for="hExisting">Or use an existing account (address)</label><input id="hExisting" placeholder="0x…"></div>
+    </div>
+    <div class="row">
+      <button id="btnHKey">Build the key</button>
+      <button id="btnHDeploy" class="secondary">Deploy the account (funding key pays)</button>
+      <button id="btnHUse" class="secondary">Use this address</button>
+      <button id="btnHFund" class="secondary">Fund it from the funding key</button>
+      <button id="btnHForget" class="secondary hidden">Forget this record</button>
+    </div>
+    <div class="progress hidden" id="hProgress"><div></div></div>
+    <dl class="kv" id="hAcct"></dl>
+    <p class="small muted">Building the key takes a few seconds. The account is a QRACProofAccount that stores
+      keccak256 of your leanSPHINCS public key; it approves a transaction only when the protocol has checked your
+      signature over it.</p>
+  </section>
+
+  <section class="panel">
+    <h2>3 · Send a post-quantum frame transaction</h2>
+    <div class="grid">
+      <div><label for="hFrom">From</label><select id="hFrom"></select></div>
+      <div><label for="hTo">Recipient</label><input id="hTo" value="0x8943545177806ED17B9F23F0a21ee5948eCaa776"></div>
+      <div><label for="hAmount">Amount (ETH)</label><input id="hAmount" value="0.000001"></div>
+    </div>
+    <div class="row">
+      <button id="btnHReview">Review</button>
+      <label class="m0 small"><input type="checkbox" id="hReplace"> replace a pending transaction (fees 10% higher)</label>
+    </div>
+    <div id="hReview"></div>
+    <div class="row hidden" id="hSendRow"><button id="btnHSend">Sign with leanSPHINCS and send</button></div>
+    <div id="hResult"></div>
+  </section>
+
+  <section class="panel">
+    <h2>4 · Move an existing address to post-quantum keys (EIP-7851)</h2>
+    <p class="small muted">One transaction signed once by the address's ECDSA key delegates it to QRAC's wallet with
+      your leanSPHINCS key and turns ECDSA off for good: the address and its funds stay, and from then on only the
+      post-quantum key controls it. Browser wallets cannot sign this transaction yet, so this demo moves a throwaway
+      address made here. It needs one send from this browser included on this network first (it proves the account
+      code reads the frame parameters right before anything turns ECDSA off).</p>
+    <div class="grid">
+      <div><label for="hMigIndex">Account number for it</label><input id="hMigIndex" type="number" min="0" value="1"></div>
+      <div><label for="hMigAmount">Fund it with (ETH)</label><input id="hMigAmount" value="0.05"></div>
+    </div>
+    <div class="row">
+      <button id="btnHMigEoa" class="secondary">Create the throwaway address</button>
+      <button id="btnHMigFund" class="secondary">Fund it from the funding key</button>
+      <button id="btnHMigrate" class="danger">Migrate it (ECDSA off for good)</button>
+      <button id="btnHOldKey" class="secondary">Try its old ECDSA key</button>
+    </div>
+    <dl class="kv" id="hMig"></dl>
+  </section>
+
+  <section class="panel">
+    <h2>Activity (this browser, leanSPHINCS)</h2>
+    <div class="row"><button id="btnHSettle" class="secondary">Check pending transactions</button></div>
+    <div class="table-wrap"><table id="hActivity"></table></div>
+    <p class="small muted">leanSPHINCS keeps no one-time keys, so another device with the same 24 words can sign
+      too. This browser keeps the bytes it signed, to send them again for the same nonce, and counts its signatures
+      against the key's limit of 340,000.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+  <footer class="site-foot">QRAC.me · Open source (MIT) · <a href="https://github.com/ariutokintumi/QRAC" target="_blank" rel="noopener">GitHub</a> · Built by <a href="https://x.com/ariutokintumi" target="_blank" rel="noopener">Germán Abal (@ariutokintumi)</a> · Born at <a href="https://ethglobal.com/showcase/qrac-me-byztf" target="_blank" rel="noopener">ETHGlobal Mumbai 2026</a></footer>
+</main>
+<script type="module" src="../js/hegota-app.js"></script>
+</body>
+</html>

@@ -7,13 +7,14 @@ Key facts:
 - A 24-word BIP-39 seed derives LMS key trees (H10/W4: 1,024 one-time keys, 2,508-byte signatures). The tree root is the account's public key.
 - The account verifies every action on-chain with a shared LMS verifier (172k to 220k gas). No ECDSA key, deployer or admin can move its funds.
 - One-time keys are never reused: a local journal reserves each key before signing and never releases it, and the account refuses a key it has seen. No page signs more than 64 keys past the last one the chain shows as used, so a browser without the latest journal restores the account from the chain: it skips those keys and signs a restoring action whose bytes depend only on the chain state.
-- On Sepolia any wallet (Brave, MetaMask) relays the signed action and pays gas. On EIP-8141 networks the account validates its own frame transaction and pays its own gas; this works today on the Daisugi devnet (EIP-8141 with EIP-8250), where a new account even creates itself with its first transaction, and a version for hegota-devnet-0 is ready for its launch.
+- On Sepolia any wallet (Brave, MetaMask) relays the signed action and pays gas. On EIP-8141 networks the account validates its own frame transaction and pays its own gas; this works today on the Daisugi devnet (EIP-8141 with EIP-8250), where a new account even creates itself with its first transaction. For hegota-devnet-0 (EIP-8141 with proof frames, EIP-7851) the account signs with leanSPHINCS, which the protocol checks itself, so its transactions fit the public mempool, and an existing address can move to that key for good; the page is ready and starts working when the network is live.
 - The wallet runs in the browser: the seed, key trees and the journal never leave it, and signing happens there. Static pages, no custody, no third-party code at runtime, strict Content-Security-Policy. The Daisugi page reaches the devnet through a same-origin relay, and a sponsor sends 0.1 devnet ETH to each new account (an ordinary transfer that gives it no rights over the account).
 
 ## Site
 
 - [Wallet](https://qrac.me/): User mode (simple wallet) and Dev mode (every step), Sepolia
 - [Daisugi devnet page](https://qrac.me/daisugi/): post-quantum frame transactions; the account checks its own signature, pays its own gas and creates itself
+- [hegota-devnet-0 page](https://qrac.me/hegota/): leanSPHINCS accounts on frame transactions with proof frames, and the EIP-7851 move of an existing address (works once the network is live)
 - [Browser self-test](https://qrac.me/test.html): checks SHA-256, LMS, BIP-39, key derivation and encodings against the Python references
 - [Legacy EIP-8141 devnet page](https://qrac.me/legacy/): the November 2026 frame-transaction version (network offline)
 

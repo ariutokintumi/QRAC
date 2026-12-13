@@ -25,9 +25,11 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `apps/web/vendor/` | Pinned third-party code (ethers 6.13.4) with hashes |
 | `packages/sdk/` | `@qrac/sdk` 0.1.0: the wallet's core as a library (LMS, BIP-39, derivation, keys, journal with pluggable storage, encrypted seed files, authorization encoding, the Sepolia account flows in `relay.js`, the Daisugi account flows in `daisugi.js`, the hegota-devnet-0 flows and EIP-7851 migration in `hegota.js` (LMS and leanSPHINCS), leanSPHINCS in `leansphincs.js`, an EIP-1193 provider, frame transaction codecs, networks). ES modules, no build, ethers as the only dependency. The shared modules are byte-identical copies of `apps/web/js` (checked by `tools/tests/test_sdk.py`); browser tests in `packages/sdk/test/` via `tools/sdk_test_server.py` |
 | `apps/web/daisugi/` | The Daisugi devnet page: accounts that check their own signature, pay their own gas and create themselves |
+| `apps/web/hegota/` | The hegota-devnet-0 page (`js/hegota-app.js`, keys built in `js/hegota-lean-worker.js`): leanSPHINCS accounts deployed by a throwaway funding key, sends, and the EIP-7851 move of a throwaway address; it runs on the SDK copy in `apps/web/sdk/` and finds its network in `deployments.json` (profile `frame-proof`) |
+| `apps/web/sdk/` | A copy of `packages/sdk/src` the site serves (`tools/sync_site_sdk.py`; only `eth.js` differs: it loads the vendored ethers). Do not edit it: change the SDK and sync |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
 | `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `frametx_sig.py` and `frametx_proof.py` (frame transaction codecs), `evm.py` (solc + local EVM) |
-| `tools/tests/` | 210 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
+| `tools/tests/` | 213 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
 | `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, deploy-lean, send, deploy-wallet, migrate with LMS or leanSPHINCS, inspect), ready for the launch |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |
@@ -44,6 +46,8 @@ From the repository root (Windows paths shown; use `/` elsewhere):
 .venv\Scripts\python tools/gen_web_fixtures.py     # after changing a Python reference or an encoding
 py -m http.server 8080 --directory apps/web        # local site; open /test.html for the 20 browser checks
 .venv\Scripts\python tools/daisugi_sponsor.py dev  # local site with the Daisugi relay and sponsor on port 8093
+.venv\Scripts\python tools/hegota_site.py         # local site for /hegota/ against a local hegota-devnet-0 node, port 8098
+.venv\Scripts\python tools/sync_site_sdk.py       # after changing packages/sdk/src: copy it to apps/web/sdk
 .venv\Scripts\python tools/devnode.py              # local chain plus the site on port 8545
 ```
 

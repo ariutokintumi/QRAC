@@ -1,0 +1,663 @@
+// The hegota-devnet-0 page (/hegota/): QRAC accounts with leanSPHINCS keys on EIP-8141 frame transactions, run by the
+// SDK this site serves (../sdk/, a copy of packages/sdk/src made by tools/sync_site_sdk.py).
+//
+//  - The network comes from ../deployments.json: the entry with profile "frame-proof" whose chain id the relay
+//    answers. Every RPC call goes through this site's relay (same origin); nothing else is contacted.
+//  - The leanSPHINCS key of (chain, account number) comes from the 24 words (built in a worker), as in the SDK.
+//  - A throwaway funding key made here pays to deploy and fund accounts. It gets no rights over them.
+//  - leanSPHINCS is stateless: no one-time keys. The SDK journal (this browser) keeps the signed bytes for re-sends
+//    and counts the key's signatures against its limit.
+//  - The EIP-7851 demo moves a throwaway address made here: browser wallets cannot sign that transaction yet.
+
+import { SigningKey, Wallet, formatEther, getAddress, keccak256, parseEther } from '../sdk/eth.js';
+import * as HG from '../sdk/hegota.js';
+import * as P from '../sdk/frametx-proof.js';
+import * as RPC from '../sdk/rpc.js';
+import * as SJ from '../sdk/journal.js';
+import * as SEED from '../sdk/seed.js';
+import { generateMnemonic, mnemonicToSeed } from '../sdk/bip39.js';
+
+const $ = (id) => document.getElementById(id);
+const SEED_KEY = 'qrac.v1.mnemonic'; // the 24 words, shared with the other pages of this site
+const PREFIX = 'qrac.v1.hegota.';
+const MAX_INDEX = 2 ** 31 - 1;
+const S = { net: null, rpc: null, chainId: null, mnemonic: null, fingerprint: null, journal: null, keys: new Map(), plan: null,
+  planAccount: null, busy: false };
+
+// ---- small helpers ---------------------------------------------------------------------------------------------------
+
+function log(msg) {
+  const el = $('log');
+  if (el) el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + el.textContent;
+}
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const code = (s) => `<code>${esc(s)}</code>`;
+const short = (a) => (a ? `${a.slice(0, 8)}…${a.slice(-6)}` : '');
+const eth = (wei) => `${esc(formatEther(BigInt(wei)))} ETH`;
+const explain = (e) => RPC.explain(e);
+const hex = (u8) => '0x' + [...u8].map((b) => b.toString(16).padStart(2, '0')).join('');
+function kv(id, rows) {
+  $(id).innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join(''); // values are escaped by the caller
+}
+
+function setBusy(on) {
+  for (const b of document.querySelectorAll('button')) b.disabled = on || (b.dataset.needsNet === '1' && !S.net);
+}
+
+async function guard(label, fn) {
+  if (S.busy) return;
+  S.busy = true;
+  setBusy(true);
+  try {
+    await fn();
+  } catch (e) {
+    log(`${label}: ${explain(e)}`);
+    window.alert(`${label}: ${explain(e)}`);
+  } finally {
+    S.busy = false;
+    setBusy(false);
+    await refresh().catch((e) => log(`refresh: ${explain(e)}`));
+  }
+}
+
+function accountNumber(id) {
+  const v = Number($(id).value);
+  if (!Number.isInteger(v) || v < 0 || v > MAX_INDEX) throw new Error('the account number is a whole number from 0');
+  return v;
+}
+
+/** The URL of a path on this site, or null: what the browser will actually request must stay on this origin. */
+function sameOrigin(p) {
+  if (typeof p !== 'string' || !p.startsWith('/')) return null;
+  try {
+    const u = new URL(p, location.href);
+    return u.origin === location.origin ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function requireNet() {
+  if (!S.net) throw new Error('hegota-devnet-0 is not reachable from this page yet');
+}
+
+function requireSeed() {
+  if (!S.mnemonic) throw new Error('create or import a seed first');
+}
+
+// ---- network ---------------------------------------------------------------------------------------------------------
+
+/** The deployments entry with profile "frame-proof" whose relay answers with its chain id. */
+async function findNetwork() {
+  let deployments;
+  try {
+    deployments = await (await fetch('../deployments.json', { cache: 'no-store' })).json();
+  } catch {
+    return null;
+  }
+  for (const [key, v] of Object.entries(deployments)) {
+    if (!v || typeof v !== 'object' || v.profile !== 'frame-proof') continue;
+    const relay = sameOrigin(v.relay); // this site's relay only
+    if (!relay) continue;
+    const rpc = RPC.httpRpc(relay);
+    try {
+      const cid = BigInt(await rpc('eth_chainId'));
+      if (cid !== BigInt(v.chainId ?? key) || HG.PUBLIC_CHAINS.includes(Number(cid))) continue;
+      return { ...v, chainId: Number(cid), rpc };
+    } catch {
+      // relay down: try the next entry
+    }
+  }
+  return null;
+}
+
+async function renderNet() {
+  const n = S.net;
+  $('hNotLive').classList.toggle('hidden', !!n);
+  if (!n) {
+    $('netPill').textContent = 'hegota-devnet-0: not live here yet';
+    $('netPill').className = 'pill warn';
+    kv('hNet', [['Relay', '<span class="muted">no frame-proof network answers through this site yet</span>']]);
+    return;
+  }
+  const [block, codes] = await Promise.all([S.rpc('eth_blockNumber'),
+    Promise.all(['frameOps', 'verifier', 'wallet'].map((k) => (n[k] ? S.rpc('eth_getCode', [n[k], 'latest']) : '0x')))]);
+  $('netPill').textContent = `${n.name || 'hegota-devnet-0'}: live`;
+  $('netPill').className = 'pill ok';
+  const contract = (k, i) => (n[k] ? `${code(n[k])} ${codes[i] && codes[i] !== '0x' ? '' : '<span class="pill bad">no code</span>'}` : '<span class="muted">not listed</span>');
+  kv('hNet', [
+    ['Network', `${esc(n.name || 'hegota-devnet-0')} (chain ${esc(n.chainId)})`],
+    ['Relay', `${code(n.relay)}, block ${esc(Number(BigInt(block)).toLocaleString())}`],
+    ['Opcode helper', contract('frameOps', 0)],
+    ['Claim verifier', contract('verifier', 1)],
+    ['Delegate wallet', contract('wallet', 2)],
+  ]);
+}
+
+// ---- seed ------------------------------------------------------------------------------------------------------------
+
+async function loadSeed() {
+  const m = localStorage.getItem(SEED_KEY);
+  S.mnemonic = m || null;
+  S.fingerprint = m ? keccak256(await mnemonicToSeed(m)).slice(0, 18) : null;
+  // this page's records belong to the seed that made them: another seed never sees or reuses them
+  S.journal = m ? SJ.createJournal({ store: SJ.webStorageStore(localStorage, `${PREFIX}journal.${S.fingerprint.slice(2)}`),
+    lockName: `qrac-hegota-journal-${S.fingerprint}` }) : null;
+  S.keys.clear();
+  S.plan = null;
+}
+
+function download(obj, name) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 1)], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadSeed(m, fingerprint, suffix = '') {
+  download({ ...SEED.plainSeedFile(m), fingerprint }, `qrac-seed-${fingerprint.slice(2, 10)}${suffix}.json`);
+}
+
+const REPLACE_TEXT = 'Replace the 24 words in this browser? The other pages of this site use them too. The current seed '
+  + 'file downloads first: keep it, it controls the accounts made with it.';
+
+async function replaceSeed(m) {
+  if (S.mnemonic) {
+    if (!window.confirm(REPLACE_TEXT)) return false;
+    // a copy stays in this browser too, as on the other pages: a blocked download must not lose the old words
+    try { localStorage.setItem(`qrac.v1.mnemonic.prev.${S.fingerprint.slice(2, 10)}`, S.mnemonic); } catch { /* quota */ }
+    downloadSeed(S.mnemonic, S.fingerprint, '-replaced');
+  }
+  localStorage.setItem(SEED_KEY, m);
+  await loadSeed();
+  return true;
+}
+
+async function newSeed() {
+  const m = generateMnemonic();
+  if (!(await replaceSeed(m))) return;
+  downloadSeed(m, S.fingerprint);
+  log(`new seed ${S.fingerprint}: its seed file download started. Check it was saved (or use "Download seed file") and keep it safe`);
+}
+
+async function importSeed(file) {
+  const text = await file.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('not a QRAC.me seed file');
+  }
+  const password = data?.qrac === SEED.ENCRYPTED ? window.prompt('Password of this seed file') : null;
+  if (data?.qrac === SEED.ENCRYPTED && password == null) return;
+  const m = await SEED.openSeedFile(data, password);
+  if (m === S.mnemonic) {
+    log('this seed is already the one in this browser');
+    return;
+  }
+  if (await replaceSeed(m)) log(`seed ${S.fingerprint} imported`);
+}
+
+function downloadCurrentSeed() {
+  requireSeed();
+  downloadSeed(S.mnemonic, S.fingerprint);
+  log(`seed file of ${S.fingerprint} downloaded`);
+}
+
+function renderSeed() {
+  kv('hSeed', [['Seed', S.mnemonic ? `${code(S.fingerprint)} <span class="muted">(fingerprint; the words stay in this browser)</span>`
+    : '<span class="muted">none in this browser</span>']]);
+}
+
+// ---- keys ------------------------------------------------------------------------------------------------------------
+
+/** The leanSPHINCS key of account number `i` on this chain, built in a worker (the SDK checks it again before use). */
+function key(i) {
+  requireSeed();
+  requireNet();
+  const id = `${S.chainId}.${i}`;
+  if (S.keys.has(id)) return S.keys.get(id);
+  const bar = $('hProgress');
+  const p = new Promise((resolve, reject) => {
+    const w = new Worker(new URL('./hegota-lean-worker.js', import.meta.url), { type: 'module' });
+    bar.classList.remove('hidden');
+    w.onmessage = ({ data }) => {
+      if (data.progress != null) {
+        bar.firstElementChild.style.width = `${Math.round(data.progress * 100)}%`;
+        return;
+      }
+      w.terminate();
+      bar.classList.add('hidden');
+      if (data.error) reject(new Error(data.error));
+      else resolve(data.key);
+    };
+    w.onerror = (e) => {
+      w.terminate();
+      bar.classList.add('hidden');
+      reject(new Error(e.message || 'the key worker failed'));
+    };
+    w.postMessage({ mnemonic: S.mnemonic, chainId: S.chainId, accountIndex: i });
+  });
+  S.keys.set(id, p);
+  p.catch(() => S.keys.delete(id));
+  return p;
+}
+
+// ---- journal records ---------------------------------------------------------------------------------------------------
+
+/** This chain's leanSPHINCS records in this browser's journal (an account number in use, with its address). */
+async function records() {
+  if (!S.journal || !S.net) return [];
+  const j = await S.journal.read();
+  return Object.values(j.lean || {}).filter((a) => a.chainId === String(S.chainId) && a.address);
+}
+
+async function recordOf(i) {
+  return (await records()).find((a) => a.accountIndex === i) || null;
+}
+
+/** A throwaway address made here that is not migrated yet: no account to send from. */
+function unmigrated(a) {
+  return !a.migrated && legacy(a.accountIndex)?.address === getAddress(a.address);
+}
+
+/** The SDK account; `signing` builds the key first (reads and settle() need only the words). */
+async function account(address, i, signing = true) {
+  return HG.leanAccount({ rpc: S.rpc, chainId: S.chainId, address, mnemonic: S.mnemonic, accountIndex: i, journal: S.journal,
+    leanKey: signing ? await key(i) : null, log, pollMs: 2000 });
+}
+
+// ---- funding key -------------------------------------------------------------------------------------------------------
+
+const funderItem = () => `${PREFIX}funder.${S.chainId}`;
+
+function funder() {
+  const k = S.net ? localStorage.getItem(funderItem()) : null;
+  return k ? new Wallet(k) : null;
+}
+
+function requireFunder() {
+  const f = funder();
+  if (!f) throw new Error('create the funding key first, and fund it from the devnet faucet');
+  return f;
+}
+
+async function renderFunder() {
+  const f = funder();
+  $('btnHFunder').classList.toggle('hidden', !!f);
+  $('btnHDevFund').classList.toggle('hidden', !(sameOrigin(S.net?.devFaucet) && f));
+  const faucet = S.net?.faucet;
+  $('hFaucet').classList.toggle('hidden', !(typeof faucet === 'string' && faucet.startsWith('https://')));
+  if (typeof faucet === 'string' && faucet.startsWith('https://')) $('hFaucet').href = faucet;
+  if (!f) {
+    kv('hFunder', [['Funding key', '<span class="muted">none yet</span>']]);
+    return;
+  }
+  const bal = await S.rpc('eth_getBalance', [f.address, 'latest']);
+  kv('hFunder', [['Address', code(f.address)], ['Balance', eth(bal)]]);
+}
+
+async function createFunder() {
+  requireNet();
+  if (funder()) return;
+  localStorage.setItem(funderItem(), Wallet.createRandom().privateKey);
+  log(`funding key created: ${funder().address}`);
+}
+
+async function devFund(address) {
+  const url = sameOrigin(S.net?.devFaucet);
+  if (!url) throw new Error('this network has no dev faucet');
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ address }) });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+  log(`1 dev ETH sent to ${address}: ${out.txHash || ''}`);
+}
+
+// ---- 2 · the account ---------------------------------------------------------------------------------------------------
+
+async function buildKey() {
+  const i = accountNumber('hIndex');
+  const k = await key(i);
+  log(`leanSPHINCS key of account ${i} ready: ${hex(k.publicKey)}`);
+}
+
+async function deploy() {
+  requireNet();
+  requireSeed();
+  const f = requireFunder();
+  const i = accountNumber('hIndex');
+  const rec = await recordOf(i);
+  if (rec) throw new Error(`account ${i} of this seed is already ${rec.address} on this network`);
+  if (legacy(i)) throw new Error(`account number ${i} is the throwaway address of section 4: pick another number`);
+  const amount = parseEther(String($('hDeployAmount').value || '0'));
+  if (!window.confirm(`Deploy account ${i} with your leanSPHINCS key, paid by the funding key, and send it ${formatEther(amount)} ETH?`)) return;
+  const k = await key(i);
+  log(`deploying account ${i}…`);
+  const d = await HG.deployLeanAccount({ rpc: S.rpc, chainId: S.chainId, wallet: f, verifier: S.net.verifier, frameOps: S.net.frameOps,
+    mnemonic: S.mnemonic, accountIndex: i, leanKey: k, pollMs: 2000 });
+  log(`account ${i} deployed at ${d.address} (${d.gasUsed.toLocaleString()} gas, tx ${d.txHash})`);
+  await (await account(d.address, i)).open(); // records it in this browser's journal
+  if (amount > 0n) {
+    const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: f, to: d.address, value: amount, pollMs: 2000 });
+    log(`funded ${d.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
+  }
+}
+
+async function forgetRecord() {
+  const i = accountNumber('hIndex');
+  const rec = await recordOf(i);
+  if (!rec) return;
+  if ((await S.rpc('eth_getCode', [rec.address, 'latest'])) !== '0x') throw new Error('this account has code on this chain: it is not forgotten');
+  if (!window.confirm(`Forget account ${i} (${rec.address}) in this browser? It has no code on this chain now.`)) return;
+  await S.journal.update((j) => { if (j.lean) delete j.lean[rec.id]; });
+  log(`account ${i} forgotten in this browser (${rec.address})`);
+}
+
+async function useExisting() {
+  requireNet();
+  requireSeed();
+  const i = accountNumber('hIndex');
+  if (legacy(i)) throw new Error(`account number ${i} is the throwaway address of section 4: pick another number`);
+  const address = getAddress($('hExisting').value.trim());
+  await (await account(address, i)).open(); // checks scheme 2 and this key on chain
+  log(`account ${i}: ${address} holds this seed's leanSPHINCS key`);
+}
+
+async function fundAccount() {
+  const f = requireFunder();
+  const i = accountNumber('hIndex');
+  const rec = await recordOf(i);
+  if (!rec) throw new Error(`account ${i} is not deployed (or not known in this browser) yet`);
+  const amount = parseEther(String($('hDeployAmount').value || '0'));
+  if (amount <= 0n) throw new Error('enter an amount above 0');
+  const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: f, to: rec.address, value: amount, pollMs: 2000 });
+  log(`funded ${rec.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
+}
+
+async function renderAccount() {
+  $('btnHForget').classList.add('hidden');
+  if (!S.net || !S.mnemonic) {
+    kv('hAcct', []);
+    return;
+  }
+  let i;
+  try { i = accountNumber('hIndex'); } catch { kv('hAcct', []); return; }
+  const rec = await recordOf(i);
+  const k = S.keys.get(`${S.chainId}.${i}`);
+  const rows = [];
+  if (k) {
+    const kk = await k.catch(() => null);
+    if (kk) rows.push(['Public key', code(hex(kk.publicKey))]);
+  }
+  if (!rec || unmigrated(rec)) {
+    rows.push(['Account', rec ? `<span class="muted">account number ${esc(i)} is the throwaway address of section 4, not migrated yet</span>`
+      : '<span class="muted">not deployed from this browser yet</span>']);
+    kv('hAcct', rows);
+    return;
+  }
+  if ((await S.rpc('eth_getCode', [rec.address, 'latest'])) === '0x') {
+    rows.push(['Address', `${code(rec.address)} <span class="pill bad">no code on this chain</span>`],
+      ['', '<span class="muted">a dev chain that restarted, or a node behind the chain. If the account is gone, forget this record to deploy again.</span>']);
+    $('btnHForget').classList.remove('hidden');
+    kv('hAcct', rows);
+    return;
+  }
+  const st = await (await account(rec.address, i, false)).state();
+  rows.push(['Address', code(rec.address) + (rec.migrated ? ' <span class="pill">migrated address</span>' : '')],
+    ['Balance', eth(st.balance)], ['Nonce', esc(st.nonce)], ['Scheme', st.scheme === 2 ? 'leanSPHINCS (2)' : `<span class="pill bad">${esc(st.scheme)}</span>`],
+    ['Signatures', `${esc(st.signed ?? 0)} of ${esc(HG.LEAN_SIGNATURE_LIMIT.toLocaleString())} (this browser)`]);
+  kv('hAcct', rows);
+}
+
+// ---- 3 · send ----------------------------------------------------------------------------------------------------------
+
+async function renderFrom() {
+  const sel = $('hFrom');
+  const keep = sel.value;
+  const all = (await records()).filter((a) => !unmigrated(a));
+  const codes = await Promise.all(all.map((a) => S.rpc('eth_getCode', [a.address, 'latest']).catch(() => '0x')));
+  const recs = all.filter((a, n) => codes[n] !== '0x');
+  sel.innerHTML = recs.map((a) => `<option value="${esc(a.id)}">#${esc(a.accountIndex)} ${esc(short(a.address))}${a.migrated ? ' (migrated)' : ''}</option>`).join('')
+    || '<option value="">no account yet</option>';
+  if (recs.some((a) => a.id === keep)) sel.value = keep;
+}
+
+function prefixGas(tx) {
+  let i = tx.frames.findIndex((f) => f.mode === P.MODE.VERIFY && (f.flags & P.SCOPE.PAYMENT));
+  if (i < 0) i = tx.frames.length - 1;
+  return tx.frames.slice(0, i + 1).reduce((s, f) => s + BigInt(f.execution || 0), 0n);
+}
+
+async function review() {
+  requireNet();
+  requireSeed();
+  S.plan = null;
+  $('hSendRow').classList.add('hidden');
+  $('hResult').innerHTML = '';
+  const rec = (await records()).find((a) => a.id === $('hFrom').value && !unmigrated(a));
+  if (!rec) throw new Error('deploy or migrate an account first');
+  const to = getAddress($('hTo').value.trim());
+  const value = parseEther(String($('hAmount').value || '0'));
+  const A = await account(rec.address, rec.accountIndex);
+  const plan = await A.prepare({ to, value, replace: $('hReplace').checked });
+  S.plan = plan;
+  S.planAccount = A;
+  if (plan.resend) {
+    $('hReview').innerHTML = `<p class="small">A transaction for this nonce is already signed (${esc(plan.summary || '')}). Sending
+      re-sends those same bytes; tick "replace" to sign a new one with fees 10% higher.</p>`;
+  } else {
+    const t = plan.tx;
+    const modes = ['DEFAULT', 'VERIFY', 'SENDER', 'PROOF'];
+    $('hReview').innerHTML = `<dl class="kv">
+      <dt>From</dt><dd>${code(rec.address)} (account ${esc(rec.accountIndex)})</dd>
+      <dt>Action</dt><dd>${esc(plan.summary)}</dd>
+      <dt>Nonce</dt><dd>${esc(plan.nonce)}${plan.deadline != null ? `, valid until ${esc(new Date(Number(plan.deadline) * 1000).toLocaleTimeString())}` : ', no expiry'}</dd>
+      <dt>Frames</dt><dd>${esc(t.frames.map((f) => modes[f.mode]).join(', '))}</dd>
+      <dt>Validation</dt><dd>${esc(prefixGas(t).toLocaleString())} gas, within the public mempool's ${esc(P.MAX_VERIFY_GAS.toLocaleString())}</dd>
+      <dt>Max gas</dt><dd>${esc(P.maxGas(t).toLocaleString())}</dd>
+      <dt>Max fee</dt><dd>${eth(t.maxFee)} (unused gas is refunded)</dd></dl>`;
+  }
+  $('hSendRow').classList.remove('hidden');
+}
+
+async function send() {
+  if (!S.plan || !S.planAccount) throw new Error('review first');
+  const plan = S.plan;
+  const A = S.planAccount;
+  S.plan = null;
+  $('hSendRow').classList.add('hidden');
+  $('hResult').innerHTML = '<p class="small muted">signing and sending…</p>';
+  let r;
+  try {
+    r = await A.signAndSend(plan);
+  } catch (e) {
+    $('hResult').innerHTML = `<p class="small">${esc(explain(e))}</p>`;
+    throw e;
+  }
+  const frames = (r.statuses || []).map((s, i) => `frame ${i}: ${s === 1 ? 'ok' : 'failed'}`).join(', ');
+  const verdict = r.ok === true ? '<span class="pill ok">included</span>'
+    : r.ok === false ? '<span class="pill bad">a frame failed</span>'
+      : '<span class="pill warn">included; this node does not report frame statuses</span>';
+  $('hResult').innerHTML = `<dl class="kv"><dt>Transaction</dt><dd>${code(r.hash)}</dd>
+    <dt>Result</dt><dd>${verdict} ${esc(frames)}</dd>
+    <dt>Gas used</dt><dd>${esc(Number(BigInt(r.receipt.gasUsed)).toLocaleString())}</dd></dl>`;
+}
+
+// ---- 4 · EIP-7851 migration of a throwaway address ----------------------------------------------------------------------
+
+const legacyItem = (i) => `${PREFIX}legacy.${S.fingerprint.slice(2)}.${S.chainId}.${i}`;
+
+function legacy(i) {
+  const k = S.net && S.fingerprint ? localStorage.getItem(legacyItem(i)) : null;
+  return k ? new Wallet(k) : null;
+}
+
+function requireLegacy(i) {
+  const w = legacy(i);
+  if (!w) throw new Error('create the throwaway address first');
+  return w;
+}
+
+async function createLegacy() {
+  requireNet();
+  requireSeed();
+  const i = accountNumber('hMigIndex');
+  if (legacy(i)) throw new Error(`account number ${i} already has a throwaway address here`);
+  const rec = await recordOf(i);
+  if (rec) throw new Error(`account number ${i} is already ${rec.address}: pick another number`);
+  localStorage.setItem(legacyItem(i), Wallet.createRandom().privateKey);
+  log(`throwaway address for account ${i}: ${legacy(i).address} (an ordinary ECDSA address, like any wallet's)`);
+}
+
+async function fundLegacy() {
+  const f = requireFunder();
+  const i = accountNumber('hMigIndex');
+  const w = requireLegacy(i);
+  const amount = parseEther(String($('hMigAmount').value || '0'));
+  if (amount <= 0n) throw new Error('enter an amount above 0');
+  const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: f, to: w.address, value: amount, pollMs: 2000 });
+  log(`funded ${w.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
+}
+
+async function migrate() {
+  requireNet();
+  requireSeed();
+  if (!S.net.wallet) throw new Error('this network lists no delegate wallet yet');
+  const i = accountNumber('hMigIndex');
+  const w = requireLegacy(i);
+  if (!window.confirm(`Migrate ${w.address} to QRAC's wallet with account ${i}'s leanSPHINCS key?\n\nIts ECDSA key stops `
+    + 'working for good: from then on only the 24 words of this seed control this address.')) return;
+  const k = await key(i);
+  log(`migrating ${w.address}…`);
+  const m = await HG.migrateEoaLean({ rpc: S.rpc, chainId: S.chainId, eoa: w.address, signDigest: new SigningKey(w.privateKey),
+    wallet: S.net.wallet, mnemonic: S.mnemonic, accountIndex: i, journal: S.journal, leanKey: k, log, pollMs: 2000 });
+  log(m.ok ? `migrated: ${w.address} now delegates to ${S.net.wallet}, ECDSA off, leanSPHINCS key installed`
+    : `migration not confirmed: ${m.why || JSON.stringify({ ecdsaOff: m.ecdsaOff, scheme: m.scheme, keyMatches: m.keyMatches })}`);
+  if (m.ok) await (await account(w.address, i)).open();
+}
+
+async function tryOldKey() {
+  requireNet();
+  const i = accountNumber('hMigIndex');
+  const w = requireLegacy(i);
+  if (!String(await S.rpc('eth_getCode', [w.address, 'latest'])).toLowerCase().startsWith('0xef0101')) {
+    throw new Error('this address has not migrated: its ECDSA key still works, so this would be a real transaction');
+  }
+  const [nonce, head] = await Promise.all([S.rpc('eth_getTransactionCount', [w.address, 'latest']), S.rpc('eth_getBlockByNumber', ['latest', false])]);
+  const base = BigInt(head.baseFeePerGas || 0);
+  const raw = await w.signTransaction({ type: 2, chainId: BigInt(S.chainId), nonce: Number(BigInt(nonce)), to: w.address, value: 0n, gasLimit: 21_000n,
+    maxFeePerGas: 2n * base + HG.PRIORITY_FEE, maxPriorityFeePerGas: HG.PRIORITY_FEE });
+  try {
+    const h = await S.rpc('eth_sendRawTransaction', [raw]);
+    log(`WARNING the node accepted a transaction signed by the old ECDSA key: ${h}. Has this address migrated?`);
+  } catch (e) {
+    log(`the node refused a transaction signed by the old ECDSA key, as EIP-7851 requires after the migration: ${explain(e)}`);
+  }
+}
+
+async function renderMig() {
+  if (!S.net) {
+    kv('hMig', []);
+    return;
+  }
+  let i;
+  try { i = accountNumber('hMigIndex'); } catch { kv('hMig', []); return; }
+  const w = legacy(i);
+  if (!w) {
+    kv('hMig', [['Throwaway address', '<span class="muted">none yet for this account number</span>']]);
+    return;
+  }
+  const [bal, c] = await Promise.all([S.rpc('eth_getBalance', [w.address, 'latest']), S.rpc('eth_getCode', [w.address, 'latest'])]);
+  const lc = String(c).toLowerCase();
+  const state = lc === '0x' ? 'an ordinary address: its ECDSA key controls it'
+    : lc.startsWith('0xef0101') ? `delegates to ${short('0x' + lc.slice(8))}: ECDSA off${S.net.wallet && lc === ('0xef0101' + S.net.wallet.slice(2)).toLowerCase() ? ' (QRAC wallet)' : ''}`
+      : 'has other code';
+  kv('hMig', [['Address', code(w.address)], ['Balance', eth(bal)], ['State', esc(state)]]);
+}
+
+// ---- activity ----------------------------------------------------------------------------------------------------------
+
+async function renderActivity() {
+  const recs = S.net ? await records() : [];
+  const rows = [];
+  for (const a of recs) {
+    for (const x of [...(a.pending || []), ...(a.history || [])]) {
+      rows.push({ a, x, at: x.createdAt || '' });
+    }
+  }
+  rows.sort((p, q) => (p.at < q.at ? 1 : -1));
+  $('hActivity').innerHTML = rows.length
+    ? '<tr><th>Account</th><th>Nonce</th><th>Status</th><th>What</th><th>Transaction</th></tr>'
+      + rows.slice(0, 40).map(({ a, x }) => `<tr><td>#${esc(a.accountIndex)} ${esc(short(a.address))}</td><td>${esc(x.nonce)}</td>`
+        + `<td>${esc(x.status)}</td><td>${esc(x.summary || '')}</td><td>${code(short(x.txHash || ''))}</td></tr>`).join('')
+    : '<tr><td class="muted">nothing signed in this browser yet</td></tr>';
+}
+
+async function settleAll() {
+  for (const a of await records()) await (await account(a.address, a.accountIndex, false)).settle();
+  log('pending transactions checked');
+}
+
+// ---- page ----------------------------------------------------------------------------------------------------------------
+
+async function refresh() {
+  renderSeed();
+  for (const [name, part] of [['network', renderNet], ['funding key', renderFunder], ['account', renderAccount], ['send', renderFrom],
+    ['migration', renderMig], ['activity', renderActivity]]) {
+    try {
+      await part();
+    } catch (e) {
+      log(`${name}: ${explain(e)}`);
+    }
+  }
+}
+
+function bind() {
+  for (const id of ['btnHFunder', 'btnHDevFund', 'btnHCopyFunder', 'btnHKey', 'btnHDeploy', 'btnHUse', 'btnHFund', 'btnHForget', 'btnHReview',
+    'btnHSend', 'btnHMigEoa', 'btnHMigFund', 'btnHMigrate', 'btnHOldKey', 'btnHSettle']) $(id).dataset.needsNet = '1';
+  $('btnHSeedDownload').addEventListener('click', () => guard('seed file', downloadCurrentSeed));
+  $('btnHForget').addEventListener('click', () => guard('forget', forgetRecord));
+  $('btnHNewSeed').addEventListener('click', () => guard('new seed', newSeed));
+  $('hSeedFile').addEventListener('change', (ev) => {
+    const file = ev.target.files?.[0];
+    ev.target.value = '';
+    if (file) guard('import seed', () => importSeed(file));
+  });
+  $('btnHFunder').addEventListener('click', () => guard('funding key', createFunder));
+  $('btnHDevFund').addEventListener('click', () => guard('dev ETH', () => devFund(requireFunder().address)));
+  $('btnHCopyFunder').addEventListener('click', () => guard('copy', async () => { await navigator.clipboard.writeText(requireFunder().address); log('address copied'); }));
+  $('btnHRefresh').addEventListener('click', () => guard('refresh', async () => {}));
+  $('btnHKey').addEventListener('click', () => guard('key', buildKey));
+  $('btnHDeploy').addEventListener('click', () => guard('deploy', deploy));
+  $('btnHUse').addEventListener('click', () => guard('use address', useExisting));
+  $('btnHFund').addEventListener('click', () => guard('fund', fundAccount));
+  $('btnHReview').addEventListener('click', () => guard('review', review));
+  $('btnHSend').addEventListener('click', () => guard('send', send));
+  $('btnHMigEoa').addEventListener('click', () => guard('throwaway address', createLegacy));
+  $('btnHMigFund').addEventListener('click', () => guard('fund', fundLegacy));
+  $('btnHMigrate').addEventListener('click', () => guard('migrate', migrate));
+  $('btnHOldKey').addEventListener('click', () => guard('old key', tryOldKey));
+  $('btnHSettle').addEventListener('click', () => guard('check', settleAll));
+  $('hIndex').addEventListener('change', () => guard('account', async () => {}));
+  $('hMigIndex').addEventListener('change', () => guard('account', async () => {}));
+  for (const id of ['hTo', 'hAmount', 'hFrom', 'hReplace']) {
+    $(id).addEventListener('input', () => { S.plan = null; $('hSendRow').classList.add('hidden'); $('hReview').innerHTML = ''; });
+    $(id).addEventListener('change', () => { S.plan = null; $('hSendRow').classList.add('hidden'); $('hReview').innerHTML = ''; });
+  }
+  // the 24 words changed in another tab: start again with them (as the other pages do), even in the middle of an action
+  window.addEventListener('storage', (ev) => { if (ev.key === SEED_KEY) location.reload(); });
+}
+
+(async () => {
+  bind();
+  await loadSeed();
+  S.net = await findNetwork();
+  if (S.net) {
+    S.rpc = S.net.rpc;
+    S.chainId = S.net.chainId;
+  }
+  setBusy(false);
+  await refresh().catch((e) => log(`start: ${explain(e)}`));
+})();
