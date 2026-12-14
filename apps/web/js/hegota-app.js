@@ -29,13 +29,22 @@ const DEPLOY_BUDGET = parseEther('0.03'); // a deployment uses about 8.5 million
 const MIN_FUNDING = parseEther('0.01'); // the sponsor funds only a key below this
 const OLD_KEY_BLOCKS = 5; // blocks to watch an old-key transaction that a node's pool took
 const S = { net: null, rpc: null, chainId: null, mnemonic: null, fingerprint: null, journal: null, keys: new Map(), plan: null,
-  planAccount: null, busy: false };
+  planAccount: null, busy: false, notice: null, funded: new Set() };
 
 // ---- small helpers ---------------------------------------------------------------------------------------------------
 
 function log(msg) {
   const el = $('log');
   if (el) el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + el.textContent;
+  if (S.busy) notice('working', msg); // the same line, next to the button that was pressed
+}
+
+/** The notice of the section in use: kind is working, ok or bad; no text hides it. */
+function notice(kind, text) {
+  const el = S.notice;
+  if (!el) return;
+  el.className = `act ${kind}${text ? '' : ' hidden'}`;
+  el.textContent = text || '';
 }
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const code = (s) => `<code>${esc(s)}</code>`;
@@ -52,19 +61,36 @@ function setBusy(on) {
   for (const b of document.querySelectorAll('button')) b.disabled = on || (b.dataset.needsNet === '1' && !S.net);
 }
 
-async function guard(label, fn) {
+/** Run one action: buttons off, its progress and result next to the button (`working` first, then every log line, then
+ *  the text `fn` returns, or its last line). */
+async function guard(label, fn, button = null, working = '') {
   if (S.busy) return;
+  S.notice = button?.closest('section')?.querySelector('[data-notice]') || null;
+  notice('working', working);
   S.busy = true;
   setBusy(true);
+  let end;
   try {
-    await fn();
+    const out = await fn();
+    end = ['ok', typeof out === 'string' ? out : S.notice?.textContent === working ? '' : S.notice?.textContent];
   } catch (e) {
+    end = ['bad', explain(e)];
     log(`${label}: ${explain(e)}`);
-    window.alert(`${label}: ${explain(e)}`);
   } finally {
     S.busy = false;
     setBusy(false);
-    await refresh().catch((e) => log(`refresh: ${explain(e)}`));
+  }
+  notice(...end);
+  await refresh().catch((e) => log(`refresh: ${explain(e)}`));
+  if (end[1]) S.notice?.scrollIntoView({ block: 'nearest' });
+}
+
+/** A typed address, or an error a person can act on. */
+function typedAddress(id, what) {
+  try {
+    return getAddress($(id).value.trim());
+  } catch {
+    throw new Error(`${what} is not a valid address. It has 42 characters: 0x, then only digits and the letters a to f. Check for a missing or extra one`);
   }
 }
 
@@ -383,7 +409,7 @@ async function fundFromSponsor() {
 /** Everything up to an account that can send. Each step is skipped when it is already done, so it can be pressed again. */
 async function start() {
   requireNet();
-  const step = (msg) => { $('hStartStep').textContent = msg; log(msg); };
+  const step = log;
   try {
     if (!S.mnemonic) {
       step('Step 1 of 4: creating your 24 words. Your seed file downloads: keep it, it is the only way back to the account.');
@@ -400,8 +426,7 @@ async function start() {
       }
       if ((await balanceOf(r.address)) > 0n) {
         $('hIndex').value = r.accountIndex;
-        step(`Account ${r.accountIndex} is ready at ${r.address}: send from it in section 3.`);
-        return;
+        return `Account ${r.accountIndex} is ready at ${r.address}: send from it in section 3.`;
       }
       i = r.accountIndex;
       break;
@@ -428,11 +453,10 @@ async function start() {
       const left = await balanceOf(funder().address);
       await fundRecord(rec, left >= START_AMOUNT + MIN_FUNDING * 2n ? START_AMOUNT : left / 2n);
     }
-    step(`Done. Account ${i} is yours at ${rec.address}, with no ECDSA key over it. Send from it in section 3. Check that you `
+    return (`Done. Account ${i} is yours at ${rec.address}, with no ECDSA key over it. Send from it in section 3. Check that you `
       + 'have your seed file: some phone apps block the download, and "Download seed file" below gives it again.');
   } catch (e) {
-    $('hStartStep').textContent = `Stopped: ${explain(e)}. What is done is kept: pressing the button again continues from there.`;
-    throw e;
+    throw new Error(`Stopped: ${explain(e)}. What is done is kept: pressing the button again continues from there`);
   }
 }
 
@@ -525,7 +549,7 @@ async function useExisting() {
   requireSeed();
   const i = accountNumber('hIndex');
   if (legacy(i)) throw new Error(`account number ${i} is the throwaway address of section 4: pick another number`);
-  const address = getAddress($('hExisting').value.trim());
+  const address = typedAddress('hExisting', 'The account');
   await (await account(address, i)).open(); // checks scheme 2 and this key on chain
   log(`account ${i}: ${address} holds this seed's leanSPHINCS key`);
 }
@@ -602,7 +626,7 @@ async function review() {
   $('hResult').innerHTML = '';
   const rec = (await records()).find((a) => a.id === $('hFrom').value && !unmigrated(a));
   if (!rec) throw new Error('deploy or migrate an account first');
-  const to = getAddress($('hTo').value.trim());
+  const to = typedAddress('hTo', 'The recipient');
   const value = parseEther(String($('hAmount').value || '0'));
   const A = await account(rec.address, rec.accountIndex);
   const plan = await A.prepare({ to, value, replace: $('hReplace').checked });
@@ -647,6 +671,9 @@ async function send() {
   $('hResult').innerHTML = `<dl class="kv"><dt>Transaction</dt><dd>${explorer('tx', r.hash)}</dd>
     <dt>Result</dt><dd>${verdict} ${esc(frames)}</dd>
     <dt>Gas used</dt><dd>${esc(Number(BigInt(r.receipt.gasUsed)).toLocaleString())}</dd></dl>`;
+  if (r.ok === false) throw new Error('the transaction was included, but a frame failed: the transfer did not happen');
+  if (r.ok !== true) return 'Included, but this node does not report each frame: open the transaction to check the transfer.';
+  return 'Sent: the network checked your post-quantum signature and included the transaction.';
 }
 
 // ---- 4 · EIP-7851 migration of a throwaway address ----------------------------------------------------------------------
@@ -673,6 +700,7 @@ async function createLegacy() {
   if (rec) throw new Error(`account number ${i} is already ${rec.address}: pick another number`);
   localStorage.setItem(legacyItem(i), Wallet.createRandom().privateKey);
   log(`throwaway address for account ${i}: ${legacy(i).address} (an ordinary ECDSA address, like any wallet's)`);
+  return 'Address created: an ordinary one, controlled by an ECDSA key, like any wallet\'s. Next: fund it.';
 }
 
 async function fundLegacy() {
@@ -683,6 +711,8 @@ async function fundLegacy() {
   if (amount <= 0n) throw new Error('enter an amount above 0');
   const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: f, to: w.address, value: amount, pollMs: 2000 });
   log(`funded ${w.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
+  S.funded.add(w.address);
+  return `Sent ${formatEther(amount)} devnet ETH to the address. Next: migrate it.`;
 }
 
 async function migrate() {
@@ -699,7 +729,15 @@ async function migrate() {
     wallet: S.net.wallet, mnemonic: S.mnemonic, accountIndex: i, journal: S.journal, leanKey: k, log, pollMs: 2000 });
   log(m.ok ? `migrated: ${w.address} now delegates to ${S.net.wallet}, ECDSA off, leanSPHINCS key installed`
     : `migration not confirmed: ${m.why || JSON.stringify({ ecdsaOff: m.ecdsaOff, scheme: m.scheme, keyMatches: m.keyMatches })}`);
-  if (m.ok) await (await account(w.address, i)).open();
+  try {
+    await recordAccount(w.address, i); // reads the scheme and this key on chain, and waits for a node that is a block behind
+  } catch (e) {
+    throw new Error(`the migration is not confirmed yet (${m.why || explain(e)}): look at its transaction in Activity before trying again`);
+  }
+  if (!String(await S.rpc('eth_getCode', [w.address, 'latest'])).toLowerCase().startsWith('0xef0101')) {
+    throw new Error('this node does not show ECDSA off for this address yet: press Refresh in section 1 in a few seconds');
+  }
+  return `Migrated: same address, and its ECDSA key is off for good. Only your 24 words control it now. It is account ${i} in section 3.`;
 }
 
 async function tryOldKey() {
@@ -707,7 +745,8 @@ async function tryOldKey() {
   const i = accountNumber('hMigIndex');
   const w = requireLegacy(i);
   if (!String(await S.rpc('eth_getCode', [w.address, 'latest'])).toLowerCase().startsWith('0xef0101')) {
-    throw new Error('this address has not migrated: its ECDSA key still works, so this would be a real transaction');
+    if ((await recordOf(i))?.migrated) throw new Error('this node does not show the migration yet: wait a few seconds and try again');
+    throw new Error('this address has not migrated yet: its ECDSA key still works, so this would be a real transaction');
   }
   const [nonce, head] = await Promise.all([S.rpc('eth_getTransactionCount', [w.address, 'latest']), S.rpc('eth_getBlockByNumber', ['latest', false])]);
   const base = BigInt(head.baseFeePerGas || 0);
@@ -717,13 +756,14 @@ async function tryOldKey() {
   try {
     h = await S.rpc('eth_sendRawTransaction', [raw]);
   } catch (e) {
-    log(/7851|ecdsa|delegat|disabled|eoa|invalid sender/i.test(explain(e))
-      ? `the node refused a transaction signed by the old ECDSA key, as EIP-7851 requires after the migration: ${explain(e)}`
-      : `inconclusive: the node did not take the old key's transaction, for another reason (${explain(e)})`);
-    return;
+    if (!/7851|ecdsa|delegat|disabled|eoa|invalid sender/i.test(explain(e))) {
+      throw new Error(`no answer about the old key: the node refused its transaction for another reason (${explain(e)}). Try again`);
+    }
+    log(`the node refused a transaction signed by the old ECDSA key: ${explain(e)}`);
+    return 'The old ECDSA key no longer works: the network refused a transaction signed with it.';
   }
   // some nodes (Nimbus) keep it in their pool without checking EIP-7851: what counts is that no block can include it
-  log(`this node's pool took the old key's transaction (${h}) without checking EIP-7851. Watching ${OLD_KEY_BLOCKS} blocks: none may include it…`);
+  log(`Sent a transaction signed with the old ECDSA key. Watching ${OLD_KEY_BLOCKS} blocks, about a minute: none should accept it… (${h})`);
   const from = BigInt(head.number);
   for (let i = 0; i < 60; i++) {
     await sleep(3000);
@@ -731,14 +771,20 @@ async function tryOldKey() {
     if (r) throw new Error(`a block included a transaction signed by the old ECDSA key (${h}): ECDSA is not off for this address`);
     if (BigInt(n) >= from + BigInt(OLD_KEY_BLOCKS)) {
       log(`not included ${OLD_KEY_BLOCKS} blocks later, and the address's code is the ECDSA-off delegation of EIP-7851 (0xef0101…)`);
-      return;
+      return `The old ECDSA key no longer works: ${OLD_KEY_BLOCKS} blocks passed and none accepted a transaction signed with it.`;
     }
   }
   throw new Error('no new blocks to check the old key with: try again later');
 }
 
+/** Only the buttons that make sense now: create, then fund, then migrate, then try the old key. */
+function migButtons(...shown) {
+  for (const id of ['btnHMigEoa', 'btnHMigFund', 'btnHMigrate', 'btnHOldKey']) $(id).classList.toggle('hidden', !shown.includes(id));
+}
+
 async function renderMig() {
   if (!S.net) {
+    migButtons('btnHMigEoa');
     kv('hMig', []);
     return;
   }
@@ -746,6 +792,7 @@ async function renderMig() {
   try { i = accountNumber('hMigIndex'); } catch { kv('hMig', []); return; }
   const w = legacy(i);
   if (!w) {
+    migButtons('btnHMigEoa');
     kv('hMig', [['Throwaway address', '<span class="muted">none yet for this account number</span>']]);
     return;
   }
@@ -754,6 +801,11 @@ async function renderMig() {
   const state = lc === '0x' ? 'an ordinary address: its ECDSA key controls it'
     : lc.startsWith('0xef0101') ? `delegates to ${short('0x' + lc.slice(8))}: ECDSA off${S.net.wallet && lc === ('0xef0101' + S.net.wallet.slice(2)).toLowerCase() ? ' (QRAC wallet)' : ''}`
       : 'has other code';
+  // the record too: a node a block behind must not bring an earlier step back
+  if (lc.startsWith('0xef0101') || (await recordOf(i))?.migrated) migButtons('btnHOldKey');
+  else if (BigInt(bal) === 0n && !S.funded.has(w.address)) migButtons('btnHMigFund');
+  else migButtons('btnHMigFund', 'btnHMigrate');
+  $('btnHMigFund').classList.toggle('secondary', !$('btnHMigrate').classList.contains('hidden'));
   kv('hMig', [['Address', explorer('address', w.address)], ['Balance', eth(bal)], ['State', esc(state)]]);
 }
 
@@ -797,33 +849,34 @@ async function refresh() {
 function bind() {
   for (const id of ['btnHStart', 'btnHSponsor', 'btnHFunder', 'btnHDevFund', 'btnHCopyFunder', 'btnHKey', 'btnHDeploy', 'btnHUse', 'btnHFund', 'btnHForget', 'btnHReview',
     'btnHSend', 'btnHMigEoa', 'btnHMigFund', 'btnHMigrate', 'btnHOldKey', 'btnHSettle']) $(id).dataset.needsNet = '1';
-  $('btnHSeedDownload').addEventListener('click', () => guard('seed file', downloadCurrentSeed));
-  $('btnHForget').addEventListener('click', () => guard('forget', forgetRecord));
-  $('btnHNewSeed').addEventListener('click', () => guard('new seed', newSeed));
+  const on = (id, label, fn, working) => $(id).addEventListener('click', (ev) => guard(label, fn, ev.currentTarget, working));
+  on('btnHSeedDownload', 'seed file', downloadCurrentSeed);
+  on('btnHForget', 'forget', forgetRecord);
+  on('btnHNewSeed', 'new seed', newSeed);
   $('hSeedFile').addEventListener('change', (ev) => {
     const file = ev.target.files?.[0];
     ev.target.value = '';
-    if (file) guard('import seed', () => importSeed(file));
+    if (file) guard('import seed', () => importSeed(file), ev.target);
   });
-  $('btnHStart').addEventListener('click', () => guard('create my account', start));
-  $('btnHSponsor').addEventListener('click', () => guard('devnet ETH', fundFromSponsor));
-  $('btnHFunder').addEventListener('click', () => guard('funding key', createFunder));
-  $('btnHDevFund').addEventListener('click', () => guard('dev ETH', () => devFund(requireFunder().address)));
-  $('btnHCopyFunder').addEventListener('click', () => guard('copy', async () => { await navigator.clipboard.writeText(requireFunder().address); log('address copied'); }));
-  $('btnHRefresh').addEventListener('click', () => guard('refresh', async () => {}));
-  $('btnHKey').addEventListener('click', () => guard('key', buildKey));
-  $('btnHDeploy').addEventListener('click', () => guard('deploy', deploy));
-  $('btnHUse').addEventListener('click', () => guard('use address', useExisting));
-  $('btnHFund').addEventListener('click', () => guard('fund', fundAccount));
-  $('btnHReview').addEventListener('click', () => guard('review', review));
-  $('btnHSend').addEventListener('click', () => guard('send', send));
-  $('btnHMigEoa').addEventListener('click', () => guard('throwaway address', createLegacy));
-  $('btnHMigFund').addEventListener('click', () => guard('fund', fundLegacy));
-  $('btnHMigrate').addEventListener('click', () => guard('migrate', migrate));
-  $('btnHOldKey').addEventListener('click', () => guard('old key', tryOldKey));
-  $('btnHSettle').addEventListener('click', () => guard('check', settleAll));
-  $('hIndex').addEventListener('change', () => guard('account', async () => {}));
-  $('hMigIndex').addEventListener('change', () => guard('account', async () => {}));
+  on('btnHStart', 'create my account', start, 'Starting…');
+  on('btnHSponsor', 'devnet ETH', fundFromSponsor, 'Asking for devnet ETH…');
+  on('btnHFunder', 'funding key', createFunder);
+  on('btnHDevFund', 'dev ETH', () => devFund(requireFunder().address));
+  on('btnHCopyFunder', 'copy', async () => { await navigator.clipboard.writeText(requireFunder().address); return 'Address copied.'; });
+  on('btnHRefresh', 'refresh', async () => {});
+  on('btnHKey', 'key', buildKey, 'Building the key, a few seconds…');
+  on('btnHDeploy', 'deploy', deploy, 'Deploying, up to a minute…');
+  on('btnHUse', 'use address', useExisting, 'Checking the address…');
+  on('btnHFund', 'fund', fundAccount, 'Sending devnet ETH, about 15 seconds…');
+  on('btnHReview', 'review', review, 'Preparing…');
+  on('btnHSend', 'send', send, 'Signing with leanSPHINCS and sending, about 15 seconds…');
+  on('btnHMigEoa', 'throwaway address', createLegacy);
+  on('btnHMigFund', 'fund', fundLegacy, 'Sending devnet ETH, about 15 seconds…');
+  on('btnHMigrate', 'migrate', migrate, 'Migrating, about 20 seconds…');
+  on('btnHOldKey', 'old key', tryOldKey, 'Trying the old ECDSA key…');
+  on('btnHSettle', 'check', settleAll, 'Checking…');
+  $('hIndex').addEventListener('change', (ev) => guard('account', async () => {}, ev.target));
+  $('hMigIndex').addEventListener('change', (ev) => guard('account', async () => {}, ev.target));
   for (const id of ['hTo', 'hAmount', 'hFrom', 'hReplace']) {
     $(id).addEventListener('input', () => { S.plan = null; $('hSendRow').classList.add('hidden'); $('hReview').innerHTML = ''; });
     $(id).addEventListener('change', () => { S.plan = null; $('hSendRow').classList.add('hidden'); $('hReview').innerHTML = ''; });

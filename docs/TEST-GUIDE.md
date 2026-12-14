@@ -48,9 +48,9 @@ Open https://qrac.me/daisugi/ (or run `.venv\Scripts\python tools/daisugi_sponso
 
 Open https://qrac.me/hegota/ (or run `.venv\Scripts\python tools/daisugi_sponsor.py dev --network hegota` and open http://127.0.0.1:8093/hegota/ for a local copy). No wallet extension and no faucet are needed.
 
-1. Click "Create my post-quantum account". The page creates 24 words if this browser has none (a `qrac-seed-….json` file downloads: keep it), gets 0.1 devnet ETH from the QRAC.me sponsor, builds your leanSPHINCS key and deploys the account with 0.05 devnet ETH. It takes about a minute and ends with "Done. Account 0 is yours at 0x…". If it stops, press it again: it continues where it stopped.
+1. Click "Create my post-quantum account"; each step shows under the button. The page creates 24 words if this browser has none (a `qrac-seed-….json` file downloads: keep it), gets 0.1 devnet ETH from the QRAC.me sponsor, builds your leanSPHINCS key and deploys the account with 0.05 devnet ETH. It takes about a minute and ends with "Done. Account 0 is yours at 0x…". If it stops, press it again: it continues where it stopped.
 2. Section 3: "Review" shows the frames (PROOF, VERIFY, VERIFY, SENDER) and 71,300 gas of validation; "Sign with leanSPHINCS and send" ends in "included", every frame ok, with a link to the explorer.
-3. Section 4 moves an ordinary address to a post-quantum key (after one send): create the throwaway address, fund it, migrate it. Its state becomes "delegates to … ECDSA off". "Try its old ECDSA key" then shows that the node refuses that key's transaction, or that no block includes it.
+3. Section 4 moves an ordinary address to a post-quantum key (after one send). It shows only the buttons of the step you are in: create the throwaway address, fund it, migrate it. Its state becomes "delegates to … ECDSA off". "Try its old ECDSA key" then says that the old key no longer works, at once or after watching five blocks (about a minute).
 
 ## 4. Current Ethereum, Sepolia (today)
 

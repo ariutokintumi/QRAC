@@ -40,7 +40,7 @@
       browser (your seed file downloads: keep it), gets 0.1 devnet ETH from QRAC.me, builds your leanSPHINCS key, and
       deploys your account with 0.05 devnet ETH in it. It takes about a minute. Then send from it in section 3.</p>
     <div class="row"><button id="btnHStart">Create my post-quantum account</button></div>
-    <p class="small" id="hStartStep"></p>
+    <p class="act hidden" id="hStartStep" data-notice role="status"></p>
   </section>
 
   <div class="banner"><b>hegota-devnet-0</b>, the Ethereum Foundation's devnet for the Hegotá upgrade: EIP-8141 frame
@@ -64,6 +64,7 @@
       <button id="btnHSeedDownload" class="secondary">Download seed file</button>
       <label class="m0"><input type="file" id="hSeedFile" accept=".json,.txt" class="hidden"><span class="pill clickable">Import seed file…</span></label>
     </div>
+    <p class="act hidden" data-notice role="status"></p>
     <p class="small muted">The same 24 words as the other pages of this site. Each account number gives its own
       leanSPHINCS key on this network.</p>
   </section>
@@ -79,6 +80,7 @@
       <button id="btnHCopyFunder" class="secondary">Copy address</button>
       <button id="btnHRefresh" class="secondary">Refresh</button>
     </div>
+    <p class="act hidden" data-notice role="status"></p>
     <p class="small muted">A throwaway ECDSA key kept in this browser. It pays to deploy your account and to fund it,
       and nothing else: it has no rights over your accounts. QRAC.me funds it once; the devnet faucet gives more.</p>
   </section>
@@ -98,6 +100,7 @@
       <button id="btnHForget" class="secondary hidden">Forget this record</button>
     </div>
     <div class="progress hidden" id="hProgress"><div></div></div>
+    <p class="act hidden" data-notice role="status"></p>
     <dl class="kv" id="hAcct"></dl>
     <p class="small muted">Building the key takes a few seconds. The account is a QRACProofAccount that stores
       keccak256 of your leanSPHINCS public key; it approves a transaction only when the protocol has checked your
@@ -117,6 +120,7 @@
     </div>
     <div id="hReview"></div>
     <div class="row hidden" id="hSendRow"><button id="btnHSend">Sign with leanSPHINCS and send</button></div>
+    <p class="act hidden" data-notice role="status"></p>
     <div id="hResult"></div>
   </section>
 
@@ -132,17 +136,20 @@
       <div><label for="hMigAmount">Fund it with (ETH)</label><input id="hMigAmount" value="0.01"></div>
     </div>
     <div class="row">
-      <button id="btnHMigEoa" class="secondary">Create the throwaway address</button>
-      <button id="btnHMigFund" class="secondary">Fund it from the funding key</button>
+      <button id="btnHMigEoa">Create the throwaway address</button>
+      <button id="btnHMigFund">Fund it from the funding key</button>
       <button id="btnHMigrate" class="danger">Migrate it (ECDSA off for good)</button>
       <button id="btnHOldKey" class="secondary">Try its old ECDSA key</button>
     </div>
+    <p class="act hidden" data-notice role="status"></p>
     <dl class="kv" id="hMig"></dl>
+    <p class="small muted">To move another address, change the account number.</p>
   </section>
 
   <section class="panel">
     <h2>Activity (this browser, leanSPHINCS)</h2>
     <div class="row"><button id="btnHSettle" class="secondary">Check pending transactions</button></div>
+    <p class="act hidden" data-notice role="status"></p>
     <div class="table-wrap"><table id="hActivity"></table></div>
     <p class="small muted">leanSPHINCS keeps no one-time keys, so another device with the same 24 words can sign
       too. This browser keeps the bytes it signed, to send them again for the same nonce, and counts its signatures

@@ -137,7 +137,7 @@ Working with an AI coding assistant? Point it to [AGENTS.md](AGENTS.md).
 
 ## Built with AI
 
-QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests (213 Python tests, 20 browser checks, 31 SDK browser checks).
+QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests (221 Python tests, 20 browser checks, 31 SDK browser checks).
 
 ## Support the project
 
