@@ -29,9 +29,9 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `apps/web/sdk/` | A copy of `packages/sdk/src` the site serves (`tools/sync_site_sdk.py`; only `eth.js` differs: it loads the vendored ethers). Do not edit it: change the SDK and sync |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
 | `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `frametx_sig.py` and `frametx_proof.py` (frame transaction codecs), `evm.py` (solc + local EVM) |
-| `tools/tests/` | 213 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
+| `tools/tests/` | 221 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
-| `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, deploy-lean, send, deploy-wallet, migrate with LMS or leanSPHINCS, inspect), ready for the launch |
+| `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, deploy-lean, send, deploy-wallet, migrate with LMS or leanSPHINCS, inspect) |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |
 | `deployments/` | Deployed addresses and transactions per chain |
 | `legacy/` | Earlier versions kept for reference (`erc8421-devnet-2026-11`: the first EIP-8141 frame account) |
@@ -45,7 +45,7 @@ From the repository root (Windows paths shown; use `/` elsewhere):
 .venv\Scripts\python tools/build_web_artifacts.py  # after changing a contract
 .venv\Scripts\python tools/gen_web_fixtures.py     # after changing a Python reference or an encoding
 py -m http.server 8080 --directory apps/web        # local site; open /test.html for the 20 browser checks
-.venv\Scripts\python tools/daisugi_sponsor.py dev  # local site with the Daisugi relay and sponsor on port 8093
+.venv\Scripts\python tools/daisugi_sponsor.py dev  # local site with the Daisugi relay and sponsor on port 8093 (--network hegota: hegota-devnet-0's)
 .venv\Scripts\python tools/hegota_site.py         # local site for /hegota/ against a local hegota-devnet-0 node, port 8098
 .venv\Scripts\python tools/sync_site_sdk.py       # after changing packages/sdk/src: copy it to apps/web/sdk
 .venv\Scripts\python tools/devnode.py              # local chain plus the site on port 8545
@@ -90,10 +90,10 @@ Each network has a profile that decides how a signed action reaches the chain:
 | `frame-sig-8250` | Daisugi | EIP-8141 transaction with the signature inside, one EIP-8250 nonce key per leaf |
 | `frame-proof` | hegota-devnet-0 | EIP-8141 transaction with a proof frame; no EIP-8250 |
 
-`frame-sig-8250` is live on Daisugi (`tools/daisugi.py`, `tools/qrac/frametx_sig.py`, `apps/web/js/frametx-sig.js`,
+`frame-sig-8250` ran on Daisugi until the devnet was shut down on 14 Dec 2026 (`tools/daisugi.py`, `tools/qrac/frametx_sig.py`, `apps/web/js/frametx-sig.js`,
 `apps/web/js/daisugi-app.js`, `deployments/701563864.md`);
-`frame-proof` is ready for the hegota-devnet-0 launch and not deployed yet (`tools/hegota.py`, `tools/qrac/frametx_proof.py`,
-`apps/web/js/frametx-proof.js`, `contracts/hegota/`, spec at EIPs commit `4ac9c0fd`, leanSPHINCS at `2a8d5a46`). Specs move fast: check the current EIP-8141 and EIP-8250 texts before changing
+`frame-proof` is live on hegota-devnet-0 (`tools/hegota.py`, `tools/qrac/frametx_proof.py`, `apps/web/js/hegota-app.js`,
+`contracts/hegota/`, `deployments/705632405.md`, spec at EIPs commit `2a8d5a46`). Specs move fast: check the current EIP-8141 and EIP-8250 texts before changing
 frame code.
 
 ## Style

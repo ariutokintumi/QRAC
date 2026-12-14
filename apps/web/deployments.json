@@ -36,5 +36,22 @@
    "usedNonceKey": "3",
    "note": "first QRAC account; nonce key 3 was used by tx 0x844a2d7d (health check of the EIP-8250 nonce manager reading)"
   }
+ },
+ "705632405": {
+  "name": "hegota-devnet-0",
+  "profile": "frame-proof",
+  "chainId": 705632405,
+  "rpc": "https://rpc.hegota-devnet-0.ethpandaops.io",
+  "explorer": "https://dora.hegota-devnet-0.ethpandaops.io",
+  "relay": "/rpc/hegota",
+  "sponsor": "/api/hegota/fund",
+  "faucet": "https://faucet.hegota-devnet-0.ethpandaops.io",
+  "frameOps": "0xb303D3A879C7FEDE97fD1C023ce4decc634C8295",
+  "verifier": "0x959187C2Afd232835c568Ab0097F45aEb51f7481",
+  "wallet": "0xd00281746013ae5B6c748Dca8e921Ed4066d67b6",
+  "referenceAccount": {
+   "address": "0x5F3D3A1997aEbf657daC27575E6b55891b66D675",
+   "note": "first QRAC account here (leanSPHINCS); first send 0x60b5613c"
+  }
  }
 }

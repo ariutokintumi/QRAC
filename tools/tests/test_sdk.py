@@ -44,9 +44,10 @@ class SdkTest(unittest.TestCase):
         module = read(SDK, "src", "networks.js")
         found = dict(re.findall(r"(\w+): '(0x[0-9a-fA-F]{40})'", module))  # last value per name: check per network
         blocks = {int(m.group(1)): m.group(2) for m in re.finditer(r"(\d+): Object\.freeze\(\{(.*?)\}\)", module, re.S)}
-        self.assertEqual(sorted(blocks), [11155111, 701563864])
+        self.assertEqual(sorted(blocks), [11155111, 701563864, 705632405])
         pairs = {11155111: {"verifier": "verifier", "factory": "factory", "implementation": "implementation"},
-                 701563864: {"verifier": "verifier", "factory": "frameFactory", "implementation": "frameImplementation"}}
+                 701563864: {"verifier": "verifier", "factory": "frameFactory", "implementation": "frameImplementation"},
+                 705632405: {"verifier": "verifier", "frameOps": "frameOps", "wallet": "wallet"}}
         for chain, names in pairs.items():
             values = dict(re.findall(r"(\w+): '(0x[0-9a-fA-F]{40})'", blocks[chain]))
             for sdk_name, deployed_name in names.items():

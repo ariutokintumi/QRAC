@@ -4,23 +4,30 @@
 //  - The network comes from ../deployments.json: the entry with profile "frame-proof" whose chain id the relay
 //    answers. Every RPC call goes through this site's relay (same origin); nothing else is contacted.
 //  - The leanSPHINCS key of (chain, account number) comes from the 24 words (built in a worker), as in the SDK.
-//  - A throwaway funding key made here pays to deploy and fund accounts. It gets no rights over them.
+//  - A throwaway funding key made here pays to deploy and fund accounts. It gets no rights over them. The site's
+//    sponsor (tools/daisugi_sponsor.py --network hegota) gives it 0.1 devnet ETH once, after a small proof of work.
 //  - leanSPHINCS is stateless: no one-time keys. The SDK journal (this browser) keeps the signed bytes for re-sends
 //    and counts the key's signatures against its limit.
 //  - The EIP-7851 demo moves a throwaway address made here: browser wallets cannot sign that transaction yet.
 
-import { SigningKey, Wallet, formatEther, getAddress, keccak256, parseEther } from '../sdk/eth.js';
+import { SigningKey, Wallet, formatEther, getAddress, getCreateAddress, keccak256, parseEther } from '../sdk/eth.js';
 import * as HG from '../sdk/hegota.js';
 import * as P from '../sdk/frametx-proof.js';
 import * as RPC from '../sdk/rpc.js';
 import * as SJ from '../sdk/journal.js';
 import * as SEED from '../sdk/seed.js';
 import { generateMnemonic, mnemonicToSeed } from '../sdk/bip39.js';
+import { sha256 } from '../sdk/sha256.js';
 
 const $ = (id) => document.getElementById(id);
 const SEED_KEY = 'qrac.v1.mnemonic'; // the 24 words, shared with the other pages of this site
 const PREFIX = 'qrac.v1.hegota.';
 const MAX_INDEX = 2 ** 31 - 1;
+const SPONSOR_POW_BITS = 20;
+const START_AMOUNT = parseEther('0.05'); // what "Create my post-quantum account" puts in the account
+const DEPLOY_BUDGET = parseEther('0.03'); // a deployment uses about 8.5 million gas
+const MIN_FUNDING = parseEther('0.01'); // the sponsor funds only a key below this
+const OLD_KEY_BLOCKS = 5; // blocks to watch an old-key transaction that a node's pool took
 const S = { net: null, rpc: null, chainId: null, mnemonic: null, fingerprint: null, journal: null, keys: new Map(), plan: null,
   planAccount: null, busy: false };
 
@@ -35,6 +42,7 @@ const code = (s) => `<code>${esc(s)}</code>`;
 const short = (a) => (a ? `${a.slice(0, 8)}…${a.slice(-6)}` : '');
 const eth = (wei) => `${esc(formatEther(BigInt(wei)))} ETH`;
 const explain = (e) => RPC.explain(e);
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const hex = (u8) => '0x' + [...u8].map((b) => b.toString(16).padStart(2, '0')).join('');
 function kv(id, rows) {
   $(id).innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join(''); // values are escaped by the caller
@@ -75,6 +83,13 @@ function sameOrigin(p) {
   } catch {
     return null;
   }
+}
+
+/** A link to the network's explorer (kind: tx or address), or the plain text when the network lists none. */
+function explorer(kind, value, text = value) {
+  const base = S.net?.explorer;
+  if (typeof base !== 'string' || !/^https:\/\/[a-z0-9.-]+$/.test(base) || !/^0x[0-9a-fA-F]+$/.test(String(value))) return code(text);
+  return `<a href="${esc(`${base}/${kind}/${value}`)}" target="_blank" rel="noopener">${code(text)}</a>`;
 }
 
 function requireNet() {
@@ -280,7 +295,7 @@ function funder() {
 
 function requireFunder() {
   const f = funder();
-  if (!f) throw new Error('create the funding key first, and fund it from the devnet faucet');
+  if (!f) throw new Error('create the funding key first');
   return f;
 }
 
@@ -288,6 +303,7 @@ async function renderFunder() {
   const f = funder();
   $('btnHFunder').classList.toggle('hidden', !!f);
   $('btnHDevFund').classList.toggle('hidden', !(sameOrigin(S.net?.devFaucet) && f));
+  $('btnHSponsor').classList.toggle('hidden', !(sameOrigin(S.net?.sponsor) && f));
   const faucet = S.net?.faucet;
   $('hFaucet').classList.toggle('hidden', !(typeof faucet === 'string' && faucet.startsWith('https://')));
   if (typeof faucet === 'string' && faucet.startsWith('https://')) $('hFaucet').href = faucet;
@@ -296,7 +312,7 @@ async function renderFunder() {
     return;
   }
   const bal = await S.rpc('eth_getBalance', [f.address, 'latest']);
-  kv('hFunder', [['Address', code(f.address)], ['Balance', eth(bal)]]);
+  kv('hFunder', [['Address', explorer('address', f.address)], ['Balance', eth(bal)]]);
 }
 
 async function createFunder() {
@@ -315,6 +331,111 @@ async function devFund(address) {
   log(`1 dev ETH sent to ${address}: ${out.txHash || ''}`);
 }
 
+const balanceOf = async (address) => BigInt(await S.rpc('eth_getBalance', [address, 'latest']));
+
+/** Small proof of work bound to the chain, the address and the UTC day, so a plain script does not drain the sponsor. */
+async function proofOfWork(address, day) {
+  const big = (n, bytes) => BigInt(n).toString(16).padStart(bytes * 2, '0');
+  const prefix = new Uint8Array([...new TextEncoder().encode('QRAC.Sponsor.v1'),
+    ...(big(S.chainId, 8) + address.slice(2) + big(day, 4)).match(/../g).map((b) => parseInt(b, 16))]);
+  const buf = new Uint8Array(prefix.length + 8);
+  buf.set(prefix);
+  const view = new DataView(buf.buffer);
+  for (let n = 0; ; n++) {
+    view.setUint32(prefix.length + 4, n); // the work needs about 2^20 tries: the high half stays 0
+    const d = sha256(buf);
+    if ((((d[0] << 24) | (d[1] << 16) | (d[2] << 8) | d[3]) >>> (32 - SPONSOR_POW_BITS)) === 0) return n;
+    if (n % 20000 === 19999) await sleep(0);
+  }
+}
+
+/** 0.1 devnet ETH from this site's sponsor to the funding key, once per key. Returns when it is in the key's balance. */
+async function fundFromSponsor() {
+  const url = sameOrigin(S.net?.sponsor);
+  if (!url) throw new Error('no sponsor for this network here: use the devnet faucet');
+  const f = requireFunder();
+  const before = await balanceOf(f.address);
+  if (before >= MIN_FUNDING) throw new Error(`the funding key already has ${formatEther(before)} ETH`);
+  log('asking QRAC.me for devnet ETH (a few seconds of proof of work first)…');
+  const day = Math.floor(Date.now() / 86400000);
+  const nonce = await proofOfWork(f.address, day);
+  let res;
+  try {
+    res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ chainId: String(S.chainId), address: f.address, day, nonce }) });
+  } catch (e) {
+    throw new Error(`the sponsor is not reachable (${explain(e)}): use the devnet faucet`);
+  }
+  const out = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+  if (!res.ok || out.error) throw new Error(`the sponsor declined: ${out.error || res.status}. You can also use the devnet faucet`);
+  log(`QRAC.me sent ${out.amount || 'devnet ETH'} to the funding key: ${out.txHash}`);
+  for (let i = 0; i < 60; i++) {
+    if (await balanceOf(f.address).catch(() => 0n) > before) return;
+    const r = out.txHash ? await S.rpc('eth_getTransactionReceipt', [out.txHash]).catch(() => null) : null;
+    if (r && Number(r.status) === 0) throw new Error('the sponsor\'s transfer failed on chain: try again');
+    await sleep(3000);
+  }
+  throw new Error('the sponsor\'s transfer is not visible yet: wait a minute and try again');
+}
+
+// ---- one click: words, funding key, devnet ETH, key and account -------------------------------------------------------------
+
+/** Everything up to an account that can send. Each step is skipped when it is already done, so it can be pressed again. */
+async function start() {
+  requireNet();
+  const step = (msg) => { $('hStartStep').textContent = msg; log(msg); };
+  try {
+    if (!S.mnemonic) {
+      step('Step 1 of 4: creating your 24 words. Your seed file downloads: keep it, it is the only way back to the account.');
+      await newSeed();
+    }
+    if (!funder()) await createFunder();
+    // an account already here: finish funding it, or say it is ready
+    let i = null;
+    for (const r of await records()) {
+      if (r.migrated || unmigrated(r)) continue;
+      if ((await S.rpc('eth_getCode', [r.address, 'latest'])) === '0x') {
+        throw new Error(`account ${r.accountIndex} has no code on this node now: wait a minute in case the node is behind. If `
+          + 'the devnet was reset, choose that account number in section 2 and use "Forget this record"');
+      }
+      if ((await balanceOf(r.address)) > 0n) {
+        $('hIndex').value = r.accountIndex;
+        step(`Account ${r.accountIndex} is ready at ${r.address}: send from it in section 3.`);
+        return;
+      }
+      i = r.accountIndex;
+      break;
+    }
+    const make = i == null;
+    if (make) for (i = 0; legacy(i) || await recordOf(i); i++);
+    $('hIndex').value = i;
+    const need = make ? DEPLOY_BUDGET : MIN_FUNDING;
+    const has = await balanceOf(funder().address);
+    if (has < need) {
+      if (has >= MIN_FUNDING) {
+        throw new Error(`the funding key has ${formatEther(has)} ETH and this needs ${formatEther(need)}: add devnet ETH to it from the faucet in section 1`);
+      }
+      step('Step 2 of 4: getting free devnet ETH from QRAC.me…');
+      await fundFromSponsor();
+    }
+    if (make) {
+      step('Step 3 of 4: building your leanSPHINCS key and deploying the account (up to a minute)…');
+      await deployAccount(i);
+    }
+    step('Step 4 of 4: putting devnet ETH in the account…');
+    const rec = await recordOf(i);
+    if ((await balanceOf(rec.address)) === 0n) {
+      const left = await balanceOf(funder().address);
+      await fundRecord(rec, left >= START_AMOUNT + MIN_FUNDING * 2n ? START_AMOUNT : left / 2n);
+    }
+    step(`Done. Account ${i} is yours at ${rec.address}, with no ECDSA key over it. Send from it in section 3. Check that you `
+      + 'have your seed file: some phone apps block the download, and "Download seed file" below gives it again.');
+  } catch (e) {
+    $('hStartStep').textContent = `Stopped: ${explain(e)}. What is done is kept: pressing the button again continues from there.`;
+    throw e;
+  }
+}
+
 // ---- 2 · the account ---------------------------------------------------------------------------------------------------
 
 async function buildKey() {
@@ -326,23 +447,67 @@ async function buildKey() {
 async function deploy() {
   requireNet();
   requireSeed();
-  const f = requireFunder();
+  requireFunder();
   const i = accountNumber('hIndex');
   const rec = await recordOf(i);
   if (rec) throw new Error(`account ${i} of this seed is already ${rec.address} on this network`);
   if (legacy(i)) throw new Error(`account number ${i} is the throwaway address of section 4: pick another number`);
   const amount = parseEther(String($('hDeployAmount').value || '0'));
   if (!window.confirm(`Deploy account ${i} with your leanSPHINCS key, paid by the funding key, and send it ${formatEther(amount)} ETH?`)) return;
+  await deployAccount(i);
+  if (amount > 0n) await fundRecord(await recordOf(i), amount);
+}
+
+/** Check the account on chain and record it in this browser's journal; a node may be a block behind, so it insists. */
+async function recordAccount(address, i, tries = 8) {
+  for (let t = 1; ; t++) {
+    try {
+      await (await account(address, i)).open();
+      return;
+    } catch (e) {
+      if (t >= tries) throw e;
+      await sleep(3000);
+    }
+  }
+}
+
+/** An account this funding key already deployed with this seed's key `i` and that never got recorded (the page was
+ *  closed, or the node stopped answering): its address follows from the funding key and its nonces. */
+async function deployedBefore(f, i) {
+  const nonce = Number(BigInt(await S.rpc('eth_getTransactionCount', [f.address, 'latest'])));
+  const codes = await Promise.all(Array.from({ length: Math.min(nonce, 30) }, (_, n) => getCreateAddress({ from: f.address, nonce: nonce - 1 - n }))
+    .map(async (a) => [a, await S.rpc('eth_getCode', [a, 'latest'])]));
+  for (const [a, c] of codes) {
+    if (c === '0x') continue;
+    try {
+      await recordAccount(a, i, 1); // refuses an account that does not hold this key
+      return a;
+    } catch {
+      // another account number's, or a node that does not answer: deploying again is safe, only devnet ETH
+    }
+  }
+  return null;
+}
+
+/** Deploy account number `i` with this seed's key, paid by the funding key, and record it in this browser's journal. */
+async function deployAccount(i) {
+  const f = requireFunder();
   const k = await key(i);
+  const found = await deployedBefore(f, i);
+  if (found) {
+    log(`account ${i} was already deployed at ${found}: using it`);
+    return;
+  }
   log(`deploying account ${i}…`);
   const d = await HG.deployLeanAccount({ rpc: S.rpc, chainId: S.chainId, wallet: f, verifier: S.net.verifier, frameOps: S.net.frameOps,
     mnemonic: S.mnemonic, accountIndex: i, leanKey: k, pollMs: 2000 });
   log(`account ${i} deployed at ${d.address} (${d.gasUsed.toLocaleString()} gas, tx ${d.txHash})`);
-  await (await account(d.address, i)).open(); // records it in this browser's journal
-  if (amount > 0n) {
-    const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: f, to: d.address, value: amount, pollMs: 2000 });
-    log(`funded ${d.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
-  }
+  await recordAccount(d.address, i);
+}
+
+async function fundRecord(rec, amount) {
+  const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: requireFunder(), to: rec.address, value: amount, pollMs: 2000 });
+  log(`funded ${rec.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
 }
 
 async function forgetRecord() {
@@ -366,14 +531,13 @@ async function useExisting() {
 }
 
 async function fundAccount() {
-  const f = requireFunder();
+  requireFunder();
   const i = accountNumber('hIndex');
   const rec = await recordOf(i);
   if (!rec) throw new Error(`account ${i} is not deployed (or not known in this browser) yet`);
   const amount = parseEther(String($('hDeployAmount').value || '0'));
   if (amount <= 0n) throw new Error('enter an amount above 0');
-  const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: f, to: rec.address, value: amount, pollMs: 2000 });
-  log(`funded ${rec.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
+  await fundRecord(rec, amount);
 }
 
 async function renderAccount() {
@@ -405,7 +569,7 @@ async function renderAccount() {
     return;
   }
   const st = await (await account(rec.address, i, false)).state();
-  rows.push(['Address', code(rec.address) + (rec.migrated ? ' <span class="pill">migrated address</span>' : '')],
+  rows.push(['Address', explorer('address', rec.address) + (rec.migrated ? ' <span class="pill">migrated address</span>' : '')],
     ['Balance', eth(st.balance)], ['Nonce', esc(st.nonce)], ['Scheme', st.scheme === 2 ? 'leanSPHINCS (2)' : `<span class="pill bad">${esc(st.scheme)}</span>`],
     ['Signatures', `${esc(st.signed ?? 0)} of ${esc(HG.LEAN_SIGNATURE_LIMIT.toLocaleString())} (this browser)`]);
   kv('hAcct', rows);
@@ -480,7 +644,7 @@ async function send() {
   const verdict = r.ok === true ? '<span class="pill ok">included</span>'
     : r.ok === false ? '<span class="pill bad">a frame failed</span>'
       : '<span class="pill warn">included; this node does not report frame statuses</span>';
-  $('hResult').innerHTML = `<dl class="kv"><dt>Transaction</dt><dd>${code(r.hash)}</dd>
+  $('hResult').innerHTML = `<dl class="kv"><dt>Transaction</dt><dd>${explorer('tx', r.hash)}</dd>
     <dt>Result</dt><dd>${verdict} ${esc(frames)}</dd>
     <dt>Gas used</dt><dd>${esc(Number(BigInt(r.receipt.gasUsed)).toLocaleString())}</dd></dl>`;
 }
@@ -549,12 +713,28 @@ async function tryOldKey() {
   const base = BigInt(head.baseFeePerGas || 0);
   const raw = await w.signTransaction({ type: 2, chainId: BigInt(S.chainId), nonce: Number(BigInt(nonce)), to: w.address, value: 0n, gasLimit: 21_000n,
     maxFeePerGas: 2n * base + HG.PRIORITY_FEE, maxPriorityFeePerGas: HG.PRIORITY_FEE });
+  let h;
   try {
-    const h = await S.rpc('eth_sendRawTransaction', [raw]);
-    log(`WARNING the node accepted a transaction signed by the old ECDSA key: ${h}. Has this address migrated?`);
+    h = await S.rpc('eth_sendRawTransaction', [raw]);
   } catch (e) {
-    log(`the node refused a transaction signed by the old ECDSA key, as EIP-7851 requires after the migration: ${explain(e)}`);
+    log(/7851|ecdsa|delegat|disabled|eoa|invalid sender/i.test(explain(e))
+      ? `the node refused a transaction signed by the old ECDSA key, as EIP-7851 requires after the migration: ${explain(e)}`
+      : `inconclusive: the node did not take the old key's transaction, for another reason (${explain(e)})`);
+    return;
   }
+  // some nodes (Nimbus) keep it in their pool without checking EIP-7851: what counts is that no block can include it
+  log(`this node's pool took the old key's transaction (${h}) without checking EIP-7851. Watching ${OLD_KEY_BLOCKS} blocks: none may include it…`);
+  const from = BigInt(head.number);
+  for (let i = 0; i < 60; i++) {
+    await sleep(3000);
+    const [r, n] = await Promise.all([S.rpc('eth_getTransactionReceipt', [h]), S.rpc('eth_blockNumber')]).catch(() => [null, from]);
+    if (r) throw new Error(`a block included a transaction signed by the old ECDSA key (${h}): ECDSA is not off for this address`);
+    if (BigInt(n) >= from + BigInt(OLD_KEY_BLOCKS)) {
+      log(`not included ${OLD_KEY_BLOCKS} blocks later, and the address's code is the ECDSA-off delegation of EIP-7851 (0xef0101…)`);
+      return;
+    }
+  }
+  throw new Error('no new blocks to check the old key with: try again later');
 }
 
 async function renderMig() {
@@ -574,7 +754,7 @@ async function renderMig() {
   const state = lc === '0x' ? 'an ordinary address: its ECDSA key controls it'
     : lc.startsWith('0xef0101') ? `delegates to ${short('0x' + lc.slice(8))}: ECDSA off${S.net.wallet && lc === ('0xef0101' + S.net.wallet.slice(2)).toLowerCase() ? ' (QRAC wallet)' : ''}`
       : 'has other code';
-  kv('hMig', [['Address', code(w.address)], ['Balance', eth(bal)], ['State', esc(state)]]);
+  kv('hMig', [['Address', explorer('address', w.address)], ['Balance', eth(bal)], ['State', esc(state)]]);
 }
 
 // ---- activity ----------------------------------------------------------------------------------------------------------
@@ -591,7 +771,7 @@ async function renderActivity() {
   $('hActivity').innerHTML = rows.length
     ? '<tr><th>Account</th><th>Nonce</th><th>Status</th><th>What</th><th>Transaction</th></tr>'
       + rows.slice(0, 40).map(({ a, x }) => `<tr><td>#${esc(a.accountIndex)} ${esc(short(a.address))}</td><td>${esc(x.nonce)}</td>`
-        + `<td>${esc(x.status)}</td><td>${esc(x.summary || '')}</td><td>${code(short(x.txHash || ''))}</td></tr>`).join('')
+        + `<td>${esc(x.status)}</td><td>${esc(x.summary || '')}</td><td>${x.txHash ? explorer('tx', x.txHash, short(x.txHash)) : ''}</td></tr>`).join('')
     : '<tr><td class="muted">nothing signed in this browser yet</td></tr>';
 }
 
@@ -615,7 +795,7 @@ async function refresh() {
 }
 
 function bind() {
-  for (const id of ['btnHFunder', 'btnHDevFund', 'btnHCopyFunder', 'btnHKey', 'btnHDeploy', 'btnHUse', 'btnHFund', 'btnHForget', 'btnHReview',
+  for (const id of ['btnHStart', 'btnHSponsor', 'btnHFunder', 'btnHDevFund', 'btnHCopyFunder', 'btnHKey', 'btnHDeploy', 'btnHUse', 'btnHFund', 'btnHForget', 'btnHReview',
     'btnHSend', 'btnHMigEoa', 'btnHMigFund', 'btnHMigrate', 'btnHOldKey', 'btnHSettle']) $(id).dataset.needsNet = '1';
   $('btnHSeedDownload').addEventListener('click', () => guard('seed file', downloadCurrentSeed));
   $('btnHForget').addEventListener('click', () => guard('forget', forgetRecord));
@@ -625,6 +805,8 @@ function bind() {
     ev.target.value = '';
     if (file) guard('import seed', () => importSeed(file));
   });
+  $('btnHStart').addEventListener('click', () => guard('create my account', start));
+  $('btnHSponsor').addEventListener('click', () => guard('devnet ETH', fundFromSponsor));
   $('btnHFunder').addEventListener('click', () => guard('funding key', createFunder));
   $('btnHDevFund').addEventListener('click', () => guard('dev ETH', () => devFund(requireFunder().address)));
   $('btnHCopyFunder').addEventListener('click', () => guard('copy', async () => { await navigator.clipboard.writeText(requireFunder().address); log('address copied'); }));

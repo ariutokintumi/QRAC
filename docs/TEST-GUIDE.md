@@ -31,7 +31,9 @@ The card walks you through a short wizard, then shows the wallet. Its second tab
 
 "Advanced options (Dev mode)" at the bottom of the card, or the switch, takes you to the full interface with the same account.
 
-## 3. Daisugi, the post-quantum devnet (User mode)
+## 3. Daisugi, the post-quantum devnet (User mode), offline since 14 Dec 2026
+
+The devnet was shut down on 14 Dec 2026: the page says so and links to hegota-devnet-0 (section 3b). These steps are kept for reference.
 
 Open https://qrac.me/daisugi/ (or run `.venv\Scripts\python tools/daisugi_sponsor.py dev` and open http://127.0.0.1:8093/daisugi/ for a local copy). Daisugi is the Ethereum Foundation's post-quantum devnet. No wallet extension is needed: the account checks its own post-quantum signature and pays its own gas.
 
@@ -41,6 +43,14 @@ Open https://qrac.me/daisugi/ (or run `.venv\Scripts\python tools/daisugi_sponso
 4. Second browser, same key file: open the page in another browser (or a private window) and load the same `qrac-seed-….json`. The page finds the accounts of the key and shows "Welcome back" with "Restore it from the chain". Click it only if no other device is still sending. It reads which one-time keys the chain shows as used, retires them plus 64 more, and sends a small restoring transaction from the account to itself (about 0.001 devnet ETH of gas). Afterwards the wallet opens and can send.
 5. "Use another key file": under the wallet (and on the create and welcome screens) the page shows which key is loaded, by the id in the file name (`qrac-seed-<id>.json`). Pick another file and confirm: a copy of the replaced key downloads first, so you can switch back.
 6. Dev mode (the switch at the top right): "Review" shows a table of the frames, "Sign with a one-time key and send" sends them, Activity lists the transactions of this browser, and the Journal panel has "Download journal" and "Import journal…" (the journal records which one-time keys were used and holds no secrets).
+
+## 3b. hegota-devnet-0, the devnet of the Hegota upgrade
+
+Open https://qrac.me/hegota/ (or run `.venv\Scripts\python tools/daisugi_sponsor.py dev --network hegota` and open http://127.0.0.1:8093/hegota/ for a local copy). No wallet extension and no faucet are needed.
+
+1. Click "Create my post-quantum account". The page creates 24 words if this browser has none (a `qrac-seed-….json` file downloads: keep it), gets 0.1 devnet ETH from the QRAC.me sponsor, builds your leanSPHINCS key and deploys the account with 0.05 devnet ETH. It takes about a minute and ends with "Done. Account 0 is yours at 0x…". If it stops, press it again: it continues where it stopped.
+2. Section 3: "Review" shows the frames (PROOF, VERIFY, VERIFY, SENDER) and 71,300 gas of validation; "Sign with leanSPHINCS and send" ends in "included", every frame ok, with a link to the explorer.
+3. Section 4 moves an ordinary address to a post-quantum key (after one send): create the throwaway address, fund it, migrate it. Its state becomes "delegates to … ECDSA off". "Try its old ECDSA key" then shows that the node refuses that key's transaction, or that no block includes it.
 
 ## 4. Current Ethereum, Sepolia (today)
 
@@ -74,7 +84,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 213 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 221 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -88,7 +98,7 @@ answers, the hegota-devnet-0 migrations and sends byte for byte, the journal, se
 `tools/devnode.py` running too, 25: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
 EIP-1193 provider, against the real contracts on the local chain.
 
-To also run the Daisugi account flows on the real devnet (three more checks), start the server with
+To also run the Daisugi account flows on the real devnet (three more checks; not possible since the devnet was shut down on 14 Dec 2026), start the server with
 `--daisugi`: it relays to the Daisugi RPC and funds each new test account with 0.02 devnet ETH from the local throwaway
 key in `.devnet/daisugi/state.json`.
 
@@ -128,7 +138,7 @@ delegate wallet. With a seed in this browser: create the funding key and get 1 d
 in a few seconds, the account reads scheme leanSPHINCS and is funded); review and send (frames PROOF, VERIFY, VERIFY,
 SENDER; validation 71,300 gas; all frames ok); in section 4, create the throwaway address, fund it, migrate it (its state
 becomes "delegates to ... ECDSA off") and try its old key (the node refuses it); then send from the migrated address.
-On qrac.me, before the network is live, the page says it is not live yet and its buttons stay off. After the dev node
+When the site's relay does not answer, the page says so and its buttons stay off. After the dev node
 restarts (its chain starts empty), the page marks the contracts and the account "no code" and offers to forget the
 account's record; a migration is refused until a send is included on the new chain, since the old receipts are gone.
 

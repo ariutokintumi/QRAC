@@ -23,15 +23,15 @@ QRAC.me gives you a smart account whose only owner is a post-quantum key. You cr
 | Network | Status | How a transaction gets on-chain |
 |---|---|---|
 | Sepolia (and any EVM chain today) | **Live** | You sign the action with a one-time post-quantum key. Any wallet (Brave, MetaMask) delivers it and pays the gas, with no power over the account. |
-| Daisugi devnet (EIP-8141 with EIP-8250 keyed nonces) | **Live** (test network), in the browser at [qrac.me/daisugi](https://qrac.me/daisugi/) | Native frame transactions: the account verifies its own post-quantum signature and pays its own gas, and a new account creates itself with its first transaction. No ECDSA anywhere in the account. Evidence: [deployments/701563864.md](deployments/701563864.md). |
-| hegota-devnet-0 (EIP-8141 with proof frames, no EIP-8250) | **Ready for the launch** (not deployed yet; tested end to end on a local hegota-devnet-0 client) | The same idea on the network closest to the Hegota upgrade: the signature travels in a proof frame and the account approves when the protocol confirms the claim. An existing EOA can also keep its address and move to a post-quantum key for good (EIP-7851). With leanSPHINCS, which the protocol verifies itself, sends and the migration go through the public mempool; an LMS claim checked by a contract is over its validation limit for now. Contracts, transaction encoder and command-line tool: [contracts/hegota](contracts/hegota/README.md). The page [qrac.me/hegota](https://qrac.me/hegota/) (leanSPHINCS accounts, sends and the EIP-7851 move, on the SDK) starts working when the network is live. |
+| Daisugi devnet (EIP-8141 with EIP-8250 keyed nonces) | **Offline** since 14 Dec 2026 (devnet shut down); it ran there from 9 Dec | Native frame transactions: the account verifies its own post-quantum signature and pays its own gas, and a new account creates itself with its first transaction. No ECDSA anywhere in the account. Records: [deployments/701563864.md](deployments/701563864.md). |
+| hegota-devnet-0 (EIP-8141 with proof frames, no EIP-8250) | **Live** (test network), in the browser at [qrac.me/hegota](https://qrac.me/hegota/) | The network closest to the Hegota upgrade: the signature travels in a proof frame and the account approves when the protocol confirms the claim. The accounts sign with leanSPHINCS, which the protocol verifies itself, so sends go through the public mempool. An existing EOA can also keep its address and move to a post-quantum key for good (EIP-7851). An LMS claim checked by a contract is over the mempool's validation limit for now. Evidence: [deployments/705632405.md](deployments/705632405.md). Contracts, transaction encoder and command-line tool: [contracts/hegota](contracts/hegota/README.md). |
 | EIP-8141 devnet, November 2026 | **Legacy** (offline) | The first working frame-transaction version, kept for reference in [legacy/erc8421-devnet-2026-11](legacy/erc8421-devnet-2026-11/README.md). |
 
 ## Roadmap
 
 - **Wallet:** one site with a simple User mode and a full Developer mode, and one version per network (Sepolia and each post-quantum test network, with and without EIP-8250).
 - **SDK:** [@qrac/sdk](packages/sdk/README.md) 0.1.0 has the core: LMS keys from 24 words, the one-time-key journal with pluggable storage, password-encrypted seed files, the Sepolia account flows (send, rotate, restore from the chain), the Daisugi account flows (an account that creates itself and pays its own gas, no ECDSA), the hegota-devnet-0 flows (including moving an existing address to QRAC with EIP-7851, with LMS or leanSPHINCS), leanSPHINCS keys, an EIP-1193 provider for dApps, and the transaction formats of each network. Next: Node agents and MetaMask Snaps.
-- **Second signature scheme:** leanSPHINCS (stateless, verified natively by EIP-8141 networks) next to LMS: implemented in Python and in the SDK, matching its specification's known answers; next, in the wallet pages.
+- **Second signature scheme:** leanSPHINCS (stateless, verified natively by EIP-8141 networks) next to LMS: in Python, in the SDK and in the hegota-devnet-0 page, matching its specification's known answers.
 - **Seed encryption:** an optional password to encrypt the seed stored in the browser (the format is in the SDK).
 
 ## Live evidence
@@ -40,6 +40,9 @@ QRAC.me gives you a smart account whose only owner is a post-quantum key. You cr
 |---|---|
 | PQ-signed transfer from a QRAC.me account on Sepolia | [0x0538b564…abb5c](https://sepolia.etherscan.io/tx/0x0538b564be006bfb5d70cd8b0d1d2fa60045863fc53fa41ef6d60735005abb5c) |
 | Account minted through the factory on Sepolia (738k gas instead of 10.5M) | [records](deployments/11155111.md) |
+| First QRAC account on hegota-devnet-0 sends a leanSPHINCS-signed frame transaction through the public mempool | [0x60b5613c…8bcfc2f](https://dora.hegota-devnet-0.ethpandaops.io/tx/0x60b5613c07e88c27aa2f2ae489f0eb743b220a3900e71f852eca9032c8bcfc2f), [records](deployments/705632405.md) |
+| An ordinary address moves to a post-quantum key for good and keeps its address (EIP-7851, hegota-devnet-0) | [0x3586df45…c02b7ee8](https://dora.hegota-devnet-0.ethpandaops.io/tx/0x3586df45986df26b3c20963d77858099565f9d49bc9802962740cb6dc02b7ee8) |
+| Accounts that create themselves and pay their own gas on Daisugi | [records](deployments/701563864.md) |
 | Frame transactions on the November 2026 devnet (legacy) | [records](legacy/erc8421-devnet-2026-11/deployments/1337.md) |
 
 ## How it works
@@ -72,7 +75,7 @@ What QRAC.me does not claim: privacy, MEV protection, compatibility with apps th
 | Account action on Sepolia (one transfer) | about 507k gas |
 | Creating an account on Sepolia | 10.5M gas standalone, 738k gas minted (14x cheaper) |
 | Key tree in the browser | 1,024 keys in 1 to 3.5 s, one signature in a few ms |
-| Tests | 213 Python tests, 20 browser checks, 31 SDK browser checks |
+| Tests | 221 Python tests, 20 browser checks, 31 SDK browser checks |
 
 ## Try it
 

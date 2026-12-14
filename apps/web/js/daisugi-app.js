@@ -1144,7 +1144,7 @@ function bindDev() {
     S.relayOk = true;
   } catch (e) {
     log(`Relay check failed: ${explain(e)}`);
-    if ($('netPill')) { $('netPill').textContent = 'Daisugi relay not reachable'; $('netPill').className = 'pill bad'; }
+    if ($('netPill')) { $('netPill').textContent = 'Daisugi: offline'; $('netPill').className = 'pill bad'; }
   }
   bindDev();
   if (S.relayOk) await refresh();
@@ -1218,5 +1218,5 @@ function bindDev() {
     refresh, explain, explorerTx, explorerAddr,
   };
   window.dispatchEvent(new Event('qrac:ready'));
-  log(S.relayOk ? 'Ready (Daisugi devnet).' : 'The Daisugi relay is not reachable.');
+  log(S.relayOk ? 'Ready (Daisugi devnet).' : 'Daisugi does not answer: the devnet was shut down on 14 Dec 2026.');
 })().catch((e) => log('Startup failed: ' + explain(e)));

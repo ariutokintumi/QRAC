@@ -1,21 +1,28 @@
 """
-QRAC.me sponsor for the Daisugi devnet (chain 701563864): sends a fixed amount of devnet ETH (default 0.1) once to the
-predicted address of each new QRAC account, so the account's first frame transaction can create it and pay its own
-gas. The transfer is an ordinary devnet transaction signed by the sponsor's throwaway key: it gives the sponsor no right
-over the account (QRAC accounts only accept post-quantum signatures). Test network only.
+QRAC.me sponsor for the post-quantum devnets: sends a fixed amount of devnet ETH (default 0.1) once per address, so a
+visitor of the site needs no faucet. One process serves one network (--network, default daisugi):
 
-    serve   production: listens on 127.0.0.1 behind Caddy, answers POST /api/daisugi/fund
-    dev     local copy of the site: serves apps/web, relays POST /rpc/daisugi to the devnet RPC and answers
-            POST /api/daisugi/fund, all on one origin (http://127.0.0.1:8093)
+    daisugi   chain 701563864: the predicted address of a new QRAC account, whose first frame transaction creates it
+              and pays its own gas
+    hegota    chain 705632405 (hegota-devnet-0): the throwaway funding key of the site's /hegota/ page, which pays to
+              deploy the visitor's account and to fund it
 
-    .venv\\Scripts\\python tools/daisugi_sponsor.py dev
+The transfer is an ordinary devnet transaction signed by the sponsor's throwaway key: it gives the sponsor no right
+over any account (QRAC accounts only accept post-quantum signatures). Test networks only.
+
+    serve   production: listens on 127.0.0.1 behind Caddy, answers POST /api/<network>/fund
+    dev     local copy of the site: serves apps/web, relays POST /rpc/<network> to the devnet RPC and answers
+            POST /api/<network>/fund, all on one origin (http://127.0.0.1:8093)
+
+    .venv\\Scripts\\python tools/daisugi_sponsor.py dev [--network hegota]
     python3 -I -B tools/daisugi_sponsor.py serve --key-file /etc/qrac/daisugi-sponsor.key --state /var/lib/qrac/sponsor.json
 
 Request: POST, Content-Type application/json, Origin https://qrac.me (--origin), body
-{"chainId": "701563864", "publicKey": "0x…" (56-byte LMS H10/W4 public key), "day": <UTC day>, "nonce": <n>}
+{"chainId": "<chain>", "publicKey": "0x…" (daisugi: 56-byte LMS H10/W4 public key) or "address": "0x…" (hegota),
+ "day": <UTC day>, "nonce": <n>}
 Rules, checked in this order:
-  - the public key has the LMS_SHA256_M32_H10 / LMOTS_SHA256_N32_W4 header; the address is computed here (CREATE2 of
-    the factory's ERC-1167 clone of the known implementation, salt keccak256(publicKey));
+  - daisugi: the public key has the LMS_SHA256_M32_H10 / LMOTS_SHA256_N32_W4 header; the address is computed here
+    (CREATE2 of the factory's ERC-1167 clone of the known implementation, salt keccak256(publicKey));
   - proof of work: sha256("QRAC.Sponsor.v1" || chainId u64 || address || day u32 || nonce u64) has --pow-bits leading
     zero bits, for today's or yesterday's UTC day;
   - one funding per address, ever; the address has no code and less than 0.01 ETH;
@@ -53,8 +60,13 @@ from eth_utils import keccak, to_checksum_address
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-CHAIN_ID = 701563864
-UPSTREAM = "https://rpc.daisugi-devnet-0.ethpandaops.io"
+CHAIN_ID = 701563864  # Daisugi
+HEGOTA_CHAIN_ID = 705632405
+NETWORKS = {
+    "daisugi": {"chain": CHAIN_ID, "rpc": "https://rpc.daisugi-devnet-0.ethpandaops.io"},
+    "hegota": {"chain": HEGOTA_CHAIN_ID, "rpc": "https://rpc.hegota-devnet-0.ethpandaops.io"},
+}
+UPSTREAM = NETWORKS["daisugi"]["rpc"]
 PRIORITY_FEE = 2 * 10**9
 LMS_HEADER = bytes.fromhex("0000000600000003")  # LMS_SHA256_M32_H10, LMOTS_SHA256_N32_W4
 POW_DOMAIN = b"QRAC.Sponsor.v1"
@@ -104,8 +116,8 @@ def predict_address(factory: str, implementation: str, public_key: bytes) -> str
     return to_checksum_address(keccak(b"\xff" + bytes.fromhex(factory[2:]) + keccak(public_key) + keccak(init))[12:])
 
 
-def pow_ok(address: str, day: int, nonce: int, bits: int) -> bool:
-    d = hashlib.sha256(POW_DOMAIN + CHAIN_ID.to_bytes(8, "big") + bytes.fromhex(address[2:]) + day.to_bytes(4, "big")
+def pow_ok(address: str, day: int, nonce: int, bits: int, chain_id: int = CHAIN_ID) -> bool:
+    d = hashlib.sha256(POW_DOMAIN + chain_id.to_bytes(8, "big") + bytes.fromhex(address[2:]) + day.to_bytes(4, "big")
                        + nonce.to_bytes(8, "big")).digest()
     return int.from_bytes(d, "big") >> (256 - bits) == 0 if bits else True
 
@@ -134,29 +146,52 @@ def load_key(path: str) -> Account:
 
 
 class Sponsor:
+    """The Daisugi sponsor: funds the predicted address of a new QRAC account."""
+    chain_id = CHAIN_ID
+    transfer_gas = 21_000
+
+    def check_network(self, a):
+        """The network's own contracts (Daisugi: the factory that decides the addresses)."""
+        with open(a.deployments, encoding="utf-8") as f:
+            d = json.load(f)[str(self.chain_id)]
+        self.factory, self.implementation = d["frameFactory"], d["frameImplementation"]
+        impl = rpc(self.rpc_url, "eth_call", [{"to": self.factory, "data": "0x" + keccak(text="implementation()")[:4].hex()}, "latest"])
+        if to_checksum_address("0x" + impl[-40:]) != to_checksum_address(self.implementation):
+            sys.exit("the factory's implementation differs from deployments.json")
+
+    def target(self, body: dict) -> str:
+        """The address this request asks to fund."""
+        pk_hex = str(body.get("publicKey", ""))[:200]
+        try:
+            pk = bytes.fromhex(pk_hex[2:] if pk_hex.startswith("0x") else pk_hex)
+        except ValueError:
+            raise SponsorError("malformed request") from None
+        if len(pk) != 56 or pk[:8] != LMS_HEADER:
+            raise SponsorError("not a QRAC (LMS H10/W4) public key")
+        return predict_address(self.factory, self.implementation, pk)
+
     def __init__(self, a):
         self.rpc_url = a.rpc
         self.amount = int(float(a.amount) * 10**18)
         self.per_ip, self.per_day, self.bits = a.per_ip, a.per_day, a.pow_bits
         self.state_path = a.state
         self.acct = load_key(a.key_file)
-        with open(a.deployments, encoding="utf-8") as f:
-            d = json.load(f)[str(CHAIN_ID)]
-        self.factory, self.implementation = d["frameFactory"], d["frameImplementation"]
         self.lock = threading.Lock()
         self.next_nonce, self.sent_at = None, 0.0
-        self.registry = {"funded": {}, "signed": {}}
+        self.registry = {"chain": self.chain_id, "funded": {}, "signed": {}}
         if os.path.exists(self.state_path):
             with open(self.state_path, encoding="utf-8") as f:
                 self.registry = json.load(f)
             self.registry.setdefault("funded", {})
             self.registry.setdefault("signed", {})
+            # one registry per network: sharing it would forget who was paid (files from before this check are Daisugi's)
+            if self.registry.get("chain", CHAIN_ID if self.registry["funded"] else self.chain_id) != self.chain_id:
+                sys.exit(f"{self.state_path} belongs to another network: give this sponsor its own --state file")
+            self.registry["chain"] = self.chain_id
             self.save()  # prunes networks and bytes of past days
-        if int(rpc(self.rpc_url, "eth_chainId"), 16) != CHAIN_ID:
-            sys.exit("the RPC is not the Daisugi devnet")
-        impl = rpc(self.rpc_url, "eth_call", [{"to": self.factory, "data": "0x" + keccak(text="implementation()")[:4].hex()}, "latest"])
-        if to_checksum_address("0x" + impl[-40:]) != to_checksum_address(self.implementation):
-            sys.exit("the factory's implementation differs from deployments.json")
+        if int(rpc(self.rpc_url, "eth_chainId"), 16) != self.chain_id:
+            sys.exit(f"the RPC is not this sponsor's network (chain {self.chain_id})")
+        self.check_network(a)
         bal = int(rpc(self.rpc_url, "eth_getBalance", [self.acct.address, "latest"]), 16)
         print(f"sponsor {self.acct.address}: {bal / 1e18:.4f} ETH, {self.amount / 1e18} ETH per account, "
               f"{self.per_ip}/network/day, {self.per_day}/day, PoW {self.bits} bits", flush=True)
@@ -186,12 +221,19 @@ class Sponsor:
         os.replace(tmp, self.state_path)
 
     def _settle(self, address: str, rec: dict) -> dict | None:
-        """An address funded (or being funded) before. Returns the answer to give, or None when the earlier transfer
-        can never land (its nonce was used by another transfer and it has no receipt), so it may be signed again once."""
+        """An address funded (or being funded) before. Returns the answer to give, or None when the earlier transfer paid
+        nothing and never will (its nonce was used by another transfer and it has no receipt, or it was included and
+        reverted), so it may be signed again once."""
         if rec.get("mined"):
             raise SponsorError("this account was already funded once")
         answer = {"txHash": rec.get("tx"), "address": address, "amount": f"{self.amount / 1e18:g} ETH", "repeat": True}
-        if rec.get("tx") and rpc(self.rpc_url, "eth_getTransactionReceipt", [rec["tx"]]):
+        receipt = rpc(self.rpc_url, "eth_getTransactionReceipt", [rec["tx"]]) if rec.get("tx") else None
+        if receipt:
+            if receipt.get("status") in ("0x0", 0) and not rec.get("resent") \
+                    and int(rpc(self.rpc_url, "eth_getBalance", [address, "latest"]), 16) < 10**16:
+                rec["status"] = "failed"  # included, but the transfer reverted: nothing was paid
+                self.save()
+                return None
             rec.update(status="sent", mined=True)
             rec.pop("raw", None)
             self.save()
@@ -201,7 +243,8 @@ class Sponsor:
                 rpc(self.rpc_url, "eth_sendRawTransaction", [rec["raw"]])
             except SponsorError as e:
                 msg = str(e).lower()
-                if re.search(r"nonce (is )?too low|old ?nonce", msg):
+                # geth, Nethermind "nonce too low" / "old nonce"; Nimbus "Nonce for account too low"
+                if re.search(r"nonce( is| for account)? too low|old ?nonce", msg):
                     # Only once per address, and only well after the first attempt: a lagging or cached balance read
                     # must not turn into repeated payments.
                     if rec.get("resent") or time.time() - rec.get("at", 0) < RESEND_WAIT:
@@ -231,21 +274,17 @@ class Sponsor:
     def fund(self, body, ip: str) -> dict:
         if not isinstance(body, dict):
             raise SponsorError("malformed request")
-        if str(body.get("chainId")) != str(CHAIN_ID):
+        if str(body.get("chainId")) != str(self.chain_id):
             raise SponsorError("wrong chain")
-        pk_hex = str(body.get("publicKey", ""))[:200]
         try:
-            pk = bytes.fromhex(pk_hex[2:] if pk_hex.startswith("0x") else pk_hex)
             day, nonce = int(body.get("day")), int(body.get("nonce"))
         except (TypeError, ValueError, OverflowError):
             raise SponsorError("malformed request") from None
-        if len(pk) != 56 or pk[:8] != LMS_HEADER:
-            raise SponsorError("not a QRAC (LMS H10/W4) public key")
+        address = self.target(body)
         today = int(time.time() // 86400)
         if day not in (today, today - 1) or not 0 <= nonce < 2**64:
             raise SponsorError("stale or malformed proof of work")
-        address = predict_address(self.factory, self.implementation, pk)
-        if not pow_ok(address, day, nonce, self.bits):
+        if not pow_ok(address, day, nonce, self.bits, self.chain_id):
             raise SponsorError("proof of work does not match")
         net = network_of(ip)
         if not self.lock.acquire(timeout=5):
@@ -257,7 +296,7 @@ class Sponsor:
                 done = self._settle(address, rec)
                 if done is not None:
                     return done
-                # the earlier transfer can never land (no receipt, nonce taken, no funds): it may be sent again once
+                # the earlier transfer paid nothing and never will: it may be signed again once
             signed = self.registry.setdefault("signed", {})
             if signed.get(str(today), 0) >= self.per_day:
                 raise SponsorError("the daily limit of the sponsor is reached: use the devnet faucet")
@@ -275,7 +314,7 @@ class Sponsor:
             nonce_n = self._nonce()
             base = int(rpc(self.rpc_url, "eth_getBlockByNumber", ["latest", False])["baseFeePerGas"], 16)
             tx = self.acct.sign_transaction({
-                "chainId": CHAIN_ID, "type": 2, "nonce": nonce_n, "to": address, "value": self.amount, "gas": 21_000,
+                "chainId": self.chain_id, "type": 2, "nonce": nonce_n, "to": address, "value": self.amount, "gas": self.transfer_gas,
                 "maxFeePerGas": 2 * base + PRIORITY_FEE, "maxPriorityFeePerGas": PRIORITY_FEE, "data": b""})
             raw = "0x" + (tx.raw_transaction if hasattr(tx, "raw_transaction") else tx.rawTransaction).hex()
             h = "0x" + keccak(bytes.fromhex(raw[2:])).hex()
@@ -297,6 +336,22 @@ class Sponsor:
         return {"txHash": h, "address": address, "amount": f"{self.amount / 1e18:g} ETH"}
 
 
+class HegotaSponsor(Sponsor):
+    """The hegota-devnet-0 sponsor: funds the throwaway funding key of the /hegota/ page (an address without code)."""
+    chain_id = HEGOTA_CHAIN_ID
+    transfer_gas = 300_000  # a transfer that creates the recipient uses 204,600 here (EIP-8037 state gas)
+
+    def check_network(self, a):
+        pass  # the address comes in the request: no contract decides it
+
+    def target(self, body: dict) -> str:
+        address = str(body.get("address", ""))[:64]
+        if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address) or int(address, 16) < 2**32:  # no zero, precompile or verifier
+            raise SponsorError("not an address this sponsor funds")
+        return to_checksum_address(address)
+
+
+SPONSORS = {"daisugi": Sponsor, "hegota": HegotaSponsor}
 _PRINTABLE = re.compile(r"[^\x20-\x7e]")
 
 
@@ -312,7 +367,10 @@ else:  # Windows: Unix sockets are not available to Python
     UnixHTTPServer = None
 
 
-def make_handler(sponsor: Sponsor, static_dir: str | None, trust_proxy: bool, upstream: str, origins: set[str]):
+def make_handler(sponsor: Sponsor, static_dir: str | None, trust_proxy: bool, upstream: str, origins: set[str],
+                 network: str = "daisugi"):
+    fund_path, relay_path = f"/api/{network}/fund", f"/rpc/{network}"
+
     class Handler(SimpleHTTPRequestHandler):
         server_version = "qrac"
         sys_version = ""
@@ -359,7 +417,7 @@ def make_handler(sponsor: Sponsor, static_dir: str | None, trust_proxy: bool, up
             return self.rfile.read(n)
 
         def do_POST(self):
-            if self.path == "/api/daisugi/fund":
+            if self.path == fund_path:
                 if not (self.headers.get("Content-Type") or "").lower().startswith("application/json"):
                     self.reply(415, b'{"error":"JSON only"}')
                     return
@@ -380,7 +438,7 @@ def make_handler(sponsor: Sponsor, static_dir: str | None, trust_proxy: bool, up
                     sys.stderr.write(f"sponsor error: {type(e).__name__}\n")
                     self.reply(500, b'{"error":"sponsor error, try again later"}')
                 return
-            if static_dir is not None and self.path == "/rpc/daisugi":
+            if static_dir is not None and self.path == relay_path:
                 raw = self.body(MAX_RPC_BODY)
                 if raw is None:
                     return
@@ -416,7 +474,8 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("serve", "dev"):
         s = sub.add_parser(name)
-        s.add_argument("--rpc", default=UPSTREAM)
+        s.add_argument("--network", choices=sorted(NETWORKS), default="daisugi")
+        s.add_argument("--rpc", default=None, help="the devnet RPC (default: the network's public one)")
         s.add_argument("--amount", default="0.1")
         s.add_argument("--per-ip", type=int, default=5)
         s.add_argument("--per-day", type=int, default=5000)
@@ -431,21 +490,25 @@ def main():
     sv.add_argument("--unix-socket", default=None, help="listen on this Unix socket instead of --host/--port")
     sv.add_argument("--socket-mode", default="660", help="permissions of the socket file, octal (default 660)")
     dv = sub.choices["dev"]
-    dv.add_argument("--key-file", default=os.path.join(ROOT, ".devnet", "daisugi", "state.json"))
-    dv.add_argument("--state", default=os.path.join(ROOT, ".devnet", "daisugi", "sponsor-dev.json"))
+    dv.add_argument("--key-file", default=None, help="default: .devnet/<network>/state.json")
+    dv.add_argument("--state", default=None, help="default: .devnet/<network>/sponsor-dev.json")
     dv.add_argument("--static", default=os.path.join(ROOT, "apps", "web"))
     dv.add_argument("--host", default="127.0.0.1")
     dv.add_argument("--port", type=int, default=8093)
     a = p.parse_args()
     if not ipaddress.ip_address(a.host).is_loopback:
         sys.exit("listen on loopback only (127.0.0.1 or ::1): put Caddy in front")
+    a.rpc = a.rpc or NETWORKS[a.network]["rpc"]
+    if a.cmd == "dev":
+        a.key_file = a.key_file or os.path.join(ROOT, ".devnet", a.network, "state.json")
+        a.state = a.state or os.path.join(ROOT, ".devnet", a.network, "sponsor-dev.json")
     if a.cmd == "serve":
         origins = set(a.origin or ["https://qrac.me"])
     else:
         origins = {f"http://{h}:{a.port}" for h in ("127.0.0.1", "localhost")}
-    sponsor = Sponsor(a)
+    sponsor = SPONSORS[a.network](a)
     handler = make_handler(sponsor, a.static if a.cmd == "dev" else None, trust_proxy=a.cmd == "serve", upstream=a.rpc,
-                           origins=origins)
+                           origins=origins, network=a.network)
     if a.cmd == "serve" and a.unix_socket:
         if UnixHTTPServer is None:
             sys.exit("Unix sockets are not available on this system")
@@ -464,7 +527,7 @@ def main():
         srv = ThreadingHTTPServer((a.host, a.port), handler)
         srv.daemon_threads = True
         where = f"http://{a.host}:{a.port}"
-    print(f"{a.cmd}: {where}" + (" (site, /rpc/daisugi relay, /api/daisugi/fund)" if a.cmd == "dev" else " (/api/daisugi/fund)"), flush=True)
+    print(f"{a.cmd}: {where} (" + (f"site, /rpc/{a.network} relay, " if a.cmd == "dev" else "") + f"/api/{a.network}/fund)", flush=True)
     srv.serve_forever()
 
 

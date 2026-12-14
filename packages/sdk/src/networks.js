@@ -4,7 +4,7 @@
 //
 //   relay           Sepolia: an ordinary wallet delivers the LMS-signed action and pays gas (QRACAccount.execute).
 //   frame-sig-8250  Daisugi: EIP-8141 frame transaction, signature inside the VERIFY frame, EIP-8250 keyed nonces.
-//   frame-proof     hegota-devnet-0: EIP-8141 PROOF frames, no EIP-8250 (frametx-proof.js). Not deployed yet.
+//   frame-proof     hegota-devnet-0: EIP-8141 PROOF frames, no EIP-8250 (frametx-proof.js, hegota.js).
 
 export const PROFILE = { RELAY: 'relay', FRAME_SIG_8250: 'frame-sig-8250', FRAME_PROOF: 'frame-proof' };
 
@@ -28,6 +28,17 @@ export const NETWORKS = Object.freeze({
     verifier: '0x8AdF0e9Ef0739a4D502B54E5a44a834F96a82485',
     implementation: '0xb5683737d311F71b7a78d0eC59ab09bCCB044fab',
     factory: '0x96F12dA4773144d23cb5ECea18C97921f11DaE1D',
+  }),
+  705632405: Object.freeze({
+    chainId: 705632405,
+    name: 'hegota-devnet-0',
+    profile: PROFILE.FRAME_PROOF,
+    rpc: 'https://rpc.hegota-devnet-0.ethpandaops.io',
+    explorer: 'https://dora.hegota-devnet-0.ethpandaops.io',
+    faucet: 'https://faucet.hegota-devnet-0.ethpandaops.io',
+    verifier: '0x959187C2Afd232835c568Ab0097F45aEb51f7481',
+    frameOps: '0xb303D3A879C7FEDE97fD1C023ce4decc634C8295',
+    wallet: '0xd00281746013ae5B6c748Dca8e921Ed4066d67b6',
   }),
 });
 

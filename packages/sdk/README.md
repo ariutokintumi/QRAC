@@ -12,7 +12,7 @@ any wallet, dApp or agent that wants accounts whose only key is hash-based.
 - **Seed files**, plain or encrypted with a password (AES-256-GCM, PBKDF2).
 - **Account flows on Sepolia** (and any EVM chain): mint, send, cancel, rotate and restore from the chain, with
   every key-safety check of the wallet, and an **EIP-1193 provider** so any dApp can use the account.
-- **Account flows on Daisugi**, the EF devnet with [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame
+- **Account flows on Daisugi** (shut down on 14 Dec 2026), the EF devnet with [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame
   transactions: the account creates itself with its first transaction, pays its own gas and never touches ECDSA; send
   and restore from the chain, with the same checks as the wallet's Daisugi page.
 - **leanSPHINCS**, the stateless hash-based scheme EIP-8141 verifies natively (`LEANSPHINCS_VERIFIER`): keys from the
@@ -21,7 +21,7 @@ any wallet, dApp or agent that wants accounts whose only key is hash-based.
 - **Account flows on hegota-devnet-0** (EIP-8141 proof frames): send from an account, and move an existing EOA to QRAC
   with [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851): one ECDSA-signed transaction turns ECDSA off for good and
   keeps the address. With a leanSPHINCS key (`leanAccount`, `migrateEoaLean`) both go through the public mempool, and
-  ran end to end on a local hegota-devnet-0 client. With an LMS key (`proofAccount`, `migrateEoa`) every transaction is
+  run on the live network (addresses in `networks.js`). With an LMS key (`proofAccount`, `migrateEoa`) every transaction is
   over the mempool's validation limit for now, so the SDK refuses before it uses a key unless you pass `overLimit`.
 - **Transaction formats** of the networks QRAC runs on: Sepolia (an ordinary wallet delivers the signed action),
   Daisugi ([EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions with

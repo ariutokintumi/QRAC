@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>QRAC.me · hegota-devnet-0 (leanSPHINCS)</title>
+  <meta name="description" content="Free, in your browser: a leanSPHINCS account on the Ethereum Foundation's devnet for the Hegota upgrade. No wallet extension, no faucet, no ECDSA key. Test network, open source.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="QRAC.me">
+  <meta property="og:url" content="https://qrac.me/hegota/">
+  <meta property="og:title" content="QRAC.me on hegota-devnet-0 · a post-quantum Ethereum account in one click">
+  <meta property="og:description" content="Free, in your browser: a leanSPHINCS account on the Ethereum Foundation's devnet for the Hegota upgrade. No wallet extension, no faucet, no ECDSA key. Test network, open source.">
+  <meta property="og:image" content="https://qrac.me/assets/brand/cover-1280x720.png">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/png" href="../assets/brand/favicon-32.png">
   <link rel="stylesheet" href="../css/styles.css">
   <link rel="stylesheet" href="../css/user.css">
@@ -21,10 +29,19 @@
 
   <nav class="modes">
     <a href="../index.html">Current Ethereum · Sepolia</a>
-    <a href="../daisugi/">Post-quantum devnet · Daisugi (live)</a>
-    <a href="./" class="active">Post-quantum devnet · hegota-devnet-0 (leanSPHINCS)</a>
+    <a href="./" class="active">Post-quantum devnet · hegota-devnet-0 (live)</a>
+    <a href="../daisugi/">Daisugi (Dec 2026, offline)</a>
     <a href="../legacy/">Legacy · EIP-8141 devnet (Nov 2026, offline)</a>
   </nav>
+
+  <section class="panel">
+    <h2>Start: your post-quantum account in one click</h2>
+    <p class="small">Free, on a test network, with no wallet extension and no faucet. The button creates 24 words in this
+      browser (your seed file downloads: keep it), gets 0.1 devnet ETH from QRAC.me, builds your leanSPHINCS key, and
+      deploys your account with 0.05 devnet ETH in it. It takes about a minute. Then send from it in section 3.</p>
+    <div class="row"><button id="btnHStart">Create my post-quantum account</button></div>
+    <p class="small" id="hStartStep"></p>
+  </section>
 
   <div class="banner"><b>hegota-devnet-0</b>, the Ethereum Foundation's devnet for the Hegotá upgrade: EIP-8141 frame
     transactions with proof frames and EIP-7851. Your account signs with leanSPHINCS, a hash-based signature the protocol
@@ -35,8 +52,8 @@
   <section class="panel">
     <h2>Network</h2>
     <dl class="kv" id="hNet"><dt>Relay</dt><dd class="muted">checking…</dd></dl>
-    <p class="small muted hidden" id="hNotLive">This page starts working when hegota-devnet-0 is live and this site lists
-      its contracts. Until then nothing here can send.</p>
+    <p class="small muted hidden" id="hNotLive">This site's relay to hegota-devnet-0 does not answer now, so nothing here can
+      send. Try again later: devnets stop and restart.</p>
   </section>
 
   <section class="panel">
@@ -56,20 +73,21 @@
     <dl class="kv" id="hFunder"></dl>
     <div class="row">
       <button id="btnHFunder" class="secondary">Create funding key</button>
+      <button id="btnHSponsor" class="secondary hidden">Get 0.1 devnet ETH from QRAC.me</button>
       <button id="btnHDevFund" class="secondary hidden">Get 1 dev ETH (local node)</button>
       <a id="hFaucet" class="pill clickable hidden" href="#" target="_blank" rel="noopener">Devnet faucet</a>
       <button id="btnHCopyFunder" class="secondary">Copy address</button>
       <button id="btnHRefresh" class="secondary">Refresh</button>
     </div>
     <p class="small muted">A throwaway ECDSA key kept in this browser. It pays to deploy your account and to fund it,
-      and nothing else: it has no rights over your accounts. Fund it from the devnet faucet.</p>
+      and nothing else: it has no rights over your accounts. QRAC.me funds it once; the devnet faucet gives more.</p>
   </section>
 
   <section class="panel">
     <h2>2 · Your leanSPHINCS account</h2>
     <div class="grid">
       <div><label for="hIndex">Account number</label><input id="hIndex" type="number" min="0" value="0"></div>
-      <div><label for="hDeployAmount">Fund it with (ETH)</label><input id="hDeployAmount" value="0.1"></div>
+      <div><label for="hDeployAmount">Fund it with (ETH)</label><input id="hDeployAmount" value="0.05"></div>
       <div><label for="hExisting">Or use an existing account (address)</label><input id="hExisting" placeholder="0x…"></div>
     </div>
     <div class="row">
@@ -111,7 +129,7 @@
       code reads the frame parameters right before anything turns ECDSA off).</p>
     <div class="grid">
       <div><label for="hMigIndex">Account number for it</label><input id="hMigIndex" type="number" min="0" value="1"></div>
-      <div><label for="hMigAmount">Fund it with (ETH)</label><input id="hMigAmount" value="0.05"></div>
+      <div><label for="hMigAmount">Fund it with (ETH)</label><input id="hMigAmount" value="0.01"></div>
     </div>
     <div class="row">
       <button id="btnHMigEoa" class="secondary">Create the throwaway address</button>

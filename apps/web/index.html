@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>QRAC.me · QR Accounts</title>
+  <meta name="description" content="Ethereum accounts whose only owner is a hash-based post-quantum key. Runs in your browser, open source, test networks only.">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="QRAC.me">
+  <meta property="og:url" content="https://qrac.me/">
+  <meta property="og:title" content="QRAC.me · Post-quantum accounts for Ethereum">
+  <meta property="og:description" content="Ethereum accounts whose only owner is a hash-based post-quantum key. Runs in your browser, open source, test networks only.">
+  <meta property="og:image" content="https://qrac.me/assets/brand/cover-1280x720.png">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/png" href="assets/brand/favicon-32.png">
   <link rel="stylesheet" href="css/styles.css">
   <link rel="stylesheet" href="css/user.css">
@@ -22,14 +30,13 @@
 
   <nav class="modes">
     <a href="index.html" class="active">Current Ethereum · Sepolia</a>
-    <a href="daisugi/">Post-quantum devnet · Daisugi (live)</a>
-    <a href="hegota/">Post-quantum devnet · hegota-devnet-0 (leanSPHINCS)</a>
+    <a href="hegota/">Post-quantum devnet · hegota-devnet-0 (live)</a>
+    <a href="daisugi/">Daisugi (Dec 2026, offline)</a>
     <a href="legacy/">Legacy · EIP-8141 devnet (Nov 2026, offline)</a>
   </nav>
 
-  <div class="banner"><b>New: <a href="daisugi/">QRAC.me on Daisugi</a>,</b> the Ethereum Foundation's post-quantum
-    devnet. There the account checks its own post-quantum signature, pays its own gas and creates itself: no wallet and
-    no ECDSA key.</div>
+  <div class="banner"><b>New: <a href="hegota/">QRAC.me on hegota-devnet-0</a>,</b> the Ethereum Foundation's devnet for
+    the Hegotá upgrade: a post-quantum account in one click, free, with no wallet extension.</div>
   <div class="banner"><b>Developer mode PoC.</b> Your 24 words are stored in this browser's localStorage. Test networks
     and test funds only. Not audited.</div>
 

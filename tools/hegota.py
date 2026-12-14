@@ -8,7 +8,7 @@ Two kinds of key:
 - leanSPHINCS: the protocol's LEANSPHINCS_VERIFIER (0x81a3, 21,200 gas) checks the claim, so sends and migrations fit
   the public mempool. Stateless: no one-time keys, a profile limit of 340,000 signatures per key.
 
-Tested end to end on a local geth hegota-devnet-0 node; not yet on the live network.
+Live on hegota-devnet-0 (chain 705632405, deployments/705632405.md).
 
     .venv\\Scripts\\python tools/hegota.py [--rpc URL] [--state NAME] <command>
 
@@ -935,12 +935,13 @@ def migration_entry(m):
     return live[-1] if live else None
 
 
+OLD_KEY_BLOCKS = 5
 ECDSA_REFUSALS = ("7851", "ecdsa", "delegat", "disabled", "eoa", "invalid sender")
 
 
 def check_ecdsa_off(m):
-    """Ask the node to take an ordinary ECDSA transaction from the migrated EOA: EIP-7851 makes it invalid. If a node
-    accepted it, it would wait at the account's next nonce: opt-in (--check-ecdsa), right after migrating."""
+    """Ask the node to take an ordinary ECDSA transaction from the migrated EOA: EIP-7851 makes it invalid. A node that
+    does not check leaves it in its pool at the account's next nonce: opt-in (--check-ecdsa), right after migrating."""
     acct = Account.from_key(m["eoa_key"])
     nonce = int(rpc("eth_getTransactionCount", [acct.address, "latest"]), 16)
     signed = acct.sign_transaction({
@@ -955,9 +956,20 @@ def check_ecdsa_off(m):
             return True
         print(f"inconclusive: the node refused it for another reason ({e})")
         return None
-    print(f"WARNING the node accepted an ECDSA transaction from the migrated account: {h}. It waits at nonce {nonce}; "
-          "an invalid sender is dropped at inclusion, but until then it can hold that nonce in this node's pool.")
-    return False
+    # some nodes keep it in their pool without checking EIP-7851: what counts is that no block can include it
+    print(f"this node's pool took the old key's transaction {h} without checking EIP-7851; watching {OLD_KEY_BLOCKS} blocks")
+    start = int(rpc("eth_blockNumber"), 16)
+    t0 = time.time()
+    while time.time() - t0 < 300:
+        if rpc("eth_getTransactionReceipt", [h]):
+            print(f"WARNING a block included a transaction signed by the old ECDSA key: {h}. ECDSA is NOT off")
+            return False
+        if int(rpc("eth_blockNumber"), 16) >= start + OLD_KEY_BLOCKS:
+            print(f"ECDSA is off: {OLD_KEY_BLOCKS} blocks later none has included it")
+            return True
+        time.sleep(3)
+    print("inconclusive: no new blocks to check the old key with")
+    return None
 
 
 def verify_migrated(m, args):

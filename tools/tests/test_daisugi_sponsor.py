@@ -1,7 +1,7 @@
 """
 The Daisugi sponsor (tools/daisugi_sponsor.py) against a fake chain: one funding per account, retries that re-send the
 same bytes, a transfer whose nonce was taken by another one, the limits per network and per day, and the request
-checks. No network is used.
+checks; and the same service on hegota-devnet-0 (--network hegota). No network is used.
 """
 
 import http.client
@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 
 from eth_account import Account  # noqa: E402
 from eth_utils import keccak  # noqa: E402
+from hexbytes import HexBytes  # noqa: E402
 
 import daisugi_sponsor as sp  # noqa: E402
 
@@ -28,15 +29,16 @@ IMPLEMENTATION = "0xb5683737d311F71b7a78d0eC59ab09bCCB044fab"
 
 
 class FakeChain:
-    def __init__(self):
+    def __init__(self, chain_id=sp.CHAIN_ID):
+        self.chain_id = chain_id
         self.balance, self.code, self.sent, self.receipts = {}, {}, [], set()
-        self.nonce = 0
+        self.nonce, self.reverted = 0, set()
         self.fail_next_send = None  # exception to raise on the next eth_sendRawTransaction
 
     def __call__(self, url, method, params=None):
         p = params or []
         if method == "eth_chainId":
-            return hex(sp.CHAIN_ID)
+            return hex(self.chain_id)
         if method == "eth_call":
             return "0x" + "00" * 12 + IMPLEMENTATION[2:].lower()
         if method == "eth_getBalance":
@@ -48,7 +50,7 @@ class FakeChain:
         if method == "eth_getBlockByNumber":
             return {"baseFeePerGas": "0x7"}
         if method == "eth_getTransactionReceipt":
-            return {"status": "0x1"} if p[0] in self.receipts else None
+            return {"status": "0x0" if p[0] in self.reverted else "0x1"} if p[0] in self.receipts else None
         if method == "eth_sendRawTransaction":
             if self.fail_next_send:
                 e, self.fail_next_send = self.fail_next_send, None
@@ -273,6 +275,125 @@ class SponsorTest(unittest.TestCase):
             sock.close()
             self.assertIn(b" 200 ", answer.split(b"\r\n", 1)[0])
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o660)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class HegotaSponsorTest(unittest.TestCase):
+    """--network hegota: the funding key of the /hegota/ page, on its own chain id and paths."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        key = os.path.join(self.tmp, "k")
+        with open(key, "w") as f:
+            f.write(Account.create().key.hex())
+        self.chain = FakeChain(sp.HEGOTA_CHAIN_ID)
+        self._rpc, sp.rpc = sp.rpc, self.chain
+        self.args = SimpleNamespace(rpc="fake", amount="0.1", per_ip=2, per_day=3, pow_bits=8,
+                                    state=os.path.join(self.tmp, "s.json"), key_file=key, deployments="not read")
+        self.s = sp.HegotaSponsor(self.args)
+
+    def tearDown(self):
+        sp.rpc = self._rpc
+
+    def ask(self, address: str, chain=sp.HEGOTA_CHAIN_ID) -> dict:
+        day, nonce = int(time.time() // 86400), 0
+        while not sp.pow_ok(address, day, nonce, 8, chain):
+            nonce += 1
+        return {"chainId": str(chain), "address": address, "day": day, "nonce": nonce}
+
+    def test_funds_an_address_once_on_its_chain(self):
+        a = Account.create().address
+        out = self.s.fund(self.ask(a), "1.1.1.1")
+        self.assertEqual(out["address"], a)
+        tx = Account.recover_transaction(self.chain.sent[0])
+        self.assertEqual(tx, self.s.acct.address)
+        self.assertTrue(self.s.fund(self.ask(a.lower()), "1.1.1.1")["repeat"])  # same address, other letter case: same bytes
+        self.assertEqual(len(self.chain.sent), 1)
+        self.chain.mine(a, 10**17)
+        with self.assertRaisesRegex(sp.SponsorError, "already funded once"):
+            self.s.fund(self.ask(a), "2.2.2.2")
+
+    def test_request_checks(self):
+        a = Account.create().address
+        for bad in ("", "0x", a[2:], a + "00", "0x" + "0" * 40, "0x" + "0" * 36 + "81a3", None, 7):
+            with self.assertRaises(sp.SponsorError):
+                self.s.fund({**self.ask(a), "address": bad}, "1.1.1.1")
+        with self.assertRaisesRegex(sp.SponsorError, "wrong chain"):
+            self.s.fund(self.ask(a, sp.CHAIN_ID), "1.1.1.1")
+        with self.assertRaisesRegex(sp.SponsorError, "proof of work"):  # bound to the chain: Daisugi's work is not valid here
+            good = self.ask(a)
+            n = 0
+            while sp.pow_ok(a, good["day"], n, 8, sp.HEGOTA_CHAIN_ID):
+                n += 1
+            self.s.fund({**good, "nonce": n}, "1.1.1.1")
+        self.chain.code[a.lower()] = "0xef"
+        with self.assertRaisesRegex(sp.SponsorError, "already exists"):
+            self.s.fund(self.ask(a), "1.1.1.1")
+        self.assertEqual(self.chain.sent, [])
+
+    def test_nimbus_nonce_message(self):
+        """The devnet's RPC (Nimbus) words a used nonce its own way: the transfer is signed again, once, after the wait."""
+        a = Account.create().address
+        self.s.fund(self.ask(a), "1.1.1.1")
+        rec = self.s.registry["funded"][a]
+        rec["at"] -= sp.RESEND_WAIT + 1
+        self.chain.fail_next_send = sp.SponsorError("Nonce for account too low")
+        self.assertNotIn("repeat", self.s.fund(self.ask(a), "1.1.1.1"))
+        self.assertTrue(self.s.registry["funded"][a]["resent"])
+
+    def test_gas_creates_the_recipient(self):
+        """A plain 21,000 gas transfer to an address that does not exist runs out of gas on hegota-devnet-0."""
+        from eth_account.typed_transactions import TypedTransaction
+        self.s.fund(self.ask(Account.create().address), "1.1.1.1")
+        tx = TypedTransaction.from_bytes(HexBytes(self.chain.sent[0])).as_dict()
+        self.assertGreaterEqual(tx["gas"], 204_600)
+        self.assertEqual(tx["chainId"], sp.HEGOTA_CHAIN_ID)
+
+    def test_reverted_transfer_is_signed_again_once(self):
+        a = Account.create().address
+        first = self.s.fund(self.ask(a), "1.1.1.1")["txHash"]
+        self.chain.mine(a, 0)
+        self.chain.reverted.add(first)
+        second = self.s.fund(self.ask(a), "1.1.1.1")["txHash"]
+        self.assertNotEqual(first, second)
+        self.chain.mine(a, 0)
+        self.chain.reverted.add(second)
+        with self.assertRaisesRegex(sp.SponsorError, "already funded once"):  # never a loop of payments
+            self.s.fund(self.ask(a), "1.1.1.1")
+        self.assertEqual(len(self.chain.sent), 2)
+
+    def test_registry_belongs_to_one_network(self):
+        self.s.fund(self.ask(Account.create().address), "1.1.1.1")
+        sp.HegotaSponsor(self.args)  # its own file again: fine
+        path = self.args.state
+        with open(path) as f:
+            reg = json.load(f)
+        for other in ({**reg, "chain": sp.CHAIN_ID}, {k: v for k, v in reg.items() if k != "chain"}):  # Daisugi's, new and old format
+            with open(path, "w") as f:
+                json.dump(other, f)
+            with self.assertRaises(SystemExit):
+                sp.HegotaSponsor(self.args)
+
+    def test_wrong_network(self):
+        self.chain.chain_id = sp.CHAIN_ID
+        with self.assertRaises(SystemExit):
+            sp.HegotaSponsor(self.args)
+
+    def test_paths(self):
+        handler = sp.make_handler(self.s, None, trust_proxy=True, upstream="unused", origins={"https://qrac.me"}, network="hegota")
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        headers = {"Content-Type": "application/json", "Origin": "https://qrac.me", "X-Forwarded-For": "7.7.7.7"}
+        try:
+            for path, want in (("/api/daisugi/fund", 404), ("/rpc/hegota", 404), ("/api/hegota/fund", 200)):
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+                c.request("POST", path, body=json.dumps(self.ask(Account.create().address)).encode(), headers=headers)
+                r = c.getresponse()
+                data = r.read()
+                c.close()
+                self.assertEqual(r.status, want, data)
         finally:
             srv.shutdown()
             srv.server_close()

@@ -65,8 +65,8 @@ function shell() {
         <div class="ua-brand"><img src="${UP}assets/brand/logo-192.png" alt=""><span>QRAC<b>.me</b></span></div>
         <div class="ua-net">
           <a href="${UP}index.html" class="${PAGE === 'sepolia' ? 'on' : ''}">Sepolia</a>
-          <a href="${UP}daisugi/" class="${PAGE === 'daisugi' ? 'on' : ''}">PQ devnet</a>
-          <a href="${UP}hegota/">hegota</a>
+          <a href="${UP}hegota/">PQ devnet</a>
+          <a href="${UP}daisugi/" class="${PAGE === 'daisugi' ? 'on' : ''}">Daisugi</a>
           <a href="${UP}legacy/" class="${PAGE === 'frame' ? 'on' : ''}">Legacy</a>
         </div>
       </div>
@@ -525,9 +525,9 @@ async function renderDaisugi() {
   }
   const st = await API.state();
   if (!st.relayOk) {
-    view().innerHTML = `${steps(1)}<h1>Daisugi is not reachable</h1>
-      <p>This page talks to the Daisugi devnet through this site's relay, and the relay is not answering right now.
-        Try again in a while.</p>`;
+    view().innerHTML = `${steps(1)}<h1>Daisugi is offline</h1>
+      <p>The Daisugi devnet was shut down on 14 Dec 2026, so accounts on it no longer run. The live post-quantum network is
+        hegota-devnet-0: <a href="${UP}hegota/">create your account there</a>, free and in one click.</p>`;
     return;
   }
   if (!st.hasSeed) return viewKey();

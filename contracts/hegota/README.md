@@ -1,6 +1,9 @@
-# QRAC on hegota-devnet-0 (draft, not deployed)
+# QRAC on hegota-devnet-0
 
-hegota-devnet-0 (launch planned for 11 Dec 2026) runs EIP-8141 with **PROOF frames** and without EIP-8250. A signature
+Live since 14 Dec 2026: addresses and transactions in [deployments/705632405.md](../../deployments/705632405.md). Not
+audited, test network only.
+
+hegota-devnet-0 runs EIP-8141 with **PROOF frames** and without EIP-8250. A signature
 can no longer travel in the data of a VERIFY frame (that data is covered by the signature hash). It travels in a PROOF
 frame instead, checked by a verifier contract in pure context, and the account asks the protocol whether the claim
 exists. Everything here follows the EIP-8141 text at EIPs commit `4ac9c0fd` and EIP-7851 at `7620737a`.
@@ -59,13 +62,13 @@ claim key (32 bytes: keccak256 of the 36-byte public key). With leanSPHINCS the 
 (`LEANSPHINCS_VERIFIER`, 21,200 gas), so the validation prefix fits the public mempool: 71,300 gas for a send
 (`[proof 21,300, expiry 10,000, validate 40,000]`) and 37,400 for a migration, whose frame 1 is then the leanSPHINCS
 claim and frame 4 `initialize(claimKey)`. The scheme is stateless: no one-time key window, `validate`'s `q` is ignored.
-Tested end to end on a local geth hegota-devnet-0 dev node (12 Dec 2026): a send from an account deployed with a
+Run end to end on hegota-devnet-0 (14 Dec 2026), and before on local geth and Nethermind nodes with the same gas: a send from an account deployed with a
 leanSPHINCS key, an EIP-7851 migration of a fresh EOA, a send from it, and its old ECDSA key refused ("sender not an
 eoa"). The SDK has the flows (`packages/sdk`: `deployLeanAccount`, `leanAccount`, `migrateEoaLean`) and the scheme
 (`leansphincs.js`; Python reference `tools/qrac/leansphincs.py`). The site's page `/hegota/` runs them in the browser:
 a throwaway funding key deploys and funds the account (about 8.5 million gas for the deployment on the local node), the
-account sends, and a throwaway address moves to the wallet with EIP-7851; it starts working when the network is live
-and its contracts are listed in `apps/web/deployments.json` (profile `frame-proof`).
+account sends, and a throwaway address moves to the wallet with EIP-7851; its network is the
+`frame-proof` entry of `apps/web/deployments.json`.
 
 The command line has the same path. `tools/hegota.py deploy-lean` deploys a `QRACProofAccount` with a new leanSPHINCS
 key (and the opcode helper and claim verifier, if the chain has none) and funds it; its state is
