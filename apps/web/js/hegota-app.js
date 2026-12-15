@@ -29,7 +29,7 @@ const DEPLOY_BUDGET = parseEther('0.03'); // a deployment uses about 8.5 million
 const MIN_FUNDING = parseEther('0.01'); // the sponsor funds only a key below this
 const OLD_KEY_BLOCKS = 5; // blocks to watch an old-key transaction that a node's pool took
 const S = { net: null, rpc: null, chainId: null, mnemonic: null, fingerprint: null, journal: null, keys: new Map(), plan: null,
-  planAccount: null, busy: false, notice: null, funded: new Set(),
+  planAccount: null, planForm: null, formVersion: 0, busy: false, notice: null, funded: new Set(), reconcileNoted: new Set(),
   uaIndex: null, onLog: null, onKeyProgress: null }; // User mode: the account in use, and what it follows during an action
 
 // ---- small helpers ---------------------------------------------------------------------------------------------------
@@ -311,7 +311,27 @@ function unmigrated(a) {
  *  until a rotation; the journal says which, or the SDK looks), and the next one for a rotation. */
 async function account(address, i, maxEpochs = HG.LEAN_EPOCH_SEARCH) {
   return HG.leanAccount({ rpc: S.rpc, chainId: S.chainId, address, mnemonic: S.mnemonic, accountIndex: i, journal: S.journal,
-    keyFor: (e) => key(i, e), maxEpochs, log, pollMs: 2000 });
+    keyFor: (e) => key(i, e), maxEpochs, wallet: S.net?.wallet || null, log, pollMs: 2000 });
+}
+
+/** A migration of this browser that the chain shows (the address delegates to this network's wallet) but whose record
+ *  was never marked, because its check met a node that was behind: open() checks the wallet, the scheme and this seed's
+ *  key, and only then marks it. Until then the address stays out of the account lists, as before. */
+async function reconcileMigrations() {
+  if (!S.net?.wallet || !S.mnemonic) return;
+  const want = ('0xef0101' + S.net.wallet.slice(2)).toLowerCase();
+  for (const a of await records()) {
+    if (!unmigrated(a)) continue;
+    const c = String(await S.rpc('eth_getCode', [a.address, 'latest']).catch(() => '')).toLowerCase();
+    if (c !== want) continue;
+    try {
+      await (await account(a.address, a.accountIndex)).open();
+      log(`account ${a.accountIndex}: the migration of ${a.address} is confirmed on chain (wallet, scheme and key)`);
+    } catch (e) {
+      if (!S.reconcileNoted.has(a.address)) log(`account ${a.accountIndex}: ${a.address} delegates to the wallet, but its key is not confirmed yet (${explain(e)})`);
+      S.reconcileNoted.add(a.address);
+    }
+  }
 }
 
 // ---- funding key -------------------------------------------------------------------------------------------------------
@@ -402,7 +422,7 @@ async function fundFromSponsor() {
   for (let i = 0; i < 60; i++) {
     if (await balanceOf(f.address).catch(() => 0n) > before) return;
     const r = out.txHash ? await S.rpc('eth_getTransactionReceipt', [out.txHash]).catch(() => null) : null;
-    if (r && Number(r.status) === 0) throw new Error('the sponsor\'s transfer failed on chain: try again');
+    if (r && Number(r.status) === 0) throw new Error('the sponsor\'s transfer failed on chain: try again, or use the devnet faucet');
     await sleep(3000);
   }
   throw new Error('the sponsor\'s transfer is not visible yet: wait a minute and try again');
@@ -548,9 +568,72 @@ async function deployAccount(i) {
   await recordAccount(d.address, i);
 }
 
+const plainItem = () => `${PREFIX}plain.${S.chainId}`;
+// the signed bytes of funding-key transfers not settled yet, by hash (one entry per transfer, so two tabs keep both)
+const plainLeft = () => {
+  let m;
+  try { m = JSON.parse(localStorage.getItem(plainItem()) || '{}') || {}; } catch { m = {}; }
+  // an entry without its bytes, hash, nonce or sender cannot be settled: it is left out rather than block every funding
+  return Object.fromEntries(Object.entries(m).filter(([, v]) => v && typeof v === 'object' && v.hash && v.raw && v.nonce != null && v.from));
+};
+const plainKeep = (sent) => localStorage.setItem(plainItem(), JSON.stringify({ ...plainLeft(), [sent.hash]: sent }));
+const plainDrop = (hash) => { const m = plainLeft(); delete m[hash]; localStorage.setItem(plainItem(), JSON.stringify(m)); };
+// these bytes can never be included (or did nothing): a new transfer is safe. A refused re-send is not on this list: the
+// bytes may still be in a pool, so a new transfer then takes their nonce, and at most one of the two is included
+const PLAIN_DEAD = new Set(['nonce-used', 'nonce-gap', 'reverted']);
+
+/** A transfer from the funding key to `to`. Its signed bytes are kept until it has an outcome: a transfer whose outcome
+ *  this page never saw (a lost answer, a wait that ran out, a page closed) is settled first, never paid twice. If such
+ *  an earlier transfer went to the same address and was included, it counts as this one: the text says so and nothing
+ *  new is sent (pressing again sends). Bytes that can no longer be included are dropped; bytes the node refuses on a
+ *  re-send are kept, and the new transfer takes their nonce. A first send the node refuses is dropped: it reached no pool. */
+async function plainSend(to, amount) {
+  let done = null;
+  let reuse = null; // the nonce of an earlier transfer the node refuses while it is still free
+  for (const left of Object.values(plainLeft())) {
+    log(`checking an earlier transfer of the funding key first (${left.hash})…`);
+    let r = null;
+    try {
+      r = await HG.settlePlain({ rpc: S.rpc, chainId: S.chainId, sent: left, pollMs: 2000 });
+    } catch (e) {
+      if (e.code === 'refused') {
+        if (reuse == null || BigInt(left.nonce) < BigInt(reuse)) reuse = left.nonce;
+        log(`the node refuses the earlier transfer ${left.hash} (${explain(e)}): a new one takes its nonce ${left.nonce}, so only one of them can be included`);
+        continue; // kept: settled again next time
+      }
+      if (!PLAIN_DEAD.has(e.code)) {
+        throw new Error(`an earlier transfer of the funding key (${left.hash}) has no outcome yet (${explain(e)}). Nothing new was sent: try again in a minute`);
+      }
+      log(`the earlier transfer ${left.hash} will not be included (${explain(e)}): dropped`);
+    }
+    plainDrop(left.hash);
+    if (r) {
+      log(`an earlier transfer of the funding key was included: ${formatEther(BigInt(left.value))} ETH to ${left.to} (tx ${left.hash})`);
+      if (!done && left.to && getAddress(left.to) === getAddress(to)) done = left;
+    }
+  }
+  if (done) {
+    return { already: true, hash: done.hash, text: `An earlier transfer of ${formatEther(BigInt(done.value))} ETH to this address, whose outcome `
+      + 'this page had not seen, was included. Nothing new was sent; press again to send more.' };
+  }
+  let mineHash = null;
+  let r;
+  const kept = new Set(Object.keys(plainLeft())); // a replacement can come out byte for byte equal to a kept leftover
+  try {
+    r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: requireFunder(), to, value: amount, pollMs: 2000, nonce: reuse,
+      onSigned: (sent) => { mineHash = sent.hash; plainKeep(sent); } });
+  } catch (e) {
+    if (mineHash && e.code === 'refused' && !kept.has(mineHash)) plainDrop(mineHash); // refused on its first send: it reached no pool
+    throw e;
+  }
+  if (mineHash) plainDrop(mineHash);
+  return { already: false, hash: r.transactionHash, text: '' };
+}
+
 async function fundRecord(rec, amount) {
-  const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: requireFunder(), to: rec.address, value: amount, pollMs: 2000 });
-  log(`funded ${rec.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
+  const r = await plainSend(rec.address, amount);
+  if (!r.already) log(`funded ${rec.address} with ${formatEther(amount)} ETH (tx ${r.hash})`);
+  return r.text;
 }
 
 async function forgetRecord() {
@@ -580,7 +663,7 @@ async function fundAccount() {
   if (!rec) throw new Error(`account ${i} is not deployed (or not known in this browser) yet`);
   const amount = parseEther(String($('hDeployAmount').value || '0'));
   if (amount <= 0n) throw new Error('enter an amount above 0');
-  await fundRecord(rec, amount);
+  return (await fundRecord(rec, amount)) || undefined;
 }
 
 async function renderAccount() {
@@ -642,10 +725,26 @@ async function rotateKey() {
   }
   if (plan.resend) {
     if (!window.confirm(`A key rotation of account ${i} is already signed and waiting (${plan.summary}). Send those same bytes again?`)) return;
-  } else if (!window.confirm(`Rotate account ${i} to key ${plan.rotation.epoch} of your 24 words?\n\nOne transaction, signed by the current key and the `
-    + `new one, with a fee budget of ${formatEther(plan.tx.maxFee)} ETH (unused gas is refunded). After it, key ${plan.rotation.from} no `
-    + 'longer controls the account. Your seed file does not change: the new key comes from the same words.')) return;
-  if (Date.now() - plan.at > 50_000 && !plan.resend) plan = await A.prepareRotation(); // a long look at the dialog: fresh fees
+    if (Date.now() - plan.at > 50_000) plan = await A.prepareRotation(); // the same bytes again, if they are still live
+    if (!plan.resend) throw new Error('that rotation is no longer waiting: press "Rotate to a new key" again to see its state');
+  } else {
+    const ask = (p, again) => window.confirm(`${again ? 'The rotation changed while the question was open. ' : ''}Rotate account ${i} to key `
+      + `${p.rotation.epoch} of your 24 words?\n\nOne transaction at nonce ${p.nonce}, signed by the current key and the new one, with a fee `
+      + `budget of ${formatEther(p.tx.maxFee)} ETH (unused gas is refunded). After it, key ${p.rotation.from} no longer controls the `
+      + 'account. Your seed file does not change: the new key comes from the same words.');
+    // what is signed is what was approved: a plan older than 50 s is made again, and asked again if anything in it changed
+    const same = (a, b) => !b.resend && a.nonce === b.nonce && b.tx.maxFee <= a.tx.maxFee && a.rotation.from === b.rotation.from
+      && a.rotation.epoch === b.rotation.epoch && a.rotation.publicKey === b.rotation.publicKey;
+    if (!ask(plan, false)) return;
+    for (let n = 0; Date.now() - plan.at > 50_000; n++) {
+      if (n >= 3) throw new Error('the rotation kept changing while the question was open: try again');
+      const fresh = await A.prepareRotation();
+      if (!same(plan, fresh)) {
+        if (fresh.resend || !ask(fresh, true)) return fresh.resend ? 'A rotation of this account is already waiting: press the button again to see it.' : undefined;
+      }
+      plan = fresh;
+    }
+  }
   const r = await A.signAndSend(plan);
   if (r.ok === false) throw new Error(`the rotation was included, but a frame failed: the account keeps its key (tx ${r.hash})`);
   if (r.ok !== true) return 'Included, but this node does not report each frame: the account\'s key is checked again on the next send.';
@@ -674,21 +773,33 @@ function prefixGas(tx) {
   return tx.frames.slice(0, i + 1).reduce((s, f) => s + BigInt(f.execution || 0), 0n);
 }
 
+/** The send form as it is now: a review is signed only while the form still reads the same. */
+const sendForm = () => JSON.stringify([$('hFrom').value, $('hTo').value.trim(), String($('hAmount').value).trim(), $('hReplace').checked]);
+
 async function review() {
   requireNet();
   requireSeed();
   S.plan = null;
   $('hSendRow').classList.add('hidden');
   $('hResult').innerHTML = '';
+  const version = S.formVersion;
+  const form = sendForm();
   const rec = (await records()).find((a) => a.id === $('hFrom').value && !unmigrated(a));
   if (!rec) throw new Error('deploy or migrate an account first');
   const to = typedAddress('hTo', 'The recipient');
   const value = parseEther(String($('hAmount').value || '0'));
   const A = await account(rec.address, rec.accountIndex);
   const plan = await A.prepare({ to, value, replace: $('hReplace').checked });
+  // an edit while the node answered: this review is of the old values, so it is dropped
+  if (S.formVersion !== version || sendForm() !== form) throw new Error('the form changed while the review was being prepared: review again');
   S.plan = plan;
   S.planAccount = A;
-  if (plan.resend) {
+  S.planForm = form;
+  if (plan.reported) {
+    $('hReview').innerHTML = `<p class="small">This same transfer was signed before and its outcome was not seen (${esc(plan.summary || '')}).
+      It ${plan.status === 'included' ? 'was included' : 'was included, but a frame failed'}: ${explorer('tx', plan.reported, short(plan.reported))}.
+      "Sign with leanSPHINCS and send" only shows it: nothing new is signed. To send the same transfer again, review again after that.</p>`;
+  } else if (plan.resend) {
     $('hReview').innerHTML = `<p class="small">A transaction for this nonce is already signed (${esc(plan.summary || '')}). Sending
       re-sends those same bytes; tick "replace" to sign a new one with fees 10% higher.</p>`;
   } else {
@@ -708,6 +819,11 @@ async function review() {
 
 async function send() {
   if (!S.plan || !S.planAccount) throw new Error('review first');
+  if (sendForm() !== S.planForm) {
+    S.plan = null;
+    $('hSendRow').classList.add('hidden');
+    throw new Error('the form changed after the review: review again');
+  }
   const plan = S.plan;
   const A = S.planAccount;
   S.plan = null;
@@ -729,6 +845,7 @@ async function send() {
     <dt>Gas used</dt><dd>${esc(Number(BigInt(r.receipt.gasUsed)).toLocaleString())}</dd></dl>`;
   if (r.ok === false) throw new Error('the transaction was included, but a frame failed: the transfer did not happen');
   if (r.ok !== true) return 'Included, but this node does not report each frame: open the transaction to check the transfer.';
+  if (r.already) return 'Your earlier send of this transfer, whose outcome had not been shown, was included. Nothing new was signed or sent.';
   return 'Sent: the network checked your post-quantum signature and included the transaction.';
 }
 
@@ -760,14 +877,15 @@ async function createLegacy() {
 }
 
 async function fundLegacy() {
-  const f = requireFunder();
+  requireFunder();
   const i = accountNumber('hMigIndex');
   const w = requireLegacy(i);
   const amount = parseEther(String($('hMigAmount').value || '0'));
   if (amount <= 0n) throw new Error('enter an amount above 0');
-  const r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: f, to: w.address, value: amount, pollMs: 2000 });
-  log(`funded ${w.address} with ${formatEther(amount)} ETH (tx ${r.transactionHash})`);
+  const r = await plainSend(w.address, amount);
   S.funded.add(w.address);
+  if (r.already) return `${r.text} Next: migrate it.`;
+  log(`funded ${w.address} with ${formatEther(amount)} ETH (tx ${r.hash})`);
   return `Sent ${formatEther(amount)} devnet ETH to the address. Next: migrate it.`;
 }
 
@@ -918,10 +1036,17 @@ async function uaState() {
     faucet: typeof S.net?.faucet === 'string' && S.net.faucet.startsWith('https://') ? S.net.faucet : null,
     chainId: S.chainId, accounts: [], account: null, balance: null, unreadable: false, log: [] };
   if (!S.net || !S.mnemonic) return st;
+  if (!S.busy) await reconcileMigrations().catch(() => {});
   const all = (await records()).filter((a) => !unmigrated(a));
   const codes = await Promise.all(all.map((a) => S.rpc('eth_getCode', [a.address, 'latest']).then((c) => c, () => null)));
   const live = all.filter((a, n) => codes[n] != null && codes[n] !== '0x');
   st.accounts = live.map((a) => ({ accountIndex: a.accountIndex, address: a.address, migrated: !!a.migrated }));
+  // the account in use did not answer: say so, never move to another account in its place
+  const pinned = S.uaIndex == null ? -1 : all.findIndex((a) => a.accountIndex === S.uaIndex);
+  if (pinned >= 0 && codes[pinned] == null) {
+    st.unreadable = true;
+    return st;
+  }
   let cur = live.find((a) => a.accountIndex === S.uaIndex) || live.find((a) => !a.migrated) || live[0];
   if (!cur) {
     st.unreadable = codes.some((c) => c == null);
@@ -959,13 +1084,22 @@ async function uaStart(onStep = () => {}) {
 }
 
 /** The account in use is deployed but holds nothing (its setup stopped before the last step): fund it from the funding
- *  key, asking the sponsor first when that key is short. `onStep` hears sponsor, fund and ready. */
-async function uaFinish(onStep = () => {}) {
+ *  key, asking the sponsor first when that key is short. `onStep` hears sponsor, fund and ready. `target` pins the chain,
+ *  account number and address the person saw, through every retry: nothing goes to another account. */
+async function uaFinish(onStep = () => {}, target = null) {
   return locked(async () => {
     requireNet();
     requireSeed();
-    const rec = await recordOf(S.uaIndex);
+    if (target && String(target.chainId) !== String(S.chainId)) throw new Error('the page is on another network now: reload it');
+    const rec = await recordOf(target ? Number(target.accountIndex) : S.uaIndex);
     if (!rec || unmigrated(rec)) throw new Error('create your account first');
+    if (target && getAddress(rec.address) !== getAddress(target.address)) throw new Error('this browser records another address for that account now: reload the page');
+    S.uaIndex = rec.accountIndex; // the wallet view that follows shows this account, the one funded
+    try {
+      await balanceOf(rec.address);
+    } catch {
+      throw new Error('the devnet did not answer for your account: nothing was sent. Press Continue in a minute');
+    }
     if (!funder()) await createFunder();
     let has = await balanceOf(funder().address);
     if (has < MIN_FUNDING) {
@@ -1026,14 +1160,14 @@ async function sendNow(to, amount, onStep) {
     }
     plan = await A.prepare({ to: target, value, replace: true });
   }
-  onStep('sign', !!plan.resend);
+  onStep('sign', plan.reported ? (plan.status === 'failed' ? 'already-failed' : 'already') : !!plan.resend);
   S.onLog = (m) => { const h = /leanSPHINCS: (0x[0-9a-fA-F]{64})/.exec(m); if (h) onStep('signed', h[1]); };
   let r;
   try { r = await A.signAndSend(plan); } finally {
     S.onLog = null;
     refresh().catch(() => {});
   }
-  return { hash: r.hash, ok: r.ok, block: Number(BigInt(r.receipt.blockNumber)), gasUsed: Number(BigInt(r.receipt.gasUsed)) };
+  return { hash: r.hash, ok: r.ok, block: Number(BigInt(r.receipt.blockNumber)), gasUsed: Number(BigInt(r.receipt.gasUsed)), already: !!r.already };
 }
 
 function publishApi() {
@@ -1065,7 +1199,7 @@ function publishApi() {
 
 async function refresh() {
   renderSeed();
-  for (const [name, part] of [['network', renderNet], ['funding key', renderFunder], ['account', renderAccount], ['send', renderFrom],
+  for (const [name, part] of [['network', renderNet], ['migrations', reconcileMigrations], ['funding key', renderFunder], ['account', renderAccount], ['send', renderFrom],
     ['migration', renderMig], ['activity', renderActivity]]) {
     try {
       await part();
@@ -1107,9 +1241,11 @@ function bind() {
   on('btnHSettle', 'check', settleAll, 'Checking…');
   $('hIndex').addEventListener('change', (ev) => guard('account', async () => {}, ev.target));
   $('hMigIndex').addEventListener('change', (ev) => guard('account', async () => {}, ev.target));
+  // any edit drops the reviewed plan, and also a review still waiting for the node (formVersion)
+  const dropReview = () => { S.formVersion += 1; S.plan = null; $('hSendRow').classList.add('hidden'); $('hReview').innerHTML = ''; };
   for (const id of ['hTo', 'hAmount', 'hFrom', 'hReplace']) {
-    $(id).addEventListener('input', () => { S.plan = null; $('hSendRow').classList.add('hidden'); $('hReview').innerHTML = ''; });
-    $(id).addEventListener('change', () => { S.plan = null; $('hSendRow').classList.add('hidden'); $('hReview').innerHTML = ''; });
+    $(id).addEventListener('input', dropReview);
+    $(id).addEventListener('change', dropReview);
   }
   // the 24 words changed in another tab: start again with them (as the other pages do), even in the middle of an action
   window.addEventListener('storage', (ev) => { if (ev.key === SEED_KEY) location.reload(); });

@@ -159,6 +159,27 @@ class SponsorTest(unittest.TestCase):
         with self.assertRaisesRegex(sp.SponsorError, "daily limit of the sponsor"):
             self.s.fund(request(lms_public_key(14), 8), "8.8.8.8")
 
+    def test_idle_midnight_prunes_networks(self):
+        """With no request after the UTC day changes, the pruner check still removes yesterday's networks from the file."""
+        self.s.fund(request(lms_public_key(30), 8), "8.8.8.8")
+        with open(self.s.state_path, encoding="utf-8") as f:
+            self.assertIn("8.8.8.8", f.read())
+        real = self.s.now
+        try:
+            self.s.now = lambda: real() + 60  # the same day (unless the test runs in the minute before midnight)
+            if int(self.s.now() // 86400) == int(real() // 86400):
+                self.assertFalse(self.s.prune_on_new_day())
+            self.s.now = lambda: (int(real() // 86400) + 1) * 86400 + 5  # just after the next UTC midnight, no traffic
+            self.assertTrue(self.s.prune_on_new_day())
+            self.assertFalse(self.s.prune_on_new_day())  # once per day
+        finally:
+            self.s.now = real
+        with open(self.s.state_path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("8.8.8.8", text)
+        rec = next(iter(json.loads(text)["funded"].values()))
+        self.assertNotIn("net", rec)
+
     def test_hard_daily_cap_counts_every_signature(self):
         self.s.registry["signed"][str(int(time.time() // 86400))] = 3
         with self.assertRaisesRegex(sp.SponsorError, "daily limit of the sponsor"):
@@ -360,7 +381,10 @@ class HegotaSponsorTest(unittest.TestCase):
         self.assertNotEqual(first, second)
         self.chain.mine(a, 0)
         self.chain.reverted.add(second)
-        with self.assertRaisesRegex(sp.SponsorError, "already funded once"):  # never a loop of payments
+        with self.assertRaisesRegex(sp.SponsorError, "failed twice and none paid: use the devnet faucet"):  # never a loop
+            self.s.fund(self.ask(a), "1.1.1.1")
+        self.assertEqual(len(self.chain.sent), 2)
+        with self.assertRaisesRegex(sp.SponsorError, "failed twice"):  # recorded: asking again sends nothing
             self.s.fund(self.ask(a), "1.1.1.1")
         self.assertEqual(len(self.chain.sent), 2)
 

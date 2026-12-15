@@ -733,6 +733,59 @@ async function hegotaLiveChecks() {
   rk &&= BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12354n;
   report('hegota (local geth): leanSPHINCS key rotation through the public mempool: the old key is refused, the new one sends, another journal finds it, a migrated address rotates too', rk,
     `rotation ${Number(rotA.receipt?.gasUsed ?? 0).toLocaleString()} gas (migrated ${Number(rotC.receipt?.gasUsed ?? 0).toLocaleString()}); old key: ${oldRefused.slice(0, 50)}`);
+
+  // lost answers are reported, never repeated: a send whose answer is lost (the node got it, the reply did not come back)
+  // is included once, and asking for the same transfer again reports it instead of signing a second one; a plain transfer
+  // whose wait ran out is settled with its own bytes; a migration whose record lost its mark is found again by open()
+  let lostOnce = true;
+  const flaky = async (method, params) => {
+    const out = await rpc(method, params);
+    if (method === 'eth_sendRawTransaction' && lostOnce) { lostOnce = false; throw new Error('network down (test)'); } // no node verdict
+    return out;
+  };
+  const to3 = getAddress(hx(randomBytes(20)));
+  const LF = HG.leanAccount({ rpc: flaky, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  const lostMsg = await throws(() => LF.send({ to: to3, value: 5n }));
+  let lr = lostMsg;
+  let rep = null;
+  for (let t = 0; t < 20 && !(rep && rep.reported); t++) { // until the node shows it included
+    await new Promise((ok) => setTimeout(ok, 1000));
+    rep = await LF.prepare({ to: to3, value: 5n });
+    if (rep.resend) rep = null; // still in the pool: the same bytes would go again, not a new transfer
+  }
+  lr &&= !!rep?.reported;
+  const repR = rep?.reported ? await LF.signAndSend(rep) : null;
+  lr &&= repR?.already === true && repR.ok === true && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 5n;
+  const second = await LF.prepare({ to: to3, value: 5n }); // the outcome was reported: a new call is a new transfer
+  lr &&= !second.reported && !second.resend && !!second.tx;
+  const eoa3Key = new SigningKey(hx(randomBytes(32))); // a fresh funded key: eoa2's ECDSA is off since its migration
+  const res3 = await fetch('/api/hegota/setup', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ eoa: computeAddress(eoa3Key.publicKey) }) });
+  if (!res3.ok) throw new Error(`setup: ${(await res3.json()).error}`);
+  const funder3 = new Wallet(eoa3Key.privateKey);
+  let sent = null;
+  const plainLost = await throws(() => HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: 7n, pollMs: 1000, tries: 0,
+    onSigned: (x) => { sent = x; } }));
+  const settled = sent ? await HG.settlePlain({ rpc, chainId, sent, pollMs: 1000 }) : null;
+  lr &&= plainLost && settled?.status === '0x1' && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 12n;
+  const settledAgain = sent ? await HG.settlePlain({ rpc, chainId, sent, pollMs: 1000 }) : null; // asking again pays nothing more
+  lr &&= settledAgain?.already === true && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 12n;
+  // bytes the node refuses (all the balance as value: no room for gas) while their nonce is free: settlePlain says
+  // 'refused', a replacement at that same nonce goes in, and then the refused bytes read as 'nonce-used'
+  let big = null;
+  const all3 = BigInt(await rpc('eth_getBalance', [funder3.address, 'latest']));
+  const bigRefused = await HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: all3, pollMs: 1000, tries: 3,
+    onSigned: (x) => { big = x; } }).then(() => '', (e) => e.code || 'other');
+  const bigSettle = big ? await HG.settlePlain({ rpc, chainId, sent: big, pollMs: 200, tries: 3 }).then(() => '', (e) => e.code || 'other') : 'none';
+  const atNonce = big ? await HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: 3n, pollMs: 1000, nonce: big.nonce }) : null;
+  const bigAfter = big ? await HG.settlePlain({ rpc, chainId, sent: big, pollMs: 200 }).then(() => '', (e) => e.code || 'other') : 'none';
+  lr &&= bigRefused === 'refused' && bigSettle === 'refused' && atNonce?.status === '0x1' && bigAfter === 'nonce-used'
+    && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 15n;
+  await journal.update((j) => { delete j.lean['1337:3'].migrated; });
+  const reopened = await HG.leanAccount({ rpc, chainId, address: eoa2, mnemonic: words, accountIndex: 3, journal, wallet: env2.wallet, pollMs: 1000 }).open();
+  lr &&= reopened.migrated === true && (await journal.read()).lean['1337:3'].migrated === true;
+  report('hegota (local geth): a lost answer is reported, not repeated (leanSPHINCS send and plain transfer), and open() marks a migration again', lr,
+    `one transfer each to ${to3.slice(0, 10)}…; migration ${reopened.migrated ? 'marked' : 'not marked'}`);
 }
 
 (async () => {

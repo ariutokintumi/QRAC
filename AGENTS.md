@@ -29,7 +29,7 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `apps/web/sdk/` | A copy of `packages/sdk/src` the site serves (`tools/sync_site_sdk.py`; only `eth.js` differs: it loads the vendored ethers). Do not edit it: change the SDK and sync |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
 | `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `frametx_sig.py` and `frametx_proof.py` (frame transaction codecs), `evm.py` (solc + local EVM) |
-| `tools/tests/` | 222 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
+| `tools/tests/` | 223 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs, the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the SDK's copies and registry |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
 | `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, deploy-lean, send, deploy-wallet, migrate with LMS or leanSPHINCS, inspect) |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |

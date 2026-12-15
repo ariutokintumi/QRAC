@@ -170,7 +170,10 @@ class Sponsor:
             raise SponsorError("not a QRAC (LMS H10/W4) public key")
         return predict_address(self.factory, self.implementation, pk)
 
+    now = staticmethod(time.time)  # the clock of prune() (tests replace it)
+
     def __init__(self, a):
+        self.pruned_day = None
         self.rpc_url = a.rpc
         self.amount = int(float(a.amount) * 10**18)
         self.per_ip, self.per_day, self.bits = a.per_ip, a.per_day, a.pow_bits
@@ -189,6 +192,8 @@ class Sponsor:
                 sys.exit(f"{self.state_path} belongs to another network: give this sponsor its own --state file")
             self.registry["chain"] = self.chain_id
             self.save()  # prunes networks and bytes of past days
+        if self.pruned_day is None:
+            self.pruned_day = int(self.now() // 86400)  # no file yet: nothing from a past day to prune
         if int(rpc(self.rpc_url, "eth_chainId"), 16) != self.chain_id:
             sys.exit(f"the RPC is not this sponsor's network (chain {self.chain_id})")
         self.check_network(a)
@@ -196,10 +201,10 @@ class Sponsor:
         print(f"sponsor {self.acct.address}: {bal / 1e18:.4f} ETH, {self.amount / 1e18} ETH per account, "
               f"{self.per_ip}/network/day, {self.per_day}/day, PoW {self.bits} bits", flush=True)
 
-    def prune(self):
+    def prune(self, today: int | None = None):
         """Privacy: a client's network is kept only for the day it was funded (it only serves the daily limit), and the
         signed bytes only while they may still be needed."""
-        today = int(time.time() // 86400)
+        today = int(self.now() // 86400) if today is None else today
         for r in self.registry.get("funded", {}).values():
             if r.get("day", today) < today:
                 r.pop("net", None)
@@ -209,8 +214,29 @@ class Sponsor:
         for day in [k for k in signed if int(k) < today - 1]:
             del signed[day]
 
+    def prune_on_new_day(self) -> bool:
+        """The UTC day changed since the last prune: prune and save now, under the lock, even if no request comes (an idle
+        sponsor must not keep yesterday's networks until its next transfer). Returns whether it pruned."""
+        if int(self.now() // 86400) == self.pruned_day:
+            return False
+        with self.lock:
+            self.save()
+        return True
+
+    def start_pruner(self, every: float = 60.0):
+        """A background check, once a minute, that runs prune_on_new_day: the day-only retention holds without traffic."""
+        def loop():
+            while True:
+                time.sleep(every)
+                try:
+                    self.prune_on_new_day()
+                except Exception as e:  # noqa: BLE001  keep serving; the next save prunes too
+                    print(f"prune: {type(e).__name__}", flush=True)
+        threading.Thread(target=loop, name="prune", daemon=True).start()
+
     def save(self):
-        self.prune()
+        today = int(self.now() // 86400)
+        self.prune(today)
         os.makedirs(os.path.dirname(os.path.abspath(self.state_path)), exist_ok=True)
         tmp = self.state_path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # holds the networks of the day: owner only
@@ -219,6 +245,7 @@ class Sponsor:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_path)
+        self.pruned_day = today  # the day it pruned for, once the file is written: a failed write is tried again
 
     def _settle(self, address: str, rec: dict) -> dict | None:
         """An address funded (or being funded) before. Returns the answer to give, or None when the earlier transfer paid
@@ -229,11 +256,17 @@ class Sponsor:
         answer = {"txHash": rec.get("tx"), "address": address, "amount": f"{self.amount / 1e18:g} ETH", "repeat": True}
         receipt = rpc(self.rpc_url, "eth_getTransactionReceipt", [rec["tx"]]) if rec.get("tx") else None
         if receipt:
-            if receipt.get("status") in ("0x0", 0) and not rec.get("resent") \
-                    and int(rpc(self.rpc_url, "eth_getBalance", [address, "latest"]), 16) < 10**16:
-                rec["status"] = "failed"  # included, but the transfer reverted: nothing was paid
+            reverted = receipt.get("status") in ("0x0", 0)
+            if reverted and int(rpc(self.rpc_url, "eth_getBalance", [address, "latest"]), 16) < 10**16:
+                if not rec.get("resent"):
+                    rec["status"] = "failed"  # included, but the transfer reverted: nothing was paid
+                    self.save()
+                    return None
+                # the one retry reverted too: nothing was paid, and no third transfer goes out
+                rec.update(status="exhausted", mined=True)
+                rec.pop("raw", None)
                 self.save()
-                return None
+                raise SponsorError("QRAC.me's transfers to this address failed twice and none paid: use the devnet faucet")
             rec.update(status="sent", mined=True)
             rec.pop("raw", None)
             self.save()
@@ -292,6 +325,8 @@ class Sponsor:
         try:
             funded = self.registry.setdefault("funded", {})
             rec = funded.get(address)
+            if rec and rec.get("status") == "exhausted":  # two transfers reverted: never a third
+                raise SponsorError("QRAC.me's transfers to this address failed twice and none paid: use the devnet faucet")
             if rec and rec.get("status") in ("sending", "sent"):
                 done = self._settle(address, rec)
                 if done is not None:
@@ -507,6 +542,7 @@ def main():
     else:
         origins = {f"http://{h}:{a.port}" for h in ("127.0.0.1", "localhost")}
     sponsor = SPONSORS[a.network](a)
+    sponsor.start_pruner()
     handler = make_handler(sponsor, a.static if a.cmd == "dev" else None, trust_proxy=a.cmd == "serve", upstream=a.rpc,
                            origins=origins, network=a.network)
     if a.cmd == "serve" and a.unix_socket:

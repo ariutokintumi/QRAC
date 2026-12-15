@@ -257,11 +257,11 @@ async function deliver({ R, journal, entryId, note, raw, hash, log, pollMs, slee
   } catch (e) {
     if (verdict(e) && !/already ?known|already imported/i.test(verdict(e))) {
       await note({ status: 'refused', note: explain(e) });
-      throw new Error(`refused by the node: ${explain(e)}. The key stays used; sending again re-sends these same bytes (for example through another RPC), newKey (LMS) or replace (leanSPHINCS) signs a replacement`);
+      throw new Error(`refused by the node: ${explain(e)}. The key stays used; asking again re-sends these same bytes while they can be included (for example through another RPC), or reports them once included; newKey (LMS) or replace (leanSPHINCS) signs a replacement`);
     }
     if (!verdict(e)) {
-      log(`send not confirmed (${explain(e)}); sending again re-sends the same bytes`);
-      throw new Error(`the network did not confirm the send (${explain(e)}): send again, it re-sends the same bytes`);
+      log(`send not confirmed (${explain(e)}); asking again re-sends the same bytes, or reports them once included`);
+      throw new Error(`the network did not confirm the send (${explain(e)}): ask again for the same transfer, it re-sends the same bytes or reports them once included`);
     }
   }
   await note({ status: 'submitted' });
@@ -278,7 +278,7 @@ async function deliver({ R, journal, entryId, note, raw, hash, log, pollMs, slee
     }
     await sleep(pollMs);
   }
-  throw new Error('sent, but not included yet: settle() later (the same bytes are re-sent while they can be included)');
+  throw new Error('sent, but not included yet: settle() later (asking again re-sends the same bytes while they can be included, or reports them once included)');
 }
 
 // ---- an LMS account on this profile ---------------------------------------------------------------------------------------
@@ -679,6 +679,8 @@ export const LEAN_SIGNATURE_LIMIT = LS.PROFILES.standard.limit;
 export const LEAN_ROTATE_GAS = 60_000n; // switchToLeanSphincs: one claim test and one slot that is already set
 export const LEAN_EPOCH_SEARCH = 8; // key epochs a device without a record tries; rotate() stops at the last one
 export const LEAN_ROTATION_RESERVE = 16; // the last signatures of a key, kept for rotations away from it
+const UNREPORTED_FOR = 86_400_000; // a send whose outcome the caller never got counts against a repeat for a day
+const NONCE_PASSED_WAIT = 120_000; // and, when its nonce passed with no receipt in sight, blocks a repeat for 2 minutes
 
 /** The leanSPHINCS key of (chain, account number, epoch) from the 24 words: standard profile, about 1.6 s to build. */
 export async function leanKeyFromMnemonic(mnemonic, chainId, accountIndex = 0, epoch = 0) {
@@ -785,7 +787,7 @@ function leanJournal(journal, id) {
  * be the account's, and rotate() is not available.
  */
 export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0, journal = null, leanKey = null, keyFor = null,
-  maxEpochs = LEAN_EPOCH_SEARCH, log = () => {}, pollMs = 3000 }) {
+  maxEpochs = LEAN_EPOCH_SEARCH, wallet = null, log = () => {}, pollMs = 3000 }) {
   if (!rpc || !address || chainId == null || (!mnemonic && !leanKey)) throw new Error('rpc, chainId, address and mnemonic (or leanKey) are required');
   const C = client(rpc, chainId);
   address = getAddress(address);
@@ -887,17 +889,22 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     return current;
   }
 
+  /** Check the account on chain and record it. An EIP-7851 address is recorded as migrated here too, whenever the chain
+   *  shows it delegating to `wallet` (any 0xef0101 delegation when no wallet is given) with this seed's key installed:
+   *  a migration whose own check met a node that was behind is still found. */
   async function open() {
     await C.checkChain();
-    const { epoch, key: k } = await resolve();
+    const { epoch, key: k } = await resolve(); // scheme 2 and this seed's key, on chain
+    const code = lower(await C.code(address));
+    const migrated = code.startsWith('0xef0101') && code.length === 48 && (!wallet || code === lower('0xef0101' + getAddress(wallet).slice(2)));
     await J.note((lean) => {
       const cur = lean[id];
       if (cur && cur.address && getAddress(cur.address) !== address) throw new Error(`account ${id} of this seed is ${cur.address}`);
       if (cur && cur.publicKey && lower(cur.publicKey) !== lower(pkHex(k))) throw new Error(`the journal holds another leanSPHINCS key for account ${id}`);
       lean[id] = { ...(cur || { signed: 0, pending: [] }), id, chainId: String(chainId), accountIndex, address, publicKey: pkHex(k),
-        ...(epoch != null ? { epoch } : {}) };
+        ...(epoch != null ? { epoch } : {}), ...(migrated ? { migrated: true } : {}) };
     });
-    return { address, publicKey: pkHex(k), scheme: SCHEME.LEANSPHINCS, epoch };
+    return { address, publicKey: pkHex(k), scheme: SCHEME.LEANSPHINCS, epoch, migrated };
   }
 
   /** Pending bytes with a receipt, or whose nonce moved on, leave the pending list; those without a receipt yet stay in
@@ -920,7 +927,7 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
         const x = cur.pending.find((y) => y.txHash === p.txHash) || (cur.history || []).find((y) => y.txHash === p.txHash);
         if (!x) return;
         if (r) Object.assign(x, { status: st && !st.every((v) => v === 1) ? 'failed' : 'included', raw: null, frames: st, block: Number(r.blockNumber) });
-        else if (passed) Object.assign(x, { status: 'nonce-passed', raw: null });
+        else if (passed) Object.assign(x, { status: 'nonce-passed', raw: null, passedAt: x.passedAt || Date.now() });
         else Object.assign(x, { status: 'expired', raw: null });
         if (cur.pending.includes(x)) {
           cur.pending = cur.pending.filter((y) => y !== x);
@@ -971,11 +978,36 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     return plan;
   }
 
-  /** Plan a send: the same bytes again if a signed version of this nonce is still live, unless `replace` (10% more fees). */
+  const sameTransfer = (x, to, value, data) => x.to != null && to != null && getAddress(String(to)) === getAddress(x.to)
+    && BigInt(value) === BigInt(x.value) && lower(data || '0x') === lower(x.data || '0x');
+
+  /**
+   * Plan a send: the same bytes again if a signed version of this nonce is still live, unless `replace` (10% more fees).
+   * A send of the same transfer whose outcome the caller never got (signAndSend threw: a lost answer, a refusal, a wait
+   * that ran out, a page closed) and that the chain now shows included is not signed again: the plan reports it
+   * ({ reported }), and only the next call for that transfer signs a new one. If its nonce was used but no receipt is
+   * visible yet (a node behind), prepare() throws for 2 minutes instead of signing it again. Such marks count for a day.
+   */
   async function prepare({ to, value = 0n, data = '0x', replace = false, expiry = true } = {}) {
     await C.checkChain();
     await settle();
     const { key: k } = await resolve();
+    const rec0 = await J.read();
+    const recent = (x) => Date.now() - Date.parse(x.createdAt || 0) < UNREPORTED_FOR;
+    const mine = [...(rec0?.pending || []), ...(rec0?.history || [])].reverse().filter((x) => x.unreported && !x.rotation && !x.migration
+      && recent(x) && sameTransfer(x, to, value, data));
+    const lost = mine.find((x) => x.status === 'included' || x.status === 'failed');
+    // its nonce moved on but no receipt was seen yet: a node behind may still show it included, so do not sign it again yet
+    const all0 = [...(rec0?.pending || []), ...(rec0?.history || [])];
+    const nonceSettled = (x) => all0.some((y) => y !== x && y.nonce === x.nonce && (y.status === 'included' || y.status === 'failed'));
+    if (!lost && mine.some((x) => x.status === 'nonce-passed' && !nonceSettled(x) && Date.now() - (x.passedAt || 0) < NONCE_PASSED_WAIT)) {
+      throw new Error('an earlier send of this same transfer may have been included (its nonce was used, its receipt is not visible yet): ask again in a minute');
+    }
+    if (lost) {
+      const plan = Object.freeze({ reported: lost.txHash, summary: lost.summary, status: lost.status, at: Date.now() });
+      plans.add(plan);
+      return plan;
+    }
     const [nonce, h, balance] = await Promise.all([C.nonce(address), C.head(), C.balance(address)]);
     const live = await liveAt(nonce, h);
     if (live.length && !replace) {
@@ -1056,11 +1088,40 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       const x = lean[id]?.pending.find((y) => y.txHash === hash);
       if (x) Object.assign(x, patch, { updatedAt: new Date().toISOString() });
     });
+    // whether the caller got this transaction's outcome: a delivery that throws leaves it `unreported`, so a later
+    // prepare() of the same transfer reports it instead of signing it again
+    const mark = (hash, unreported) => J.note((lean) => {
+      const cur = lean[id];
+      const x = cur && [...(cur.pending || []), ...(cur.history || [])].find((y) => y.txHash === hash);
+      if (!x) return;
+      if (unreported) x.unreported = true;
+      else delete x.unreported;
+    });
+    const delivered = async (raw, hash) => {
+      let r;
+      try {
+        r = await deliver({ R: C.R, note: note(hash), raw, hash, log, pollMs, sleep });
+      } catch (e) {
+        await mark(hash, true).catch(() => {});
+        throw e;
+      }
+      await mark(hash, false);
+      return r;
+    };
+    if (plan.reported) {
+      const r = await C.R('eth_getTransactionReceipt', [plan.reported]).catch(() => null);
+      if (!r) throw new Error('that transaction has no receipt on this node now: prepare again');
+      const statuses = frameStatuses(r);
+      await mark(plan.reported, false);
+      log(`the earlier transaction of this transfer, ${plan.reported}, was included in block ${Number(r.blockNumber)}: nothing new was signed`);
+      return { ok: statuses ? statuses.every((v) => v === 1) : null, receipt: r, statuses, hash: plan.reported, already: true };
+    }
     if (plan.resend) {
       const p = ((await J.read())?.pending || []).find((x) => x.txHash === plan.resend);
       if (!p?.raw) throw new Error('those bytes can no longer be included: prepare again');
       log(`re-sending the transaction already signed for nonce ${p.nonce} (no new signature)`);
-      const r = await deliver({ R: C.R, note: note(p.txHash), raw: p.raw, hash: p.txHash, log, pollMs, sleep });
+      await mark(p.txHash, true);
+      const r = await delivered(p.raw, p.txHash);
       return p.rotation ? { ...r, ...(await rotated(r, p.rotation.epoch)) } : r;
     }
     if ((await C.nonce(address)) !== plan.nonce) throw new Error('the account nonce moved: prepare again');
@@ -1080,12 +1141,13 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       const x = lean[id] ??= { id, chainId: String(chainId), accountIndex, address, publicKey: pkHex(cur.key), signed: 0, pending: [],
         ...(cur.epoch != null ? { epoch: cur.epoch } : {}) };
       x.signed += 1;
-      x.pending.push({ nonce: plan.nonce.toString(), raw, txHash: hash, status: 'signed', deadline: plan.deadline == null ? null : plan.deadline.toString(),
+      // born unreported (the page may close before the answer): cleared only when the caller gets the outcome
+      x.pending.push({ nonce: plan.nonce.toString(), raw, txHash: hash, status: 'signed', unreported: true, deadline: plan.deadline == null ? null : plan.deadline.toString(),
         maxFee: plan.tx.maxFee.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), summary: plan.summary,
         ...(plan.rotation ? { rotation: plan.rotation } : { to: plan.to, value: plan.value, data: plan.data }), createdAt: new Date().toISOString() });
     });
     log(`nonce ${plan.nonce}, leanSPHINCS${plan.rotation ? `, rotation to key ${plan.rotation.epoch}` : ''}: ${hash}`);
-    const r = await deliver({ R: C.R, note: note(hash), raw, hash, log, pollMs, sleep });
+    const r = await delivered(raw, hash);
     return plan.rotation ? { ...r, ...(await rotated(r, plan.rotation.epoch)) } : r;
   }
 
@@ -1122,14 +1184,16 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
   return { id, address, getKey, open, state, settle, prepare, prepareRotation, signAndSend, send, rotate };
 }
 
-/** Sign a plain EIP-1559 transaction at the sender's latest nonce: a retry after a lost answer signs the same bytes
- *  (deterministic ECDSA), which a node takes as "already known", instead of a second transaction at the next nonce. */
-async function plainTx(C, chainId, wallet, to, value, data) {
+/** Sign a plain EIP-1559 transaction at the sender's latest nonce (or at `atNonce`). A second call is a second
+ *  transaction: after a lost answer, settle the first one (settlePlain) instead of calling again. */
+async function plainTx(C, chainId, wallet, to, value, data, atNonce = null) {
   const from = getAddress(wallet.address);
   const call = { from, value: q(value), data };
   if (to) call.to = getAddress(to);
   const est = BigInt(await C.R('eth_estimateGas', [call]).catch((e) => { throw new Error(`this transaction would fail: ${explain(e)}`); }));
-  const [nonce, h] = await Promise.all([C.nonce(from), C.head()]);
+  const [latest, h] = await Promise.all([C.nonce(from), C.head()]);
+  if (atNonce != null && BigInt(atNonce) < latest) throw new Error(`nonce ${atNonce} of ${from} is already used`);
+  const nonce = atNonce != null ? BigInt(atNonce) : latest;
   const raw = await wallet.signTransaction({ type: 2, chainId: BigInt(chainId), nonce: Number(nonce), to: to ? getAddress(to) : null,
     value: BigInt(value), data, gasLimit: est * 12n / 10n + 30_000n, maxFeePerGas: 2n * h.baseFee + PRIORITY_FEE, maxPriorityFeePerGas: PRIORITY_FEE });
   return { from, nonce, raw, hash: keccak256(raw) };
@@ -1140,7 +1204,10 @@ async function sendAndWait(C, { raw, hash }, pollMs, tries) {
     await C.R('eth_sendRawTransaction', [raw]);
   } catch (e) {
     // a node's refusal stops here; "already known", or no answer at all, goes on to look for the receipt
-    if (verdict(e) && !/already ?known|already imported|known transaction/i.test(verdict(e))) throw new Error(`refused by the node: ${explain(e)}`);
+    // on a first send, these bytes reached no pool here; on a re-send they may be in a pool or included already
+    if (verdict(e) && !/already ?known|already imported|known transaction/i.test(verdict(e))) {
+      throw Object.assign(new Error(`refused by the node: ${explain(e)}`), { code: 'refused' });
+    }
   }
   for (let i = 0; i < tries; i++) {
     const r = await C.R('eth_getTransactionReceipt', [hash]).catch(() => null);
@@ -1157,12 +1224,85 @@ async function sendAndWait(C, { raw, hash }, pollMs, tries) {
  * A plain EIP-1559 transaction (a transfer, or a contract creation when `to` is null) from an ECDSA key the caller
  * holds: on a devnet, the funding key that pays for deployments and funding, which gets no rights over a QRAC account.
  * `wallet` signs transactions (an ethers Wallet). Waits for the receipt; throws if it reverted.
+ *
+ * `onSigned(sent)` gets the signed bytes before they are sent ({ from, nonce, to, value, raw, hash }). Keep them until
+ * this call returns: if it throws or the page closes, the transaction may still be included, and calling sendPlain
+ * again would pay twice. settlePlain({ sent }) finds out instead. `nonce` signs at that nonce instead of the latest one:
+ * to replace earlier bytes that are refused but whose nonce is still free, so that at most one of the two is included.
  */
-export async function sendPlain({ rpc, chainId, wallet, to = null, value = 0n, data = '0x', pollMs = 3000, tries = 80 }) {
+export async function sendPlain({ rpc, chainId, wallet, to = null, value = 0n, data = '0x', pollMs = 3000, tries = 80, onSigned = null,
+  nonce = null }) {
   if (!rpc || chainId == null || !wallet?.address || typeof wallet.signTransaction !== 'function') throw new Error('rpc, chainId and wallet are required');
   const C = client(rpc, chainId);
   await C.checkChain();
-  return sendAndWait(C, await plainTx(C, chainId, wallet, to, value, data), pollMs, tries);
+  const t = await plainTx(C, chainId, wallet, to, value, data, nonce);
+  if (onSigned) await onSigned({ from: t.from, nonce: t.nonce.toString(), to: to ? getAddress(to) : null, value: BigInt(value).toString(), raw: t.raw, hash: t.hash });
+  return sendAndWait(C, t, pollMs, tries);
+}
+
+/**
+ * The outcome of a plain transaction signed earlier (`sent`, as onSigned gave it): its receipt if it was included
+ * (`already: true`); otherwise the same bytes sent again while their nonce is still free. Errors with a `code`:
+ *   'nonce-used'  another transaction of the sender took that nonce (after several receipt reads, in case a node is
+ *                 behind): these bytes can never be included, so a new transaction is safe
+ *   'nonce-gap'   the chain stays behind that nonce over several reads (a chain that restarted): the same
+ *   'reverted'    they were included and reverted: they did nothing, so a new transaction is safe
+ *   'refused'     a node refused the re-send while their nonce is still free: they may still be in a pool, so a new
+ *                 transaction is safe only at that same nonce (sendPlain's `nonce`), where at most one is included
+ */
+export async function settlePlain({ rpc, chainId, sent, pollMs = 3000, tries = 80 }) {
+  if (!rpc || chainId == null || !sent?.hash || !sent?.raw || sent.nonce == null) throw new Error('rpc, chainId and sent are required');
+  const C = client(rpc, chainId);
+  await C.checkChain();
+  if (keccak256(sent.raw) !== lower(sent.hash)) throw new Error('these signed bytes do not match their hash');
+  const receipt = async () => {
+    const r = await C.R('eth_getTransactionReceipt', [sent.hash]); // no answer: throws, and nothing is decided
+    if (r && r.status !== '0x1') throw Object.assign(new Error(`transaction ${sent.hash} reverted`), { code: 'reverted', receipt: r });
+    return r ? Object.assign(r, { already: true }) : null;
+  };
+  const first = await receipt();
+  if (first) return first;
+  const n = await C.nonce(getAddress(sent.from));
+  if (n > BigInt(sent.nonce)) {
+    // the nonce moved: read the receipt a few more times, a node behind may not have the block that used it yet
+    for (let i = 0; i < 5; i++) {
+      const again = await receipt();
+      if (again) return again;
+      await new Promise((ok) => setTimeout(ok, pollMs));
+    }
+    throw Object.assign(new Error(`another transaction of ${sent.from} took nonce ${sent.nonce}: ${sent.hash} can no longer be included`), { code: 'nonce-used' });
+  }
+  if (n < BigInt(sent.nonce)) {
+    // a restart, or one read from a node that is behind: confirm over several reads before calling these bytes dead
+    let behind = true;
+    for (let i = 0; i < 5 && behind; i++) {
+      await new Promise((ok) => setTimeout(ok, pollMs));
+      const again = await receipt();
+      if (again) return again;
+      if ((await C.nonce(getAddress(sent.from))) >= BigInt(sent.nonce)) behind = false;
+    }
+    if (behind) {
+      throw Object.assign(new Error(`the chain is at nonce ${n} for ${sent.from}, behind ${sent.nonce}: these bytes are from before a restart`), { code: 'nonce-gap' });
+    }
+  }
+  try {
+    return await sendAndWait(C, { raw: sent.raw, hash: sent.hash }, pollMs, tries);
+  } catch (e) {
+    if (e.code !== 'refused') throw e;
+    // a refused re-send says little: the bytes may have been included meanwhile ("nonce too low"), or sit in a pool.
+    // Read the receipt five times in any case (a node behind may not have the block yet) before deciding.
+    let moved = false;
+    for (let i = 0; i < 5; i++) {
+      const again = await receipt();
+      if (again) return again;
+      if (!moved && (await C.nonce(getAddress(sent.from))) > BigInt(sent.nonce)) moved = true;
+      await new Promise((ok) => setTimeout(ok, pollMs));
+    }
+    if (moved) {
+      throw Object.assign(new Error(`another transaction of ${sent.from} took nonce ${sent.nonce}: ${sent.hash} can no longer be included`), { code: 'nonce-used' });
+    }
+    throw e;
+  }
 }
 
 /**

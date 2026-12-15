@@ -123,9 +123,20 @@ const acct = hegota.leanAccount({ rpc, chainId, address, mnemonic: words, accoun
 
 A signed send still pending for the account's nonce is re-sent as it is only when the caller asks for the same transfer
 (recipient, value, data), with LMS (`proofAccount`) and leanSPHINCS alike; `replace: true` (leanSPHINCS) or `newKey:
-true` (LMS, the next one-time key) signs a new one with fees 10% higher. `sendPlain` signs at the sender's
-latest nonce, so a retry after a lost answer sends the same bytes again instead of paying twice; if a deployment's
-answer is lost, the error names its transaction and the account's address.
+true` (LMS, the next one-time key) signs a new one with fees 10% higher. With leanSPHINCS, a send whose outcome the
+caller never got (a lost answer, a refusal, a wait that ran out, a page closed) and that the chain then shows included
+is reported, not repeated, when the account has a `journal`: `prepare()` for the same transfer returns `{ reported }`,
+and `signAndSend` of that plan returns its receipt with `already: true` and signs nothing; only the next call for that
+transfer signs a new one. If its nonce was used but no receipt is visible yet (a node behind), `prepare()` throws for 2
+minutes instead of signing it again. These marks count for a day. Without a journal nothing is recorded, and a retry
+signs again. `sendPlain` calls
+`onSigned(sent)` with the signed bytes before it sends them: keep them until it returns, and after a lost answer call
+`settlePlain({ sent })` instead of `sendPlain` again. It returns the receipt if those bytes were included, sends them
+again while their nonce is free. It throws `nonce-used` or `nonce-gap` (a chain that restarted), each confirmed over
+several reads, when they can never be included, and `reverted` when they did nothing: then a new transfer is safe. A
+`refused` re-send may still be in a pool: a new transfer is safe only at that same nonce (`sendPlain({ nonce })`), where
+at most one of the two can be included. If a
+deployment's answer is lost, the error names its transaction and the account's address.
 
 A leanSPHINCS key of the standard profile may sign 340,000 distinct messages; the journal counts them on each device (its `lean` section, signed bytes and counts, does not travel with an imported journal file). A key passed as `leanKey` together with the words must be one they give for that chain and account number (key 0 for `deployLeanAccount` and `migrateEoaLean`).
 
@@ -136,6 +147,11 @@ const acct = hegota.leanAccount({ rpc, chainId, address, mnemonic: words, accoun
 const r = await acct.rotate();   // r.ok, r.epoch (the key the account holds now), r.publicKey
 await acct.state();              // { epoch, keyKnown, earlierKeys, signed, signaturesLeft, ... }
 ```
+
+`open()` checks the account on chain and records it; for an EIP-7851 address it also returns and records
+`migrated: true` when the code delegates to the `wallet` option (the network's `QRACDelegateWallet`; any `0xef0101`
+delegation when it is not given), after the scheme and this seed's key were checked. A migration whose own check met a
+node that was behind is found again this way.
 
 Migration and sends
 also exist for LMS keys, which keep the account stateful and hash-only with SHA-256, but their claim does not fit the
@@ -196,7 +212,7 @@ one file with a path to its own copy.
 | `authorization` | The message a Sepolia `QRACAccount` checks (`QRAC.Authorization.v1`): execute, rotate, cancel |
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim |
-| `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
+| `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain` and `settlePlain`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
 | `leanSphincs` | leanSPHINCS: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
 | `keccak` | Keccak-f[1600]: `keccak256` and `shake256` on bytes |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |
@@ -235,8 +251,9 @@ provider as a dApp sees it.
 
 With `--daisugi` (port 8096 in the example below), the server also relays to the Daisugi devnet and funds new test
 accounts from a local sponsor (the repository's throwaway devnet key in `.devnet/`, outside git), and three more
-checks run on the real network: an account that creates itself and sends, a second device that restores from the chain
-while the first one locks itself, and the lock for funds nobody asked for.
+checks run on that network: an account that creates itself and sends, a second device that restores from the chain
+while the first one locks itself, and the lock for funds nobody asked for. Daisugi was shut down on 14 Dec 2026, so
+these checks can no longer run; they are kept for reference.
 
 ```
 .venv\Scripts\python tools/sdk_test_server.py 8096 --daisugi
@@ -244,11 +261,13 @@ while the first one locks itself, and the lock for funds nobody asked for.
 
 leanSPHINCS is checked against the specification's known answers, and the hegota-devnet-0 migrations and sends (LMS
 and leanSPHINCS) byte for byte against the Python reference, in every run. With `--hegota URL` and a local
-hegota-devnet-0 dev node (geth image `ethpandaops/geth:hegota-devnet-0` with `--dev`, chain id 1337 only), three more
-checks run against that real client: an LMS account (refused before a key is used, or by the node with `overLimit`),
-an LMS migration that passes the wallet and opcode-helper checks and stops before signing, and leanSPHINCS end to end:
-an account deployed by a funding key, a send through the public mempool, a migration of a fresh EOA with ECDSA off, a
-send from it, and its old ECDSA key refused by the node.
+hegota-devnet-0 dev node (geth image `ethpandaops/geth:hegota-devnet-0` with `--dev`, chain id 1337 only), five more
+checks run against that real client: an LMS account (refused before a key is used, or by the node with `overLimit`);
+an LMS migration that passes the wallet and opcode-helper checks and stops before signing; leanSPHINCS end to end (an
+account deployed by a funding key, a send through the public mempool, a migration of a fresh EOA with ECDSA off, a
+send from it, and its old ECDSA key refused by the node); a leanSPHINCS key rotation (the old key refused, the new one
+sends, another journal finds it, a migrated address rotates too); and lost answers (a send and a plain transfer whose
+answer is lost are reported or settled, never paid twice, and `open()` marks a migration again).
 
 ```
 .venv\Scripts\python tools/sdk_test_server.py 8097 --hegota http://127.0.0.1:8547
@@ -256,7 +275,7 @@ send from it, and its old ECDSA key refused by the node.
 
 ## Next
 
-Rotations on hegota, a file store for Node agents, and the rest of the QRAC.me wallet running on the SDK (the
+LMS rotations on hegota (leanSPHINCS rotation is done), a file store for Node agents, and the rest of the QRAC.me wallet running on the SDK (the
 hegota-devnet-0 page already does: the site serves a copy of `src/` in `apps/web/sdk/`, made by
 `tools/sync_site_sdk.py`, and builds leanSPHINCS keys in a Web Worker).
 

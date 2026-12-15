@@ -910,8 +910,9 @@ function viewCreateHegota(st, note = '', prog = null, extra = '') {
   bindDevModeLink();
 }
 
-/** The one-click setup, or with `finish` only its funding steps for the account on screen (deployed, never funded). */
-async function createHegota(st, finish = false) {
+/** The one-click setup, or with `finish` (the account on screen, pinned: chain, number and address) only its funding
+ *  steps, for an account deployed and never funded. Continue keeps the same pinned account. */
+async function createHegota(st, finish = null) {
   const items = [
     { t: 'Your 24 words', s: st.hasSeed ? 'ok' : 'run', sub: st.hasSeed ? 'already in this browser' : '' },
     { t: 'Free devnet ETH from QRAC.me' },
@@ -934,7 +935,7 @@ async function createHegota(st, finish = false) {
   };
   draw();
   try {
-    await (finish ? API.finish : API.start)((s, p) => {
+    const onStep = (s, p) => {
       if (s === 'seed') run(0, 'your key file downloads: keep it');
       if (s === 'sponsor') { if (items[0].sub === '') items[0].sub = 'key file downloaded'; run(1, 'a few seconds of proof of work in your browser, then a transfer'); }
       if (s === 'deploy') run(2, 'building your key in this browser…');
@@ -944,7 +945,8 @@ async function createHegota(st, finish = false) {
       }
       if (s === 'fund') run(3);
       if (s === 'ready') { items.forEach((it) => { it.s = 'ok'; }); draw(); }
-    });
+    };
+    await (finish ? API.finish(onStep, finish) : API.start(onStep));
     hegotaNote = '<p class="ua-note">Your account is ready. Keep your key file: it is the only way back to this account. Some '
       + 'phone browsers block the download: "Download my key file" below gives it again.</p>';
     panel = null;
@@ -981,7 +983,7 @@ function viewWalletHegota(st) {
       ${keyFileH(st)}`;
   hegotaNote = '';
   const f = document.getElementById('uaFinishH');
-  if (f) f.onclick = (ev) => withBusy(ev.currentTarget, () => createHegota(st, true));
+  if (f) f.onclick = (ev) => withBusy(ev.currentTarget, () => createHegota(st, { chainId: st.chainId, accountIndex: a.accountIndex, address: a.address }));
   const sel = document.getElementById('uaAcctH');
   if (sel) {
     sel.onchange = async () => {
@@ -1039,7 +1041,11 @@ function panelHegota(p, st) {
         if (s === 'key') run(0, 'in this browser, a few seconds the first time');
         if (s === 'key-progress') { items[0].sub = `building it in this browser… ${Math.round(info * 100)}%`; draw(info >= 1); }
         if (s === 'check') { items[0].sub = ''; run(1); }
-        if (s === 'sign') run(2, info ? 're-sending the transaction already signed for this nonce' : '');
+        if (s === 'sign') {
+          run(2, info === 'already' ? 'your earlier send of this transfer went through: nothing new is signed'
+            : info === 'already-failed' ? 'your earlier send of this transfer reached a block but failed: nothing new is signed'
+              : info ? 're-sending the transaction already signed for this nonce' : '');
+        }
         if (s === 'signed') { items[2].sub = '5,646-byte leanSPHINCS signature · 0 ECDSA'; run(3, 'sending it, then waiting for a block…'); }
       });
       const url = API.explorerTx(r.hash);
@@ -1047,7 +1053,8 @@ function panelHegota(p, st) {
       items.forEach((it) => { it.s = 'ok'; });
       items[3].s = r.ok === false ? 'bad' : 'ok';
       items[3].sub = (r.ok === false ? 'included, but the transfer failed (gas was paid) · '
-        : r.ok == null ? 'included; this node does not report each step, open it to check · ' : '')
+        : r.ok == null ? 'included; this node does not report each step, open it to check · '
+          : r.already ? 'your earlier send, whose outcome had not been shown, was included; nothing new was sent · ' : '')
         + `block ${Number(r.block)}${link}`;
       draw();
       setTimeout(() => { if (!busy) { panel = null; render(); } }, 6000); // not over another action started meanwhile

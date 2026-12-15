@@ -85,7 +85,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 222 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 223 tests, OK (one is skipped on Windows, which has no Unix sockets). The BIP-39 word list is checked byte for byte, so `.gitattributes` keeps it LF on every checkout; for a throwaway copy on Windows you can also clone with `git clone --config core.autocrlf=input --config core.eol=lf`. They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -111,7 +111,7 @@ Open `http://127.0.0.1:8096/packages/sdk/test/`. The Daisugi checks create a fre
 its first frame transaction, send from it, restore it from a second journal (the first one then locks itself), and
 lock an address that received funds nobody asked for.
 
-To run the hegota-devnet-0 flows against a real client (four more checks), start a local dev node and the server with
+To run the hegota-devnet-0 flows against a real client (five more checks), start a local dev node and the server with
 `--hegota` (chain id 1337 only; the server deploys what is missing with the throwaway key of
 `.devnet/hegota/local-geth.json`, funded from the node's dev account). The node listens on 127.0.0.1 only and keeps
 geth's default host check (no `--http.vhosts '*'`): its dev account is unlocked, and a web page must not reach it.
@@ -128,6 +128,8 @@ a funding key deploys an account with a leanSPHINCS key (`deployLeanAccount`), w
 fresh EOA migrates (ECDSA off for good) and sends with leanSPHINCS, and the node refuses its old ECDSA key. Then both
 accounts rotate to key 1 of the same words (one transaction, both keys sign, through the public mempool): the node
 refuses a send signed by the old key, the new key sends, and a journal that never saw the rotation finds the new key.
+Last, lost answers: a leanSPHINCS send and a plain transfer whose answer is lost are reported or settled, never paid
+twice, and `open()` marks a migration again when its record lost the mark.
 
 The site's hegota-devnet-0 page runs against the same node with its own local server, which serves the site, relays to
 the node, lists the node's contracts as a `frame-proof` network and adds a dev faucet:

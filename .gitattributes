@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# The public BIP-39 word list is checked byte for byte (tools/tests/test_sdk.py): keep LF on every checkout
+apps/web/assets/bip39-english.txt text eol=lf
