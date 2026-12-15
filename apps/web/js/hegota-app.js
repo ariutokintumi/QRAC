@@ -29,7 +29,8 @@ const DEPLOY_BUDGET = parseEther('0.03'); // a deployment uses about 8.5 million
 const MIN_FUNDING = parseEther('0.01'); // the sponsor funds only a key below this
 const OLD_KEY_BLOCKS = 5; // blocks to watch an old-key transaction that a node's pool took
 const S = { net: null, rpc: null, chainId: null, mnemonic: null, fingerprint: null, journal: null, keys: new Map(), plan: null,
-  planAccount: null, busy: false, notice: null, funded: new Set() };
+  planAccount: null, busy: false, notice: null, funded: new Set(),
+  uaIndex: null, onLog: null, onKeyProgress: null }; // User mode: the account in use, and what it follows during an action
 
 // ---- small helpers ---------------------------------------------------------------------------------------------------
 
@@ -37,6 +38,7 @@ function log(msg) {
   const el = $('log');
   if (el) el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + el.textContent;
   if (S.busy) notice('working', msg); // the same line, next to the button that was pressed
+  S.onLog?.(msg); // User mode follows an action through these lines
 }
 
 /** The notice of the section in use: kind is working, ok or bad; no text hides it. */
@@ -267,6 +269,7 @@ function key(i) {
     w.onmessage = ({ data }) => {
       if (data.progress != null) {
         bar.firstElementChild.style.width = `${Math.round(data.progress * 100)}%`;
+        S.onKeyProgress?.(data.progress);
         return;
       }
       w.terminate();
@@ -406,12 +409,14 @@ async function fundFromSponsor() {
 
 // ---- one click: words, funding key, devnet ETH, key and account -------------------------------------------------------------
 
-/** Everything up to an account that can send. Each step is skipped when it is already done, so it can be pressed again. */
-async function start() {
+/** Everything up to an account that can send. Each step is skipped when it is already done, so it can be pressed again.
+ *  `onStep` (User mode) hears seed, sponsor, deploy, fund and ready (with the account number). */
+async function start(onStep = () => {}) {
   requireNet();
   const step = log;
   try {
     if (!S.mnemonic) {
+      onStep('seed');
       step('Step 1 of 4: creating your 24 words. Your seed file downloads: keep it, it is the only way back to the account.');
       await newSeed();
     }
@@ -426,6 +431,7 @@ async function start() {
       }
       if ((await balanceOf(r.address)) > 0n) {
         $('hIndex').value = r.accountIndex;
+        onStep('ready', r.accountIndex);
         return `Account ${r.accountIndex} is ready at ${r.address}: send from it in section 3.`;
       }
       i = r.accountIndex;
@@ -440,19 +446,23 @@ async function start() {
       if (has >= MIN_FUNDING) {
         throw new Error(`the funding key has ${formatEther(has)} ETH and this needs ${formatEther(need)}: add devnet ETH to it from the faucet in section 1`);
       }
+      onStep('sponsor');
       step('Step 2 of 4: getting free devnet ETH from QRAC.me…');
       await fundFromSponsor();
     }
     if (make) {
+      onStep('deploy');
       step('Step 3 of 4: building your leanSPHINCS key and deploying the account (up to a minute)…');
       await deployAccount(i);
     }
+    onStep('fund');
     step('Step 4 of 4: putting devnet ETH in the account…');
     const rec = await recordOf(i);
     if ((await balanceOf(rec.address)) === 0n) {
       const left = await balanceOf(funder().address);
       await fundRecord(rec, left >= START_AMOUNT + MIN_FUNDING * 2n ? START_AMOUNT : left / 2n);
     }
+    onStep('ready', i);
     return (`Done. Account ${i} is yours at ${rec.address}, with no ECDSA key over it. Send from it in section 3. Check that you `
       + 'have your seed file: some phone apps block the download, and "Download seed file" below gives it again.');
   } catch (e) {
@@ -832,6 +842,175 @@ async function settleAll() {
   log('pending transactions checked');
 }
 
+// ---- User mode (js/user-mode.js): the same logic, behind a small API -------------------------------------------------------
+
+/** The explorer URL of a transaction, or '' when the network lists no explorer we trust. */
+function explorerUrl(kind, value) {
+  const base = S.net?.explorer;
+  if (typeof base !== 'string' || !/^https:\/\/[a-z0-9.-]+$/.test(base) || !/^0x[0-9a-fA-F]+$/.test(String(value))) return '';
+  return `${base}/${kind}/${value}`;
+}
+
+/** User mode actions take the same lock as Dev mode's buttons, so the two never run at once on this page. */
+async function locked(fn) {
+  if (S.busy) throw new Error('another action is still running on this page: wait for it to finish');
+  S.busy = true;
+  S.notice = null; // log lines go to User mode, not to a Dev section
+  setBusy(true);
+  try {
+    return await fn();
+  } finally {
+    S.busy = false;
+    setBusy(false);
+  }
+}
+
+/** What User mode shows: the network, the seed, the accounts of this seed that have code here, and the one in use.
+ *  `unreadable`: the node did not answer for an account this browser knows, so "no account" would be a guess. */
+async function uaState() {
+  const st = { live: !!S.net, hasSeed: !!S.mnemonic, seedId: S.fingerprint ? S.fingerprint.slice(2, 10) : null,
+    faucet: typeof S.net?.faucet === 'string' && S.net.faucet.startsWith('https://') ? S.net.faucet : null,
+    chainId: S.chainId, accounts: [], account: null, balance: null, unreadable: false, log: [] };
+  if (!S.net || !S.mnemonic) return st;
+  const all = (await records()).filter((a) => !unmigrated(a));
+  const codes = await Promise.all(all.map((a) => S.rpc('eth_getCode', [a.address, 'latest']).then((c) => c, () => null)));
+  const live = all.filter((a, n) => codes[n] != null && codes[n] !== '0x');
+  st.accounts = live.map((a) => ({ accountIndex: a.accountIndex, address: a.address, migrated: !!a.migrated }));
+  let cur = live.find((a) => a.accountIndex === S.uaIndex) || live.find((a) => !a.migrated) || live[0];
+  if (!cur) {
+    st.unreadable = codes.some((c) => c == null);
+    return st;
+  }
+  S.uaIndex = cur.accountIndex;
+  st.account = { accountIndex: cur.accountIndex, address: cur.address, migrated: !!cur.migrated };
+  if (!S.busy) { // pending transactions that were included (or can no longer be) since the last look
+    try {
+      await (await account(cur.address, cur.accountIndex, false)).settle();
+      cur = (await recordOf(cur.accountIndex)) || cur;
+    } catch { /* the journal stays as it was: shown as it is */ }
+  }
+  try {
+    st.balance = await balanceOf(cur.address);
+  } catch {
+    st.unreadable = true;
+  }
+  st.log = [...(cur.pending || []), ...(cur.history || [])].sort((p, q) => ((p.createdAt || '') < (q.createdAt || '') ? 1 : -1))
+    .map((x) => ({ summary: x.summary || '', status: x.status || '', txHash: x.txHash || null }));
+  return st;
+}
+
+/** One click, as the Start button: `onStep` hears seed, sponsor, deploy, fund, key-progress and ready. */
+async function uaStart(onStep = () => {}) {
+  return locked(async () => {
+    S.onKeyProgress = (p) => onStep('key-progress', p);
+    try {
+      await start((s, i) => { if (s === 'ready') S.uaIndex = i; onStep(s); });
+    } finally {
+      S.onKeyProgress = null;
+      refresh().catch(() => {}); // Dev mode shows the same state when the person switches
+    }
+  });
+}
+
+/** The account in use is deployed but holds nothing (its setup stopped before the last step): fund it from the funding
+ *  key, asking the sponsor first when that key is short. `onStep` hears sponsor, fund and ready. */
+async function uaFinish(onStep = () => {}) {
+  return locked(async () => {
+    requireNet();
+    requireSeed();
+    const rec = await recordOf(S.uaIndex);
+    if (!rec || unmigrated(rec)) throw new Error('create your account first');
+    if (!funder()) await createFunder();
+    let has = await balanceOf(funder().address);
+    if (has < MIN_FUNDING) {
+      onStep('sponsor');
+      await fundFromSponsor();
+      has = await balanceOf(funder().address);
+    }
+    onStep('fund');
+    if ((await balanceOf(rec.address)) === 0n) await fundRecord(rec, has >= START_AMOUNT + MIN_FUNDING * 2n ? START_AMOUNT : has / 2n);
+    onStep('ready');
+    refresh().catch(() => {});
+  });
+}
+
+/** Send from the account in use: key, check, sign and send. `onStep` hears key, key-progress, check, sign, signed (hash). */
+async function uaSend(to, amount, onStep = () => {}) {
+  return locked(async () => {
+    S.plan = null; // a plan reviewed in Dev mode is not this one
+    $('hSendRow').classList.add('hidden');
+    $('hReview').innerHTML = '';
+    return sendNow(to, amount, onStep);
+  });
+}
+
+async function sendNow(to, amount, onStep) {
+  requireNet();
+  requireSeed();
+  const rec = (await records()).find((a) => a.accountIndex === S.uaIndex && !unmigrated(a));
+  if (!rec) throw new Error('create your account first');
+  let target;
+  try { target = getAddress(String(to).trim()); } catch {
+    throw new Error('the recipient is not a valid address. It has 42 characters: 0x, then only digits and the letters a to f');
+  }
+  let value;
+  try { value = parseEther(String(amount).trim() || '0'); } catch { throw new Error('the amount is not a number of ETH'); }
+  onStep('key');
+  S.onKeyProgress = (p) => onStep('key-progress', p);
+  let A;
+  try { A = await account(rec.address, rec.accountIndex); } finally { S.onKeyProgress = null; }
+  onStep('check');
+  // a node refused the last signed transaction, so it never reached a pool: sign anew instead of re-sending those bytes
+  // (leanSPHINCS keys keep no state, so a new signature costs nothing but the fee bump)
+  const lastRefused = async () => ((await recordOf(rec.accountIndex))?.pending || []).filter((p) => p.raw && !p.migration)
+    .at(-1)?.status === 'refused';
+  let plan;
+  try {
+    plan = await A.prepare({ to: target, value });
+    if (plan.resend && await lastRefused()) plan = await A.prepare({ to: target, value, replace: true });
+  } catch (e) {
+    if (!/already has a signed transaction/.test(explain(e))) throw e;
+    if (!(await lastRefused())) {
+      throw new Error('your previous transaction is still waiting for a block. It can take up to 10 minutes; until then, '
+        + 'sending the same transfer again re-sends it');
+    }
+    plan = await A.prepare({ to: target, value, replace: true });
+  }
+  onStep('sign', !!plan.resend);
+  S.onLog = (m) => { const h = /leanSPHINCS: (0x[0-9a-fA-F]{64})/.exec(m); if (h) onStep('signed', h[1]); };
+  let r;
+  try { r = await A.signAndSend(plan); } finally {
+    S.onLog = null;
+    refresh().catch(() => {});
+  }
+  return { hash: r.hash, ok: r.ok, block: Number(BigInt(r.receipt.blockNumber)), gasUsed: Number(BigInt(r.receipt.gasUsed)) };
+}
+
+function publishApi() {
+  window.QRACHAPI = {
+    state: uaState,
+    start: uaStart,
+    finish: uaFinish,
+    send: uaSend,
+    selectIndex: async (i) => { S.uaIndex = Number(i); },
+    newSeed: () => locked(async () => { await newSeed(); refresh().catch(() => {}); }),
+    importSeedFile: (f) => locked(async () => { await importSeed(f); S.uaIndex = null; refresh().catch(() => {}); }),
+    downloadSeed: async () => downloadCurrentSeed(),
+    retry: async () => {
+      if (!S.net) {
+        S.net = await findNetwork();
+        if (S.net) { S.rpc = S.net.rpc; S.chainId = S.net.chainId; }
+      }
+      if (!S.busy) setBusy(false); // the buttons that need the network come back on
+      refresh().catch(() => {});
+    },
+    explain,
+    explorerTx: (h) => explorerUrl('tx', h),
+    explorerAddr: (a) => explorerUrl('address', a),
+  };
+  window.dispatchEvent(new Event('qrac:ready'));
+}
+
 // ---- page ----------------------------------------------------------------------------------------------------------------
 
 async function refresh() {
@@ -886,13 +1065,19 @@ function bind() {
 }
 
 (async () => {
-  bind();
-  await loadSeed();
-  S.net = await findNetwork();
-  if (S.net) {
-    S.rpc = S.net.rpc;
-    S.chainId = S.net.chainId;
+  try {
+    bind();
+    await loadSeed();
+    S.net = await findNetwork();
+    if (S.net) {
+      S.rpc = S.net.rpc;
+      S.chainId = S.net.chainId;
+    }
+  } catch (e) {
+    log(`start: ${explain(e)}`);
+  } finally {
+    setBusy(false);
+    publishApi(); // User mode must never wait for ever on "Loading…"
   }
-  setBusy(false);
   await refresh().catch((e) => log(`start: ${explain(e)}`));
 })();

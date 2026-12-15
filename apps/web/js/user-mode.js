@@ -1,11 +1,11 @@
 // QRAC.me User mode: a minimal, wallet-style UI over the same logic as Dev mode (window.QRACAPI on the Sepolia
-// page, window.QRACDAPI on the Daisugi page, window.QRACFAPI on the legacy frame-transaction page). Pure frontend: one
-// site, a body class switches the views.
+// page, window.QRACHAPI on the hegota page, window.QRACDAPI on the Daisugi page, window.QRACFAPI on the legacy
+// frame-transaction page). Pure frontend: one site, a body class switches the views.
 import * as E from './eth.js';
 
-const PAGE = document.body.dataset.page; // 'sepolia' | 'daisugi' | 'frame' (the last two one folder down)
+const PAGE = document.body.dataset.page; // 'sepolia' | 'hegota' | 'daisugi' | 'frame' (all but sepolia one folder down)
 const UP = PAGE === 'sepolia' ? '' : '../';
-const API_NAME = { sepolia: 'QRACAPI', daisugi: 'QRACDAPI', frame: 'QRACFAPI' }[PAGE] || 'QRACAPI';
+const API_NAME = { sepolia: 'QRACAPI', hegota: 'QRACHAPI', daisugi: 'QRACDAPI', frame: 'QRACFAPI' }[PAGE] || 'QRACAPI';
 const MODE_KEY = 'qrac.v1.uimode';
 const DEFAULT_TO = '0x8943545177806ED17B9F23F0a21ee5948eCaa776';
 let API = null;
@@ -29,7 +29,7 @@ const errorBox = (e) => `<div class="ua-error">${esc(API?.explain ? API.explain(
 const steps = (n) => `<div class="ua-steps">${[1, 2, 3].map((i) => `<i class="${i <= n ? 'on' : ''}"></i>`).join('')}</div>`;
 
 function progress(items) {
-  return `<ul class="ua-progress">${items.map((it) => `<li class="${it.s || ''}"><span class="dot">${it.s === 'ok' ? '✓' : it.s === 'bad' ? '✕' : ''}</span>
+  return `<ul class="ua-progress" role="status">${items.map((it) => `<li class="${it.s || ''}"><span class="dot">${it.s === 'ok' ? '✓' : it.s === 'bad' ? '✕' : ''}</span>
     <span>${it.t}${it.sub ? `<small>${it.sub}</small>` : ''}</span></li>`).join('')}</ul>`;
 }
 
@@ -65,7 +65,7 @@ function shell() {
         <div class="ua-brand"><img src="${UP}assets/brand/logo-192.png" alt=""><span>QRAC<b>.me</b></span></div>
         <div class="ua-net">
           <a href="${UP}index.html" class="${PAGE === 'sepolia' ? 'on' : ''}">Sepolia</a>
-          <a href="${UP}hegota/">PQ devnet</a>
+          <a href="${UP}hegota/" class="${PAGE === 'hegota' ? 'on' : ''}">PQ devnet</a>
           <a href="${UP}daisugi/" class="${PAGE === 'daisugi' ? 'on' : ''}">Daisugi</a>
           <a href="${UP}legacy/" class="${PAGE === 'frame' ? 'on' : ''}">Legacy</a>
         </div>
@@ -101,6 +101,10 @@ function apply(m) {
 
 // ------------------------------------------------------------------------------------------- shared step: key
 
+/** On the Sepolia page, the way for someone without a browser wallet: the hegota page needs none. */
+const hegotaHint = () => (PAGE === 'sepolia'
+  ? `<a class="ua-btn ghost ua-alt" href="${UP}hegota/">No wallet? Try a free post-quantum account</a>` : '');
+
 function viewKey(note = '') {
   view().innerHTML = `${steps(1)}
     <img class="ua-hero" src="${UP}assets/brand/logo-192.png" alt="">
@@ -110,7 +114,7 @@ function viewKey(note = '') {
     <button class="ua-btn" id="uaNewKey">Create my key</button>
     <label class="ua-link">I already have a key file<input type="file" id="uaKeyFile" accept=".json,.txt"></label>
     <p class="ua-note">A secret file downloads. Keep it safe: with it you can restore your account anywhere.</p>
-    ${note}`;
+    ${hegotaHint()}${note}`;
   document.getElementById('uaNewKey').onclick = (ev) => withBusy(ev.currentTarget, async () => {
     try { await API.newSeed(); await render(); } catch (e) { viewKey(errorBox(e)); }
   });
@@ -160,7 +164,7 @@ function viewConnect(st, note = '') {
       even if its key leaks, it can't move your funds.</p>
     <button class="ua-btn" id="uaConnect">Connect wallet</button>
     ${st.hasWallet ? '' : '<p class="ua-note">No browser wallet found. Install Brave Wallet or MetaMask and select Sepolia.</p>'}
-    ${note}`;
+    ${hegotaHint()}${note}`;
   document.getElementById('uaConnect').onclick = (ev) => withBusy(ev.currentTarget, async () => {
     try { await API.connectWallet(); await render(); } catch (e) { viewConnect(st, errorBox(e)); }
   });
@@ -191,9 +195,10 @@ function viewCreateSepolia(st, note = '', prog = null) {
 
 function activityHtml(log, explorerTx) {
   const rows = log.slice(0, 5).map((e) => {
-    const cls = { confirmed: 'ok', reverted: 'bad', rejected: 'bad', aborted: 'bad', burned: 'bad', failed: 'bad', expired: 'bad' }[e.status] || 'warn';
+    const cls = { confirmed: 'ok', included: 'ok', reverted: 'bad', rejected: 'bad', refused: 'bad', aborted: 'bad', burned: 'bad',
+      failed: 'bad', expired: 'bad', dead: 'bad' }[e.status] || 'warn';
     const what = (e.summary || '').replace(/ to (0x[0-9a-fA-F]{40})/, (m, a) => ` to ${short(a)}`);
-    const onChain = !['rejected', 'expired', 'burned', 'aborted'].includes(e.status); // never reached a block: nothing to view
+    const onChain = !['rejected', 'refused', 'expired', 'burned', 'aborted', 'dead'].includes(e.status); // never reached a block: nothing to view
     const url = onChain && e.txHash ? explorerTx(e.txHash) : '';
     const link = url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">view</a>` : '';
     return `<div class="row"><span class="what">${esc(what)}</span><span class="st ${cls}">${esc(e.status)}${link}</span></div>`;
@@ -219,7 +224,7 @@ function walletHead(balance, address, badges, selectHtml = '') {
 function bindWalletHead(address, onPanel) {
   document.getElementById('uaAddr').onclick = (ev) => copy(address, ev.currentTarget);
   view().querySelectorAll('.ua-actions button').forEach((b) => {
-    b.onclick = () => { panel = panel === b.dataset.p ? null : b.dataset.p; render(); };
+    b.onclick = () => { if (busy) return; panel = panel === b.dataset.p ? null : b.dataset.p; render(); }; // not under an action
   });
   if (panel) onPanel(panel);
 }
@@ -363,7 +368,7 @@ function panelSepolia(p, st, note = '') {
         });
         items.forEach((it) => { it.s = 'ok'; });
         const link = done?.txHash ? API.explorerTx(done.txHash) : null;
-        items[3].sub = link ? `<a href="${link}" target="_blank">view on Etherscan</a>` : '';
+        items[3].sub = link ? `<a href="${esc(link)}" target="_blank" rel="noopener">view on Etherscan</a>` : '';
         draw();
         setTimeout(() => { panel = null; render(); }, 2500);
       } catch (e) {
@@ -376,13 +381,35 @@ function panelSepolia(p, st, note = '') {
   }
 }
 
+// ------------------------------------------------------------------------------------------- networks that are gone
+
+const REPO = 'https://github.com/ariutokintumi/QRAC/';
+/** The page of a network that no longer runs: what ran there, where the records are, and the way to the live one. */
+function offlineView(title, intro, when, facts, links) {
+  view().innerHTML = `<h1>${title}</h1><p>${intro}</p>
+    <a class="ua-btn" href="${UP}hegota/">Create your account on hegota-devnet-0</a>
+    <div class="ua-panel ua-facts"><h2>What ran here, ${when}</h2>
+      <ul>${facts.map((f) => `<li>${f}</li>`).join('')}</ul>
+      <p class="ua-records">${links.map(([t, u]) => `<a href="${u}" target="_blank" rel="noopener">${t}</a>`).join(' · ')}</p>
+    </div>`;
+}
+
 // ------------------------------------------------------------------------------------------- Frame transactions (future)
 
 async function renderFrame() {
   if (API.offline) {
-    view().innerHTML = `${steps(1)}<h1>This devnet is offline</h1>
-      <p>The November 2026 EIP-8141 devnet no longer runs, so this page is kept for reference. The live post-quantum
-        network is hegota-devnet-0: <a href="${UP}hegota/">create your account there</a>, free and in one click.</p>`;
+    offlineView('This devnet is offline',
+      'The November 2026 EIP-8141 devnet no longer runs, so this page is kept for reference. The live post-quantum network '
+        + 'is hegota-devnet-0, free and in one click.',
+      'November 2026',
+      ['A QRAC.me account validated its own EIP-8141 frame transaction: it checked its post-quantum signature (LMS) and '
+        + 'approved the payment itself. No ECDSA signature at all, and the account paid its own gas.',
+      'Each one-time key was bound to an EIP-8250 nonce key, so the protocol itself refused a second use.',
+      'The post-quantum check (about 250k gas) was too big for the public mempool (100k), so the transaction went through '
+        + 'the ERC-8421 alternative mempool and was mined.'],
+      [['Contracts and transactions', `${REPO}blob/main/legacy/erc8421-devnet-2026-11/deployments/1337.md`],
+        ['Code and notes', `${REPO}tree/main/legacy/erc8421-devnet-2026-11`],
+        ['ETHGlobal showcase', 'https://ethglobal.com/showcase/qrac-me-byztf']]);
     return;
   }
   if (!renderFrame.picked) {
@@ -506,7 +533,7 @@ function panelFrame(p, st, note = '') {
         items[3].s = 'ok';
         items[3].sub = res.checks ? `admitted · ${res.passed}/${res.checks} rules passed` : 'admitted';
         items[4].s = res.receipt && res.receipt.status === '0x1' ? 'ok' : 'bad';
-        items[4].sub = `${res.receipt ? `block ${Number(res.receipt.blockNumber)} · ` : ''}<a href="${res.explorer}" target="_blank">view on the explorer</a>`;
+        items[4].sub = `${res.receipt ? `block ${Number(res.receipt.blockNumber)} · ` : ''}<a href="${esc(res.explorer)}" target="_blank" rel="noopener">view on the explorer</a>`;
         draw();
         setTimeout(() => { render(); }, 6000);
       } catch (e) {
@@ -531,9 +558,17 @@ async function renderDaisugi() {
   }
   const st = await API.state();
   if (!st.relayOk) {
-    view().innerHTML = `${steps(1)}<h1>Daisugi is offline</h1>
-      <p>The Daisugi devnet was shut down on 14 Dec 2026, so accounts on it no longer run. The live post-quantum network is
-        hegota-devnet-0: <a href="${UP}hegota/">create your account there</a>, free and in one click.</p>`;
+    offlineView('Daisugi is offline',
+      'The Daisugi devnet was shut down on 14 Dec 2026, so accounts on it no longer run. The live post-quantum network is '
+        + 'hegota-devnet-0, free and in one click.',
+      '9 to 14 Dec 2026',
+      ['QRAC.me accounts checked their own post-quantum signature (LMS) inside each EIP-8141 frame transaction, paid their '
+        + 'own gas and created themselves with their first transaction.',
+      'Each one-time key was bound to an EIP-8250 nonce key, so the protocol itself refused a second use.',
+      'New accounts got 0.1 devnet ETH from QRAC.me, so nobody needed a faucet or a wallet extension.'],
+      [['Contracts and transactions', `${REPO}blob/main/deployments/701563864.md`],
+        ['Account contracts', `${REPO}tree/main/legacy/erc8421-devnet-2026-11/contracts`],
+        ['Command-line tool', `${REPO}blob/main/tools/daisugi.py`]]);
     return;
   }
   if (!st.hasSeed) return viewKey();
@@ -792,7 +827,7 @@ function panelDaisugi(p, st, note = '') {
             draw();
           }
         });
-        setTimeout(() => { panel = null; render(); }, 6000);
+        setTimeout(() => { if (!busy) { panel = null; render(); } }, 6000); // not over another action started meanwhile
       } catch (e) {
         items[i].s = 'bad';
         draw();
@@ -802,12 +837,235 @@ function panelDaisugi(p, st, note = '') {
   }
 }
 
+// ------------------------------------------------------------------------------------------- hegota-devnet-0 (live)
+
+let hegotaNote = ''; // shown once on the wallet, right after the account was created
+
+async function renderHegota() {
+  const st = await API.state();
+  if (!st.live) return viewDownHegota();
+  if (st.unreadable) return viewDownHegota(true);
+  if (!st.account) return viewCreateHegota(st);
+  return viewWalletHegota(st);
+}
+
+/** The devnet does not answer (no relay), or it did not answer for an account this browser knows (`known`). */
+function viewDownHegota(known = false) {
+  view().innerHTML = known
+    ? `<h1>Your account did not load</h1>
+      <p>The devnet did not answer for your account just now. Nothing is lost: your account is on chain and your 24 words
+        stay in this browser. Try again in a minute.</p>`
+    : `<h1>hegota-devnet-0 is not answering</h1>
+      <p>This page reaches the devnet through QRAC.me's relay, and it does not answer right now. Your 24 words stay in this
+        browser. Try again in a minute.</p>`;
+  view().insertAdjacentHTML('beforeend', '<button class="ua-btn" id="uaRetryH">Try again</button>');
+  document.getElementById('uaRetryH').onclick = (ev) => withBusy(ev.currentTarget, async () => { await API.retry(); await render(); });
+}
+
+/** Errors of the create steps can point at Dev mode sections: a way there. */
+function devModeLink() {
+  return '<button class="ua-link" id="uaDevH">Open Dev mode</button>';
+}
+function bindDevModeLink() {
+  const d = document.getElementById('uaDevH');
+  if (d) d.onclick = () => setMode('dev');
+}
+
+/** The key file input of the hegota views: the current words download first when they are replaced. */
+function keyFileH(st) {
+  return `<label class="ua-link">${st.hasSeed ? 'Use another key file' : 'I already have a key file'}<input type="file" id="uaKeyFileH" accept=".json,.txt"></label>`;
+}
+function bindKeyFileH() {
+  const k = document.getElementById('uaKeyFileH');
+  if (!k) return;
+  k.onchange = (ev) => withBusy(null, async () => {
+    const f = ev.target.files[0];
+    ev.target.value = '';
+    if (!f) return;
+    try {
+      await API.importSeedFile(f);
+      panel = null;
+      await render();
+    } catch (e) { view().insertAdjacentHTML('beforeend', errorBox(e)); }
+  });
+}
+
+function viewCreateHegota(st, note = '', prog = null, extra = '') {
+  view().innerHTML = `${steps(prog ? 2 : 1)}
+    <img class="ua-hero" src="${UP}assets/brand/logo-192.png" alt="">
+    <h1>Your post-quantum account</h1>
+    <p>Free, on hegota-devnet-0, the Ethereum Foundation's devnet for the Hegotá upgrade. Your account signs with
+      leanSPHINCS, a hash-based signature that the protocol itself checks. No wallet, no faucet, and no ECDSA key
+      controls it.</p>
+    ${prog ? progress(prog) : `<button class="ua-btn" id="uaStartH">Create my post-quantum account</button>
+      <p class="ua-note">${st.hasSeed ? `It uses the key already in this browser (file qrac-seed-${esc(st.seedId)}.json).`
+        : 'Your 24 words are made here and a secret key file downloads: keep it, it is the only way back to your account.'}
+        QRAC.me adds the devnet ETH. It takes about a minute.</p>
+      ${keyFileH(st)}
+      <p class="ua-note">Made an account on another device? Add it with its address in Dev mode, section 2.</p>`}
+    ${extra}${note}`;
+  const b = document.getElementById('uaStartH');
+  if (b) b.onclick = (ev) => withBusy(ev.currentTarget, () => createHegota(st));
+  bindKeyFileH();
+  bindDevModeLink();
+}
+
+/** The one-click setup, or with `finish` only its funding steps for the account on screen (deployed, never funded). */
+async function createHegota(st, finish = false) {
+  const items = [
+    { t: 'Your 24 words', s: st.hasSeed ? 'ok' : 'run', sub: st.hasSeed ? 'already in this browser' : '' },
+    { t: 'Free devnet ETH from QRAC.me' },
+    { t: 'Your leanSPHINCS key and account', ...(finish ? { s: 'ok', sub: 'already on the devnet' } : {}) },
+    { t: 'Putting 0.05 devnet ETH in it' },
+  ];
+  let cur = st.hasSeed ? 1 : 0;
+  let last = 0;
+  const draw = (force = true) => {
+    if (!force && Date.now() - last < 200) return;
+    last = Date.now();
+    viewCreateHegota(st, '', items);
+  };
+  const run = (k, sub) => {
+    for (let j = 0; j < k; j++) if (items[j].s !== 'ok') { items[j].s = 'ok'; items[j].sub = items[j].sub || 'already done'; }
+    cur = k;
+    items[k].s = 'run';
+    if (sub !== undefined) items[k].sub = sub;
+    draw();
+  };
+  draw();
+  try {
+    await (finish ? API.finish : API.start)((s, p) => {
+      if (s === 'seed') run(0, 'your key file downloads: keep it');
+      if (s === 'sponsor') { if (items[0].sub === '') items[0].sub = 'key file downloaded'; run(1, 'a few seconds of proof of work in your browser, then a transfer'); }
+      if (s === 'deploy') run(2, 'building your key in this browser…');
+      if (s === 'key-progress' && cur === 2) {
+        items[2].sub = p >= 1 ? 'deploying your account on the devnet (up to a minute)…' : `building your key in this browser… ${Math.round(p * 100)}%`;
+        draw(p >= 1);
+      }
+      if (s === 'fund') run(3);
+      if (s === 'ready') { items.forEach((it) => { it.s = 'ok'; }); draw(); }
+    });
+    hegotaNote = '<p class="ua-note">Your account is ready. Keep your key file: it is the only way back to this account. Some '
+      + 'phone browsers block the download: "Download my key file" below gives it again.</p>';
+    panel = null;
+    setTimeout(() => { if (!busy) render(); }, 1500); // not over another action started meanwhile
+  } catch (e) {
+    items[cur].s = 'bad';
+    viewCreateHegota(st, errorBox(e), items, `<button class="ua-btn" id="uaContinueH">Continue</button>${devModeLink()}`);
+    const k = document.getElementById('uaContinueH');
+    if (k) k.onclick = (ev) => withBusy(ev.currentTarget, async () => createHegota(await API.state(), finish));
+  }
+}
+
+function selectHegota(st) {
+  if (st.accounts.length < 2) return '';
+  const opts = st.accounts.slice().sort((x, y) => x.accountIndex - y.accountIndex).map((m) => `<option value="${Number(m.accountIndex)}"
+    ${m.accountIndex === st.account.accountIndex ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.migrated ? ' (migrated)' : ''}</option>`).join('');
+  return `<select class="ua-select" id="uaAcctH">${opts}</select>`;
+}
+
+function viewWalletHegota(st) {
+  const a = st.account;
+  const badges = `<span class="ua-badge">Post-quantum protected</span><span class="ua-badge p">Zero ECDSA</span>
+    <span class="ua-badge v">leanSPHINCS</span><span class="ua-badge">Checked by the protocol</span>
+    ${a.migrated ? '<span class="ua-badge warn">Migrated address (EIP-7851)</span>' : ''}`;
+  // deployed but never funded (the page closed during setup, or the last step failed): finish it from here
+  const unfinished = st.balance === 0n && !st.log.length;
+  const finish = unfinished ? `<div class="ua-panel"><label>Your account has no devnet ETH yet</label>
+      <p class="ua-note">The setup stopped before its last step. Finishing it puts devnet ETH in the account.</p>
+      <button class="ua-btn" id="uaFinishH">Finish setup</button></div>` : '';
+  view().innerHTML = walletHead(st.balance, a.address, badges, selectHegota(st)) + hegotaNote + finish
+    + activityHtml(st.log, API.explorerTx)
+    + `<button class="ua-link" id="uaSeedH">Download my key file</button>
+      <button class="ua-link" id="uaMigH">Try moving a test address to post-quantum keys (EIP-7851, in Dev mode)</button>
+      ${keyFileH(st)}`;
+  hegotaNote = '';
+  const f = document.getElementById('uaFinishH');
+  if (f) f.onclick = (ev) => withBusy(ev.currentTarget, () => createHegota(st, true));
+  const sel = document.getElementById('uaAcctH');
+  if (sel) {
+    sel.onchange = async () => {
+      if (busy) { sel.value = String(a.accountIndex); return; } // not under an action
+      panel = null;
+      await API.selectIndex(Number(sel.value));
+      render();
+    };
+  }
+  document.getElementById('uaSeedH').onclick = () => API.downloadSeed().catch((e) => view().insertAdjacentHTML('beforeend', errorBox(e)));
+  document.getElementById('uaMigH').onclick = () => {
+    setMode('dev');
+    document.getElementById('hMigIndex')?.closest('section')?.scrollIntoView({ block: 'start' });
+  };
+  bindKeyFileH();
+  bindWalletHead(a.address, (p) => panelHegota(p, st));
+}
+
+function panelHegota(p, st) {
+  const el = document.getElementById('uaPanel');
+  const a = st.account;
+  if (p === 'receive' || p === 'fund') {
+    el.innerHTML = `<div class="ua-panel"><label>Your account address (hegota-devnet-0, chain ${Number(st.chainId)})</label>
+      <div class="ua-big-addr">${esc(a.address)}</div>
+      <button class="ua-btn ghost" id="uaCopy">Copy address</button>
+      ${p === 'fund' ? `<p class="ua-note">Send devnet ETH to this address from anywhere${st.faucet ? ', or paste it in the devnet faucet' : ''}.</p>
+        ${st.faucet ? `<a class="ua-btn ghost ua-alt" href="${esc(st.faucet)}" target="_blank" rel="noopener">Open the hegota-devnet-0 faucet</a>` : ''}` : ''}</div>`;
+    document.getElementById('uaCopy').onclick = (ev) => copy(a.address, ev.currentTarget);
+    return;
+  }
+  if (p !== 'send') return;
+  el.innerHTML = `<div class="ua-panel"><label>To</label><input id="uaTo" value="${DEFAULT_TO}">
+    <label>Amount (ETH)</label><input id="uaAmt" value="0.0001">
+    <button class="ua-btn" id="uaSendH">Sign and send</button>
+    <p class="ua-note">No wallet: the transaction carries only your leanSPHINCS signature, the protocol checks it, and your
+      account pays the gas.</p><div id="uaSendProg"></div></div>`;
+  document.getElementById('uaSendH').onclick = (ev) => withBusy(ev.currentTarget, async () => {
+    const items = [
+      { t: 'Your leanSPHINCS key' },
+      { t: 'Checking it (balance and fees)' },
+      { t: 'Signing: leanSPHINCS, no ECDSA' },
+      { t: 'Public mempool and block' },
+    ];
+    const prog = document.getElementById('uaSendProg');
+    let i = 0;
+    let last = 0;
+    const draw = (force = true) => {
+      if (!force && Date.now() - last < 200) return;
+      last = Date.now();
+      prog.innerHTML = progress(items);
+    };
+    const run = (k, sub) => { for (let j = 0; j < k; j++) items[j].s = 'ok'; i = k; items[k].s = 'run'; if (sub !== undefined) items[k].sub = sub; draw(); };
+    try {
+      const r = await API.send(document.getElementById('uaTo').value, document.getElementById('uaAmt').value, (s, info) => {
+        if (s === 'key') run(0, 'in this browser, a few seconds the first time');
+        if (s === 'key-progress') { items[0].sub = `building it in this browser… ${Math.round(info * 100)}%`; draw(info >= 1); }
+        if (s === 'check') { items[0].sub = ''; run(1); }
+        if (s === 'sign') run(2, info ? 're-sending the transaction already signed for this nonce' : '');
+        if (s === 'signed') { items[2].sub = '5,646-byte leanSPHINCS signature · 0 ECDSA'; run(3, 'sending it, then waiting for a block…'); }
+      });
+      const url = API.explorerTx(r.hash);
+      const link = url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">view on the explorer</a>` : '';
+      items.forEach((it) => { it.s = 'ok'; });
+      items[3].s = r.ok === false ? 'bad' : 'ok';
+      items[3].sub = (r.ok === false ? 'included, but the transfer failed (gas was paid) · '
+        : r.ok == null ? 'included; this node does not report each step, open it to check · ' : '')
+        + `block ${Number(r.block)}${link}`;
+      draw();
+      setTimeout(() => { if (!busy) { panel = null; render(); } }, 6000); // not over another action started meanwhile
+    } catch (e) {
+      items[i].s = 'bad';
+      draw();
+      prog.insertAdjacentHTML('beforeend', errorBox(e));
+    }
+  });
+}
+
 // ------------------------------------------------------------------------------------------- render loop
 
 async function render() {
   if (getMode() !== 'user' || !API) return;
   try {
     if (PAGE === 'frame') await renderFrame();
+    else if (PAGE === 'hegota') await renderHegota();
     else if (PAGE === 'daisugi') await renderDaisugi();
     else await renderSepolia();
   } catch (e) {
