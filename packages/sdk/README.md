@@ -127,8 +127,18 @@ true` (LMS, the next one-time key) signs a new one with fees 10% higher. `sendPl
 latest nonce, so a retry after a lost answer sends the same bytes again instead of paying twice; if a deployment's
 answer is lost, the error names its transaction and the account's address.
 
-A leanSPHINCS key of the standard profile may sign 340,000 distinct messages; the journal counts them on each device (its `lean` section, signed bytes and counts, does not travel with an imported journal file). A key passed as `leanKey` together with the words must be the one they give for that chain and account number. The same flows
-exist for LMS keys, which keep the account stateful and hash-only with SHA-256, but their claim does not fit the
+A leanSPHINCS key of the standard profile may sign 340,000 distinct messages; the journal counts them on each device (its `lean` section, signed bytes and counts, does not travel with an imported journal file). A key passed as `leanKey` together with the words must be one they give for that chain and account number (key 0 for `deployLeanAccount` and `migrateEoaLean`).
+
+A leanSPHINCS account can move to a new key: `rotate()` installs the next key of the same words (key epoch 1, 2, ...) in one transaction that both keys sign, so the new key proves it signs before the account stores it (`switchToLeanSphincs`). It fits the public mempool (92,600 gas of validation with the expiry frame), and afterwards the old key no longer approves. The chain stores only the hash of the key, so the journal records its epoch; a device without that record tries the first `LEAN_EPOCH_SEARCH` (8) epochs, one key build each, and follows a rotation made elsewhere (leanSPHINCS keeps no one-time state to protect). For the same reason `rotate()` stops at key 7 by default; to go further, pass a larger `maxEpochs` on every device. Sends stop 16 signatures before the key's limit (`LEAN_ROTATION_RESERVE`): those are kept for rotations. Rotating helps when a copy of the key may have leaked or the key nears its limit; it does not help if the 24 words leaked.
+
+```js
+const acct = hegota.leanAccount({ rpc, chainId, address, mnemonic: words, accountIndex: 0, journal: j });
+const r = await acct.rotate();   // r.ok, r.epoch (the key the account holds now), r.publicKey
+await acct.state();              // { epoch, keyKnown, earlierKeys, signed, signaturesLeft, ... }
+```
+
+Migration and sends
+also exist for LMS keys, which keep the account stateful and hash-only with SHA-256, but their claim does not fit the
 mempool today:
 
 ```js
@@ -186,7 +196,7 @@ one file with a path to its own copy.
 | `authorization` | The message a Sepolia `QRACAccount` checks (`QRAC.Authorization.v1`): execute, rotate, cancel |
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim |
-| `hegota` | `leanAccount`, `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
+| `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
 | `leanSphincs` | leanSPHINCS: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
 | `keccak` | Keccak-f[1600]: `keccak256` and `shake256` on bytes |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |

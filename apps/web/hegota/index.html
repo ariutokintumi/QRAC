@@ -99,6 +99,7 @@
       <button id="btnHUse" class="secondary">Use this address</button>
       <button id="btnHFund" class="secondary">Fund it from the funding key</button>
       <button id="btnHForget" class="secondary hidden">Forget this record</button>
+      <button id="btnHRotate" class="secondary hidden">Rotate to a new key</button>
     </div>
     <div class="progress hidden" id="hProgress"><div></div></div>
     <p class="act hidden" data-notice role="status"></p>
@@ -106,6 +107,11 @@
     <p class="small muted">Building the key takes a few seconds. The account is a QRACProofAccount that stores
       keccak256 of your leanSPHINCS public key; it approves a transaction only when the protocol has checked your
       signature over it.</p>
+    <p class="small muted">"Rotate to a new key" moves the account to the next key of the same 24 words, in one
+      transaction signed by the current key and the new one (the new key proves it signs before it is installed). The
+      old key stops working, and your seed file stays the same. Use it before a key reaches its signature limit, or
+      when a copy of the key (not of the words) may have leaked. It does not help against anyone who has the 24 words,
+      which this browser keeps: then move the funds to an account of new words.</p>
   </section>
 
   <section class="panel">

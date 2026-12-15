@@ -50,7 +50,8 @@ Open https://qrac.me/hegota/ (or run `.venv\Scripts\python tools/daisugi_sponsor
 
 1. Click "Create my post-quantum account"; each step shows under the button. The page creates 24 words if this browser has none (a `qrac-seed-….json` file downloads: keep it), gets 0.1 devnet ETH from the QRAC.me sponsor, builds your leanSPHINCS key and deploys the account with 0.05 devnet ETH. It takes about a minute and ends with "Done. Account 0 is yours at 0x…". If it stops, press it again: it continues where it stopped.
 2. Section 3: "Review" shows the frames (PROOF, VERIFY, VERIFY, SENDER) and 71,300 gas of validation; "Sign with leanSPHINCS and send" ends in "included", every frame ok, with a link to the explorer.
-3. Section 4 moves an ordinary address to a post-quantum key (after one send). It shows only the buttons of the step you are in: create the throwaway address, fund it, migrate it. Its state becomes "delegates to … ECDSA off". "Try its old ECDSA key" then says that the old key no longer works, at once or after watching five blocks (about a minute).
+3. Optional, in Dev mode, section 2: "Rotate to a new key" moves the account to key 1 of the same 24 words in one transaction signed by both keys (about 20 seconds). The account then shows "key 1 of your 24 words", and sends keep working with the new key; the old one no longer controls the account.
+4. Section 4 moves an ordinary address to a post-quantum key (after one send). It shows only the buttons of the step you are in: create the throwaway address, fund it, migrate it. Its state becomes "delegates to … ECDSA off". "Try its old ECDSA key" then says that the old key no longer works, at once or after watching five blocks (about a minute).
 
 ## 4. Current Ethereum, Sepolia (today)
 
@@ -84,7 +85,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 221 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 222 tests, OK (one is skipped on Windows, which has no Unix sockets). They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -92,10 +93,10 @@ The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 .venv\Scripts\python tools/sdk_test_server.py
 ```
 
-Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 20 checks pass (LMS, BIP-39, derivation, keys, RFC 8554,
+Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 21 checks pass (LMS, BIP-39, derivation, keys, RFC 8554,
 authorization, both frame transaction codecs, Keccak-256 and SHAKE256, leanSPHINCS against its specification's known
-answers, the hegota-devnet-0 migrations and sends byte for byte, the journal, seed files, networks). With
-`tools/devnode.py` running too, 25: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
+answers, the hegota-devnet-0 migrations and sends byte for byte, a leanSPHINCS key rotation, the journal, seed files,
+networks). With `tools/devnode.py` running too, 26: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
 EIP-1193 provider, against the real contracts on the local chain.
 
 To also run the Daisugi account flows on the real devnet (three more checks; not possible since the devnet was shut down on 14 Dec 2026), start the server with
@@ -110,7 +111,7 @@ Open `http://127.0.0.1:8096/packages/sdk/test/`. The Daisugi checks create a fre
 its first frame transaction, send from it, restore it from a second journal (the first one then locks itself), and
 lock an address that received funds nobody asked for.
 
-To run the hegota-devnet-0 flows against a real client (three more checks), start a local dev node and the server with
+To run the hegota-devnet-0 flows against a real client (four more checks), start a local dev node and the server with
 `--hegota` (chain id 1337 only; the server deploys what is missing with the throwaway key of
 `.devnet/hegota/local-geth.json`, funded from the node's dev account). The node listens on 127.0.0.1 only and keeps
 geth's default host check (no `--http.vhosts '*'`): its dev account is unlocked, and a web page must not reach it.
@@ -124,7 +125,9 @@ Open `http://127.0.0.1:8097/packages/sdk/test/`. The checks deploy an LMS accoun
 refused before any key is used (it is over EIP-8141's public mempool limit), or by the node when forced; an LMS EIP-7851
 migration passes the wallet and opcode-helper checks, then stops before signing; and with leanSPHINCS everything lands:
 a funding key deploys an account with a leanSPHINCS key (`deployLeanAccount`), which sends through the public mempool, a
-fresh EOA migrates (ECDSA off for good) and sends with leanSPHINCS, and the node refuses its old ECDSA key.
+fresh EOA migrates (ECDSA off for good) and sends with leanSPHINCS, and the node refuses its old ECDSA key. Then both
+accounts rotate to key 1 of the same words (one transaction, both keys sign, through the public mempool): the node
+refuses a send signed by the old key, the new key sends, and a journal that never saw the rotation finds the new key.
 
 The site's hegota-devnet-0 page runs against the same node with its own local server, which serves the site, relays to
 the node, lists the node's contracts as a `frame-proof` network and adds a dev faucet:
@@ -138,6 +141,8 @@ delegate wallet. With a seed in this browser: create the funding key and get 1 d
 in a few seconds, the account reads scheme leanSPHINCS and is funded); review and send (frames PROOF, VERIFY, VERIFY,
 SENDER; validation 71,300 gas; all frames ok); in section 4, create the throwaway address, fund it, migrate it (its state
 becomes "delegates to ... ECDSA off") and try its old key (the node refuses it); then send from the migrated address.
+In section 2, "Rotate to a new key" moves account 0 to key 1 of the words: the account shows "key 1 of your 24 words",
+and a send from it is included.
 When the site's relay does not answer, the page says so and its buttons stay off. After the dev node
 restarts (its chain starts empty), the page marks the contracts and the account "no code" and offers to forget the
 account's record; a migration is refused until a send is included on the new chain, since the old receipts are gone.

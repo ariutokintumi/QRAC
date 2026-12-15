@@ -228,6 +228,33 @@ class ProofAccountTest(unittest.TestCase):
         self.claim(self.verifier, claim_key(new_pk, 0), h2)
         self.assertTrue(self.validates(0))
 
+    def test_leansphincs_key_rotation(self):
+        """leanSPHINCS to another leanSPHINCS key (the SDK's leanRotationTx): the current key approves the transaction,
+        the new key must claim that same transaction (proof of possession), and afterwards only the new key approves."""
+        a, b = keccak(b"lean key A"), keccak(b"lean key B")
+        to = lambda k: calldata("selfCall(bytes)", ["bytes"], [calldata("switchToLeanSphincs(bytes32)", ["bytes32"], [k])])  # noqa: E731
+        h0 = keccak(b"to A")
+        self.tx(2, h0)
+        self.claim(LEANSPHINCS, a, h0)
+        self.assertEqual(self.chain.transact(self.acct, to(a)).status, 1)
+        h1 = keccak(b"A to B")
+        self.tx(3, h1)
+        self.claim(LEANSPHINCS, a, h1)
+        self.assertTrue(self.validates(0))
+        self.assertEqual(self.chain.transact(self.acct, to(b)).status, 0)  # only the current key signed it
+        self.claim(LEANSPHINCS, b, keccak(b"another tx"))  # a claim over another transaction is not possession
+        self.assertEqual(self.chain.transact(self.acct, to(b)).status, 0)
+        self.assertEqual(self.chain.transact(self.acct, to(b"\x00" * 32)).status, 0)
+        self.claim(LEANSPHINCS, b, h1)
+        self.assertEqual(self.chain.transact(self.acct, to(b)).status, 1)
+        self.assertEqual(decode_output(["bytes32"], self.chain.call(self.acct, calldata("leanPublicKey()", [], [])))[0], b)
+        h2 = keccak(b"after")
+        self.tx(4, h2)
+        self.claim(LEANSPHINCS, a, h2)
+        self.assertFalse(self.validates(0))  # the old key no longer approves
+        self.claim(LEANSPHINCS, b, h2)
+        self.assertTrue(self.validates(0))
+
     def test_rotation_refuses_same_key_and_other_parameter_sets(self):
         self.assertEqual(self.rotate(self.pk, 1, b"same"), 0)  # refused even with a claim by the key
         h15 = bytes.fromhex("0000000700000003") + bytes(range(16)) + bytes([9]) * 32

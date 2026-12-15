@@ -78,6 +78,7 @@ export const ACCOUNT = new Interface([
   'function frameOps() view returns (address)',
   'function implementation() view returns (address)',
   'function initialize(bytes newLmsPublicKey)',
+  'function switchToLeanSphincs(bytes32 newLeanPublicKey)',
 ]);
 
 // ---- codec additions (byte-identical with tools/qrac/frametx_proof.py; test/hegota-migration-vectors.json) ------------
@@ -658,14 +659,26 @@ export async function migrateEoa({ rpc, chainId, eoa, signDigest, wallet, mnemon
 // MAX_VERIFY_GAS where an LMS claim does not (tools/qrac/frametx_proof.py lean_send_tx, lean_migration_tx):
 //   send       PROOF leanSPHINCS (keccak256(pk), pk || signature)  [expiry]  VERIFY validate(0)  SENDER...
 //   migration  PROOF secp256k1  PROOF leanSPHINCS  VERIFY default  SENDER set-delegate (atomic)  SENDER initialize(32 bytes)
+//   rotation   PROOF leanSPHINCS (current key)  PROOF leanSPHINCS (next key)  [expiry]  VERIFY validate(0)
+//              SENDER switchToLeanSphincs(keccak256(next pk)) to the account itself
 // leanSPHINCS is stateless: no one-time key to reserve, and signing the same message again reveals nothing; a key of
 // the standard profile may sign 340,000 distinct messages, which the journal counts when there is one (journal.lean).
+//
+// Key epochs: key e of (chain, account number) is leanKeyFromMnemonic(words, chainId, accountIndex, e). Accounts start
+// with key 0; a rotation installs the next one, signed by both keys in one transaction (the new key proves possession,
+// as switchToLeanSphincs requires). The chain stores only keccak256 of the key, not its epoch: the journal records it,
+// and without a record the first LEAN_EPOCH_SEARCH epochs are tried, one key build each. A rotation replaces a key
+// that nears its signature limit, or one whose key object may have leaked; the new key comes from the same 24 words,
+// so it does not help if the words leaked (move the funds to an account of new words instead).
 
 export const LEANSPHINCS_PROOF_GAS = 21_300n; // the verifier (21,200) plus a warm access, as the spec's secp256k1 example
 export const LEAN_VERIFY_GAS = 40_000n;
 export const LEAN_INITIALIZE_GAS = 120_000n;
 export const LEAN_INITIALIZE_STATE_GAS = 3n * NEW_SLOT_STATE_GAS;
 export const LEAN_SIGNATURE_LIMIT = LS.PROFILES.standard.limit;
+export const LEAN_ROTATE_GAS = 60_000n; // switchToLeanSphincs: one claim test and one slot that is already set
+export const LEAN_EPOCH_SEARCH = 8; // key epochs a device without a record tries; rotate() stops at the last one
+export const LEAN_ROTATION_RESERVE = 16; // the last signatures of a key, kept for rotations away from it
 
 /** The leanSPHINCS key of (chain, account number, epoch) from the 24 words: standard profile, about 1.6 s to build. */
 export async function leanKeyFromMnemonic(mnemonic, chainId, accountIndex = 0, epoch = 0) {
@@ -699,6 +712,29 @@ export function leanMigrationTx({ chainId, eoa, nonce, wallet, publicKey, maxFee
     maxPriorityFeePerGas: BigInt(maxPriorityFeePerGas), blobVersionedHashes: [] };
 }
 
+/**
+ * The unsigned rotation of a leanSPHINCS account from `publicKey` to `newPublicKey`: frame 0 carries the current key's
+ * claim (validate() approves on it), frame 1 the new key's (switchToLeanSphincs checks it: proof of possession), and the
+ * last frame installs the new key. Both claims are over the same signature hash.
+ */
+export function leanRotationTx({ chainId, account, nonce, publicKey, newPublicKey, maxFee = 0n, maxPriorityFeePerGas = 0n, deadline = null,
+  verifyGas = LEAN_VERIFY_GAS, rotateGas = LEAN_ROTATE_GAS }) {
+  const pk = getBytes(publicKey);
+  const npk = getBytes(newPublicKey);
+  const claim = LS.claimKey(npk);
+  if (hexlify(claim) === hexlify(LS.claimKey(pk))) throw new Error('the new leanSPHINCS key is the current one');
+  account = getAddress(account);
+  const frames = [
+    P.proofFrame(P.LEANSPHINCS_VERIFIER, LS.claimKey(pk), new Uint8Array([...pk, ...new Uint8Array(LS.SIG)]), LEANSPHINCS_PROOF_GAS),
+    P.proofFrame(P.LEANSPHINCS_VERIFIER, claim, new Uint8Array([...npk, ...new Uint8Array(LS.SIG)]), LEANSPHINCS_PROOF_GAS),
+  ];
+  if (deadline != null) frames.push(P.expiryFrame(deadline));
+  frames.push(P.frame(P.MODE.VERIFY, P.SCOPE.EXECUTION_AND_PAYMENT, null, verifyGas, 0n, 0n, P.validateData(0)));
+  frames.push(P.frame(P.MODE.SENDER, 0, account, rotateGas, 0n, 0n, ACCOUNT.encodeFunctionData('switchToLeanSphincs', [hexlify(claim)])));
+  return { chainId: BigInt(chainId), sender: account, nonce: BigInt(nonce), frames, maxFee: BigInt(maxFee),
+    maxPriorityFeePerGas: BigInt(maxPriorityFeePerGas), blobVersionedHashes: [] };
+}
+
 /** Sign the signature hash with a leanSPHINCS key (leansphincs.js keygen) into its proof frame `index`. */
 export function signLeanClaim(tx, key, index = 0) {
   const f = tx.frames[index];
@@ -713,19 +749,21 @@ export function signLeanClaim(tx, key, index = 0) {
 
 /**
  * A leanSPHINCS key must be of the standard profile (its limit is what the journal counts), and when the 24 words are
- * at hand it must be the one they give for (chain, account number): a key from elsewhere could otherwise be installed
- * in an account the words can never sign for again.
+ * at hand it must be the one they give for (chain, account number, key epoch): a key from elsewhere could otherwise be
+ * installed in an account the words can never sign for again.
  */
-async function checkLeanKey(key, { mnemonic, chainId, accountIndex }) {
-  if (key.b !== LS.PROFILES.standard.b) throw new Error(`a leanSPHINCS key of the standard profile (b = ${LS.PROFILES.standard.b}) is required`);
+async function checkLeanKey(key, { mnemonic, chainId, accountIndex, epoch = 0 }) {
+  if (key?.b !== LS.PROFILES.standard.b) throw new Error(`a leanSPHINCS key of the standard profile (b = ${LS.PROFILES.standard.b}) is required`);
   if (mnemonic) {
-    const seed = await LS.deriveSeed(await mnemonicToSeed(mnemonic), chainId, accountIndex, 0);
-    if (seed.length !== key.S.length || seed.some((v, i) => v !== key.S[i])) {
-      throw new Error(`this leanSPHINCS key is not the one the 24 words give for chain ${chainId}, account ${accountIndex}`);
+    const seed = await LS.deriveSeed(await mnemonicToSeed(mnemonic), chainId, accountIndex, epoch);
+    if (!sameBytes(seed, key.S)) {
+      throw new Error(`this leanSPHINCS key is not the one the 24 words give for chain ${chainId}, account ${accountIndex}${epoch ? `, key ${epoch}` : ''}`);
     }
   }
   return key;
 }
+
+const sameBytes = (a, b) => !!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]);
 
 // The journal's `lean` section (counts and signed bytes of leanSPHINCS accounts) is per device: importing a journal file
 // does not carry it. leanSPHINCS needs no shared state to be safe; only the signature count and live re-sends are local.
@@ -739,9 +777,15 @@ function leanJournal(journal, id) {
  * An account whose scheme is leanSPHINCS on a frame-proof chain: a QRACProofAccount deployed with a 32-byte key, or
  * an EOA migrated with migrateEoaLean. Stateless: several devices may sign with the same key. `journal` (optional)
  * keeps the signed bytes for re-sends and counts the key's signatures against its limit.
+ *
+ * Keys (see "Key epochs" above): with the 24 words, the account may hold any of this account number's key epochs, and
+ * the one it holds on chain is used; `keyFor(epoch)` may build them elsewhere (a worker), and `leanKey` is one already
+ * built (its epoch is found from the words). A rotation made on another device is followed: leanSPHINCS keeps no
+ * one-time state that two devices could spend twice. With `leanKey` and no words, that key is the only one: it must
+ * be the account's, and rotate() is not available.
  */
-export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0, journal = null, leanKey = null, log = () => {},
-  pollMs = 3000 }) {
+export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0, journal = null, leanKey = null, keyFor = null,
+  maxEpochs = LEAN_EPOCH_SEARCH, log = () => {}, pollMs = 3000 }) {
   if (!rpc || !address || chainId == null || (!mnemonic && !leanKey)) throw new Error('rpc, chainId, address and mnemonic (or leanKey) are required');
   const C = client(rpc, chainId);
   address = getAddress(address);
@@ -749,28 +793,111 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
   const J = leanJournal(journal, id);
   const plans = new WeakSet();
   const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
-  let key = null;
-  const getKey = async () => (key ??= await checkLeanKey(leanKey ?? await leanKeyFromMnemonic(mnemonic, chainId, accountIndex, 0),
-    { mnemonic, chainId, accountIndex }));
+  const keys = new Map(); // key epoch -> Promise of the checked key
+  let given = null; // { epoch, key } of `leanKey` (epoch null without the words)
+  let current = null; // { epoch, key } the account held when last read
+  const pkHex = (k) => hexlify(k.publicKey);
+  const claimOf = (k) => hexlify(LS.claimKey(k.publicKey));
 
-  /** The account must be leanSPHINCS with this key, on chain, now. */
-  async function checkOnChain(k) {
+  /** Key epoch `e` of this account number, built once (keyFor, or here) and checked against the words. */
+  function keyAt(e) {
+    if (!mnemonic) throw new Error('other key epochs need the 24 words');
+    if (!keys.has(e)) {
+      const p = (async () => checkLeanKey(keyFor ? await keyFor(e) : await leanKeyFromMnemonic(mnemonic, chainId, accountIndex, e),
+        { mnemonic, chainId, accountIndex, epoch: e }))();
+      keys.set(e, p);
+      p.catch(() => keys.delete(e));
+    }
+    return keys.get(e);
+  }
+
+  /** The epoch of `leanKey` (a seed comparison per epoch, no key build); without the words it is taken as it is. */
+  async function givenKey() {
+    if (!leanKey) return null;
+    if (given) return given;
+    await checkLeanKey(leanKey, {}); // the profile
+    if (!mnemonic) return (given = { epoch: null, key: leanKey });
+    const bip = await mnemonicToSeed(mnemonic);
+    for (let e = 0; e < maxEpochs; e++) {
+      if (sameBytes(await LS.deriveSeed(bip, chainId, accountIndex, e), leanKey.S)) {
+        keys.set(e, Promise.resolve(leanKey));
+        return (given = { epoch: e, key: leanKey });
+      }
+    }
+    throw new Error(`this leanSPHINCS key is not one the 24 words give for chain ${chainId}, account ${accountIndex}`);
+  }
+
+  /** The journal record follows the key the account holds (a rotation here or on another device); never another address. */
+  async function follow({ epoch, key: k }) {
+    let moved = null;
+    await J.note((lean) => {
+      const cur = lean[id];
+      if (!cur) return; // open() creates it
+      if (cur.address && getAddress(cur.address) !== address) throw new Error(`account ${id} of this seed is ${cur.address}`);
+      if (lower(cur.publicKey) === lower(pkHex(k))) {
+        if (epoch != null && cur.epoch !== epoch) cur.epoch = epoch;
+        return;
+      }
+      if (epoch == null) return; // a key given without the words: open() refuses a record of another key, as before
+      const before = (cur.retired || []).find((x) => lower(x.publicKey) === lower(pkHex(k))); // a key this journal held already
+      cur.retired = (cur.retired || []).filter((x) => x !== before);
+      cur.retired.push({ epoch: cur.epoch ?? 0, publicKey: cur.publicKey, signed: cur.signed });
+      if (cur.retired.length > 20) cur.retired.shift();
+      moved = cur.epoch ?? 0;
+      cur.publicKey = pkHex(k);
+      cur.epoch = epoch;
+      // this device's signatures by the new key so far: the rotations that installed it, or its count from before
+      const rotations = [...(cur.pending || []), ...(cur.history || [])].filter((x) => lower(x.rotation?.publicKey) === lower(cur.publicKey)).length;
+      cur.signed = Math.max(rotations, before?.signed ?? 0);
+    });
+    if (moved != null) log(`account ${id} now holds leanSPHINCS key ${epoch} of this seed (it held key ${moved})`);
+  }
+
+  /** The key the account holds on chain now, and its epoch: the journal's first, then the first `maxEpochs`. */
+  async function resolve() {
     const [scheme, stored] = await Promise.all([C.call(address, 'scheme'), C.call(address, 'leanPublicKey')]);
     if (Number(scheme) !== SCHEME.LEANSPHINCS) throw new Error(`the account's scheme is ${Number(scheme)}, not leanSPHINCS (2)`);
-    if (lower(stored) !== lower(hexlify(LS.claimKey(k.publicKey)))) throw new Error('the account\'s leanSPHINCS key is not this seed\'s');
+    const holds = (k) => lower(stored) === lower(claimOf(k));
+    if (current && holds(current.key)) return current;
+    current = null;
+    const rec = await J.read();
+    // a record of another address stops here, before any key is built (follow() would refuse it anyway)
+    if (rec?.address && getAddress(rec.address) !== address) throw new Error(`account ${id} of this seed is ${rec.address}`);
+    let found = null;
+    const g = await givenKey();
+    if (g && holds(g.key)) found = g;
+    else if (!mnemonic) throw new Error('the account\'s leanSPHINCS key is not this key');
+    else {
+      const order = rec ? [rec.epoch ?? 0, ...[...(rec.pending || []), ...(rec.history || [])].map((x) => x.rotation?.epoch).filter((e) => e != null)] : [];
+      for (let e = 0; e < maxEpochs; e++) order.push(e);
+      const tried = new Set();
+      for (const e of order) {
+        if (tried.has(e) || !Number.isSafeInteger(e) || e < 0) continue;
+        tried.add(e);
+        const k = await keyAt(e);
+        if (holds(k)) {
+          found = { epoch: e, key: k };
+          break;
+        }
+      }
+      if (!found) throw new Error(`the account's leanSPHINCS key is none of this seed's first ${maxEpochs} keys for account ${accountIndex}`);
+    }
+    await follow(found);
+    current = found; // only once the journal agrees
+    return current;
   }
 
   async function open() {
     await C.checkChain();
-    const k = await getKey();
-    await checkOnChain(k);
+    const { epoch, key: k } = await resolve();
     await J.note((lean) => {
       const cur = lean[id];
       if (cur && cur.address && getAddress(cur.address) !== address) throw new Error(`account ${id} of this seed is ${cur.address}`);
-      if (cur && cur.publicKey && lower(cur.publicKey) !== lower(hexlify(k.publicKey))) throw new Error(`the journal holds another leanSPHINCS key for account ${id}`);
-      lean[id] = { ...(cur || { signed: 0, pending: [] }), id, chainId: String(chainId), accountIndex, address, publicKey: hexlify(k.publicKey) };
+      if (cur && cur.publicKey && lower(cur.publicKey) !== lower(pkHex(k))) throw new Error(`the journal holds another leanSPHINCS key for account ${id}`);
+      lean[id] = { ...(cur || { signed: 0, pending: [] }), id, chainId: String(chainId), accountIndex, address, publicKey: pkHex(k),
+        ...(epoch != null ? { epoch } : {}) };
     });
-    return { address, publicKey: hexlify(k.publicKey), scheme: SCHEME.LEANSPHINCS };
+    return { address, publicKey: pkHex(k), scheme: SCHEME.LEANSPHINCS, epoch };
   }
 
   /** Pending bytes with a receipt, or whose nonce moved on, leave the pending list; those without a receipt yet stay in
@@ -804,37 +931,29 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     }
   }
 
+  /** `keyKnown`: the account holds the key this journal records (false: another key, for example after a rotation on
+   *  another device, which the next resolve finds). `signaturesLeft`: sends this key may still sign here (the last
+   *  LEAN_ROTATION_RESERVE are kept for rotations). `earlierKeys`: keys of this account this journal held before. */
   async function state() {
     await C.checkChain();
     await settle();
-    const [nonce, balance, scheme] = await Promise.all([C.nonce(address), C.balance(address), C.call(address, 'scheme')]);
+    const [nonce, balance, scheme, stored] = await Promise.all([C.nonce(address), C.balance(address), C.call(address, 'scheme'),
+      C.call(address, 'leanPublicKey')]);
     const rec = await J.read();
-    return { address, nonce, balance, scheme: Number(scheme), signed: rec?.signed ?? null, signaturesLeft: rec ? LEAN_SIGNATURE_LIMIT - rec.signed : null,
-      pending: rec?.pending?.length ?? 0 };
+    const keyKnown = rec?.publicKey ? lower(stored) === lower(hexlify(LS.claimKey(getBytes(rec.publicKey)))) : null;
+    return { address, nonce, balance, scheme: Number(scheme), epoch: rec?.epoch ?? (rec ? 0 : null), keyKnown,
+      signed: rec?.signed ?? null, signaturesLeft: rec ? Math.max(0, LEAN_SIGNATURE_LIMIT - LEAN_ROTATION_RESERVE - rec.signed) : null,
+      pending: rec?.pending?.length ?? 0, earlierKeys: rec ? (rec.retired || []).length : null };
   }
 
-  /** Plan a send: the same bytes again if a signed version of this nonce is still live, unless `replace` (10% more fees). */
-  async function prepare({ to, value = 0n, data = '0x', replace = false, expiry = true } = {}) {
-    await C.checkChain();
-    await settle();
-    const k = await getKey();
-    await checkOnChain(k);
-    const [nonce, h, balance] = await Promise.all([C.nonce(address), C.head(), C.balance(address)]);
-    const live = ((await J.read())?.pending || []).filter((p) => !p.migration && BigInt(p.nonce) === nonce && p.raw
+  /** Signed bytes of this nonce that can still be included (a migration's are not this account's sends). */
+  async function liveAt(nonce, h) {
+    return ((await J.read())?.pending || []).filter((p) => !p.migration && BigInt(p.nonce) === nonce && p.raw
       && (p.deadline == null || BigInt(p.deadline) > h.timestamp));
-    if (live.length && !replace) {
-      const last = live[live.length - 1];
-      // the signed bytes go out as they are: only when this call asks for the same transfer (entries from before this
-      // check carry no `to`)
-      if (to != null && last.to != null && (getAddress(String(to)) !== getAddress(last.to) || BigInt(value) !== BigInt(last.value)
-        || lower(data || '0x') !== lower(last.data || '0x'))) {
-        throw new Error(`nonce ${nonce} already has a signed transaction (${last.summary}), which is re-sent as it is: ask for the `
-          + 'same transfer, or replace it (replace: true)');
-      }
-      const plan = Object.freeze({ resend: last.txHash, summary: last.summary, at: Date.now() });
-      plans.add(plan);
-      return plan;
-    }
+  }
+
+  /** The fees of a new signature at this nonce: 10% over every live version, so it can replace them. */
+  function fees(live, h) {
     let priority = PRIORITY_FEE;
     let floor = 0n;
     for (const p of live) {
@@ -843,7 +962,37 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       const f = BigInt(p.maxFee) * 11n / 10n + 1n;
       if (f > floor) floor = f;
     }
-    const fee = 2n * h.baseFee + priority;
+    return { priority, floor, fee: 2n * h.baseFee + priority };
+  }
+
+  function resendPlan(last) {
+    const plan = Object.freeze({ resend: last.txHash, summary: last.summary, at: Date.now() });
+    plans.add(plan);
+    return plan;
+  }
+
+  /** Plan a send: the same bytes again if a signed version of this nonce is still live, unless `replace` (10% more fees). */
+  async function prepare({ to, value = 0n, data = '0x', replace = false, expiry = true } = {}) {
+    await C.checkChain();
+    await settle();
+    const { key: k } = await resolve();
+    const [nonce, h, balance] = await Promise.all([C.nonce(address), C.head(), C.balance(address)]);
+    const live = await liveAt(nonce, h);
+    if (live.length && !replace) {
+      const last = live[live.length - 1];
+      if (last.rotation) {
+        throw new Error(`nonce ${nonce} already has a signed key rotation, which is re-sent as it is: rotate again, or replace it (replace: true)`);
+      }
+      // the signed bytes go out as they are: only when this call asks for the same transfer (entries from before this
+      // check carry no `to`)
+      if (to != null && last.to != null && (getAddress(String(to)) !== getAddress(last.to) || BigInt(value) !== BigInt(last.value)
+        || lower(data || '0x') !== lower(last.data || '0x'))) {
+        throw new Error(`nonce ${nonce} already has a signed transaction (${last.summary}), which is re-sent as it is: ask for the `
+          + 'same transfer, or replace it (replace: true)');
+      }
+      return resendPlan(last);
+    }
+    const { priority, floor, fee } = fees(live, h);
     const deadline = expiry && (await C.code(P.EXPIRY_VERIFIER)) !== '0x' ? h.timestamp + EXPIRY_SECONDS : null;
     const target = getAddress(String(to));
     value = BigInt(value);
@@ -862,14 +1011,46 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     const tx = { ...tx0, maxFee: mf > floor ? mf : floor };
     if (balance < tx.maxFee + value) throw new Error(`the account holds ${formatEther(balance)} ETH; this needs ${formatEther(tx.maxFee + value)} (fee budget and value)`);
     if (!P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
-    const plan = Object.freeze({ nonce, deadline, tx, summary: `send ${formatEther(value)} ETH to ${target}`, to: target,
+    const plan = Object.freeze({ nonce, deadline, tx, publicKey: pkHex(k), summary: `send ${formatEther(value)} ETH to ${target}`, to: target,
       value: value.toString(), data, at: Date.now() });
     plans.add(plan);
     return plan;
   }
 
+  /**
+   * Plan a rotation to the next key epoch of these words: one transaction signed by the current key and the next one.
+   * A signed rotation still live is re-sent as it is; another transaction live at this nonce must be replaced first.
+   */
+  async function prepareRotation({ replace = false, expiry = true } = {}) {
+    if (!mnemonic) throw new Error('a rotation needs the 24 words: the new key must be one they can build again');
+    await C.checkChain();
+    await settle();
+    const cur = await resolve();
+    const next = cur.epoch + 1;
+    if (next >= maxEpochs) throw new Error(`key ${next} is past the ${maxEpochs} keys another device would look for: pass a larger maxEpochs everywhere first`);
+    const nk = await keyAt(next);
+    const [nonce, h, balance] = await Promise.all([C.nonce(address), C.head(), C.balance(address)]);
+    const live = await liveAt(nonce, h);
+    if (live.length && !replace) {
+      const last = live[live.length - 1];
+      if (last.rotation && last.rotation.epoch === next && lower(last.rotation.publicKey) === lower(pkHex(nk))) return resendPlan(last);
+      throw new Error(`nonce ${nonce} already has a signed transaction (${last.summary}), which is re-sent as it is: wait for it, or replace it (replace: true)`);
+    }
+    const { priority, floor, fee } = fees(live, h);
+    const deadline = expiry && (await C.code(P.EXPIRY_VERIFIER)) !== '0x' ? h.timestamp + EXPIRY_SECONDS : null;
+    const tx0 = leanRotationTx({ chainId, account: address, nonce, publicKey: cur.key.publicKey, newPublicKey: nk.publicKey, maxPriorityFeePerGas: priority, deadline });
+    const mf = P.maxGas(tx0) * fee;
+    const tx = { ...tx0, maxFee: mf > floor ? mf : floor };
+    if (balance < tx.maxFee) throw new Error(`the account holds ${formatEther(balance)} ETH; a rotation needs ${formatEther(tx.maxFee)} (fee budget)`);
+    if (!P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
+    const plan = Object.freeze({ nonce, deadline, tx, publicKey: pkHex(cur.key), rotation: { from: cur.epoch, epoch: next, publicKey: pkHex(nk) },
+      summary: `rotate account ${accountIndex} to leanSPHINCS key ${next}`, at: Date.now() });
+    plans.add(plan);
+    return plan;
+  }
+
   async function signAndSend(plan) {
-    if (!plans.has(plan)) throw new Error('sign only a plan made by prepare() of this account');
+    if (!plans.has(plan)) throw new Error('sign only a plan made by prepare() or prepareRotation() of this account');
     if (Date.now() - plan.at > 60_000) throw new Error('this plan is more than a minute old: prepare again');
     const note = (hash) => (patch) => J.note((lean) => {
       const x = lean[id]?.pending.find((y) => y.txHash === hash);
@@ -879,31 +1060,66 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       const p = ((await J.read())?.pending || []).find((x) => x.txHash === plan.resend);
       if (!p?.raw) throw new Error('those bytes can no longer be included: prepare again');
       log(`re-sending the transaction already signed for nonce ${p.nonce} (no new signature)`);
-      return deliver({ R: C.R, note: note(p.txHash), raw: p.raw, hash: p.txHash, log, pollMs, sleep });
+      const r = await deliver({ R: C.R, note: note(p.txHash), raw: p.raw, hash: p.txHash, log, pollMs, sleep });
+      return p.rotation ? { ...r, ...(await rotated(r, p.rotation.epoch)) } : r;
     }
     if ((await C.nonce(address)) !== plan.nonce) throw new Error('the account nonce moved: prepare again');
-    const k = await getKey();
+    const cur = await resolve();
+    if (lower(pkHex(cur.key)) !== lower(plan.publicKey)) throw new Error('the account\'s key changed since this plan: prepare again');
     const rec = await J.read();
-    if (rec && rec.signed >= LEAN_SIGNATURE_LIMIT) throw new Error(`this key has signed ${rec.signed} messages, its profile's limit: move to a new key`);
-    const signed = signLeanClaim(plan.tx, k, 0);
+    // a key's last LEAN_ROTATION_RESERVE signatures are kept for rotations away from it
+    if (rec && plan.rotation && rec.signed >= LEAN_SIGNATURE_LIMIT) throw new Error(`this key has signed ${rec.signed} messages, its profile's limit`);
+    if (rec && !plan.rotation && rec.signed >= LEAN_SIGNATURE_LIMIT - LEAN_ROTATION_RESERVE) {
+      throw new Error(`this key has signed ${rec.signed} messages: the last ${LEAN_ROTATION_RESERVE} of its ${LEAN_SIGNATURE_LIMIT} are kept for rotations: rotate to the next key`);
+    }
+    let signed = signLeanClaim(plan.tx, cur.key, 0);
+    if (plan.rotation) signed = signLeanClaim(signed, await keyAt(plan.rotation.epoch), 1);
     const raw = P.raw(signed);
     const hash = P.txHash(signed);
     await J.note((lean) => { // the bytes are kept before they leave, for re-sends
-      const cur = lean[id] ??= { id, chainId: String(chainId), accountIndex, address, publicKey: hexlify(k.publicKey), signed: 0, pending: [] };
-      cur.signed += 1;
-      cur.pending.push({ nonce: plan.nonce.toString(), raw, txHash: hash, status: 'signed', deadline: plan.deadline == null ? null : plan.deadline.toString(),
+      const x = lean[id] ??= { id, chainId: String(chainId), accountIndex, address, publicKey: pkHex(cur.key), signed: 0, pending: [],
+        ...(cur.epoch != null ? { epoch: cur.epoch } : {}) };
+      x.signed += 1;
+      x.pending.push({ nonce: plan.nonce.toString(), raw, txHash: hash, status: 'signed', deadline: plan.deadline == null ? null : plan.deadline.toString(),
         maxFee: plan.tx.maxFee.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), summary: plan.summary,
-        to: plan.to, value: plan.value, data: plan.data, createdAt: new Date().toISOString() });
+        ...(plan.rotation ? { rotation: plan.rotation } : { to: plan.to, value: plan.value, data: plan.data }), createdAt: new Date().toISOString() });
     });
-    log(`nonce ${plan.nonce}, leanSPHINCS: ${hash}`);
-    return deliver({ R: C.R, note: note(hash), raw, hash, log, pollMs, sleep });
+    log(`nonce ${plan.nonce}, leanSPHINCS${plan.rotation ? `, rotation to key ${plan.rotation.epoch}` : ''}: ${hash}`);
+    const r = await deliver({ R: C.R, note: note(hash), raw, hash, log, pollMs, sleep });
+    return plan.rotation ? { ...r, ...(await rotated(r, plan.rotation.epoch)) } : r;
+  }
+
+  /** After a rotation's receipt: the key the account holds now (`epoch`; the new one, `expected`, unless a frame failed
+   *  or the node is behind). A node behind the
+   *  one that gave the receipt may still show the old key: read a few times. A read that fails leaves epoch null: the
+   *  rotation is still included, and the next resolve() finds the key. */
+  async function rotated(r, expected) {
+    for (let i = 0; ; i++) {
+      current = null;
+      try {
+        const now = await resolve();
+        if (r.ok !== true || now.epoch === expected || i >= 4) return { epoch: now.epoch, publicKey: pkHex(now.key), expected };
+      } catch {
+        if (i >= 4) return { epoch: null, publicKey: null, expected };
+      }
+      await sleep(pollMs);
+    }
   }
 
   async function send(opts) {
     return signAndSend(await prepare(opts));
   }
 
-  return { id, address, getKey, open, state, settle, prepare, signAndSend, send };
+  async function rotate(opts) {
+    return signAndSend(await prepareRotation(opts));
+  }
+
+  /** The key the account holds now (built if needed). */
+  async function getKey() {
+    return (await resolve()).key;
+  }
+
+  return { id, address, getKey, open, state, settle, prepare, prepareRotation, signAndSend, send, rotate };
 }
 
 /** Sign a plain EIP-1559 transaction at the sender's latest nonce: a retry after a lost answer signs the same bytes

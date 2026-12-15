@@ -256,11 +256,11 @@ function renderSeed() {
 
 // ---- keys ------------------------------------------------------------------------------------------------------------
 
-/** The leanSPHINCS key of account number `i` on this chain, built in a worker (the SDK checks it again before use). */
-function key(i) {
+/** Key `e` of account number `i` on this chain (0 until a rotation), built in a worker (the SDK checks it again). */
+function key(i, e = 0) {
   requireSeed();
   requireNet();
-  const id = `${S.chainId}.${i}`;
+  const id = `${S.chainId}.${i}.${e}`;
   if (S.keys.has(id)) return S.keys.get(id);
   const bar = $('hProgress');
   const p = new Promise((resolve, reject) => {
@@ -282,7 +282,7 @@ function key(i) {
       bar.classList.add('hidden');
       reject(new Error(e.message || 'the key worker failed'));
     };
-    w.postMessage({ mnemonic: S.mnemonic, chainId: S.chainId, accountIndex: i });
+    w.postMessage({ mnemonic: S.mnemonic, chainId: S.chainId, accountIndex: i, epoch: e });
   });
   S.keys.set(id, p);
   p.catch(() => S.keys.delete(id));
@@ -307,10 +307,11 @@ function unmigrated(a) {
   return !a.migrated && legacy(a.accountIndex)?.address === getAddress(a.address);
 }
 
-/** The SDK account; `signing` builds the key first (reads and settle() need only the words). */
-async function account(address, i, signing = true) {
+/** The SDK account. Keys are built in the worker when the SDK needs one: the key the account holds on chain (key 0
+ *  until a rotation; the journal says which, or the SDK looks), and the next one for a rotation. */
+async function account(address, i, maxEpochs = HG.LEAN_EPOCH_SEARCH) {
   return HG.leanAccount({ rpc: S.rpc, chainId: S.chainId, address, mnemonic: S.mnemonic, accountIndex: i, journal: S.journal,
-    leanKey: signing ? await key(i) : null, log, pollMs: 2000 });
+    keyFor: (e) => key(i, e), maxEpochs, log, pollMs: 2000 });
 }
 
 // ---- funding key -------------------------------------------------------------------------------------------------------
@@ -474,6 +475,13 @@ async function start(onStep = () => {}) {
 
 async function buildKey() {
   const i = accountNumber('hIndex');
+  const rec = await recordOf(i);
+  if (rec && !unmigrated(rec) && (await S.rpc('eth_getCode', [rec.address, 'latest'])) !== '0x') { // the key it holds now
+    const A = await account(rec.address, i);
+    const k = await A.getKey();
+    log(`leanSPHINCS key ${(await recordOf(i))?.epoch ?? 0} of account ${i} ready: ${hex(k.publicKey)}`);
+    return;
+  }
   const k = await key(i);
   log(`leanSPHINCS key of account ${i} ready: ${hex(k.publicKey)}`);
 }
@@ -492,11 +500,12 @@ async function deploy() {
   if (amount > 0n) await fundRecord(await recordOf(i), amount);
 }
 
-/** Check the account on chain and record it in this browser's journal; a node may be a block behind, so it insists. */
-async function recordAccount(address, i, tries = 8) {
+/** Check the account on chain and record it in this browser's journal; a node may be a block behind, so it insists.
+ *  `maxEpochs` 1 only looks for key 0 (a deployment made here, never rotated). */
+async function recordAccount(address, i, tries = 8, maxEpochs = 1) {
   for (let t = 1; ; t++) {
     try {
-      await (await account(address, i)).open();
+      await (await account(address, i, maxEpochs)).open();
       return;
     } catch (e) {
       if (t >= tries) throw e;
@@ -576,6 +585,7 @@ async function fundAccount() {
 
 async function renderAccount() {
   $('btnHForget').classList.add('hidden');
+  $('btnHRotate').classList.add('hidden');
   if (!S.net || !S.mnemonic) {
     kv('hAcct', []);
     return;
@@ -583,9 +593,10 @@ async function renderAccount() {
   let i;
   try { i = accountNumber('hIndex'); } catch { kv('hAcct', []); return; }
   const rec = await recordOf(i);
-  const k = S.keys.get(`${S.chainId}.${i}`);
+  const k = S.keys.get(`${S.chainId}.${i}.0`);
   const rows = [];
-  if (k) {
+  if (rec?.publicKey && !unmigrated(rec)) rows.push(['Public key', code(rec.publicKey)]);
+  else if (k) {
     const kk = await k.catch(() => null);
     if (kk) rows.push(['Public key', code(hex(kk.publicKey))]);
   }
@@ -602,11 +613,46 @@ async function renderAccount() {
     kv('hAcct', rows);
     return;
   }
-  const st = await (await account(rec.address, i, false)).state();
+  const st = await (await account(rec.address, i)).state();
+  const keyNote = st.keyKnown === false
+    ? ' <span class="pill warn">the account holds another key than the one this browser recorded (for example after a rotation on another device): the next send or rotation looks for it</span>'
+    : st.earlierKeys ? ` <span class="muted">(${esc(st.earlierKeys)} earlier key${st.earlierKeys === 1 ? '' : 's'} seen by this browser)</span>` : '';
   rows.push(['Address', explorer('address', rec.address) + (rec.migrated ? ' <span class="pill">migrated address</span>' : '')],
     ['Balance', eth(st.balance)], ['Nonce', esc(st.nonce)], ['Scheme', st.scheme === 2 ? 'leanSPHINCS (2)' : `<span class="pill bad">${esc(st.scheme)}</span>`],
-    ['Signatures', `${esc(st.signed ?? 0)} of ${esc(HG.LEAN_SIGNATURE_LIMIT.toLocaleString())} (this browser)`]);
+    ['Key', `key ${esc(st.epoch ?? 0)} of your 24 words${keyNote}`],
+    ['Signatures', `${esc(st.signed ?? 0)} of ${esc(HG.LEAN_SIGNATURE_LIMIT.toLocaleString())} by this key (this browser)`]);
   kv('hAcct', rows);
+  if (st.scheme === 2) $('btnHRotate').classList.remove('hidden');
+}
+
+/** Rotation: the account moves to the next key of the same 24 words, in one transaction signed by both keys. */
+async function rotateKey() {
+  requireNet();
+  requireSeed();
+  const i = accountNumber('hIndex');
+  const rec = await recordOf(i);
+  if (!rec || unmigrated(rec)) throw new Error(`account ${i} is not deployed (or not known in this browser) yet`);
+  const A = await account(rec.address, i);
+  let plan;
+  try {
+    plan = await A.prepareRotation();
+  } catch (e) {
+    if (!/already has a signed transaction/.test(explain(e))) throw e;
+    throw new Error('a transaction of this account is still waiting for a block: wait for it (up to 10 minutes) and rotate then');
+  }
+  if (plan.resend) {
+    if (!window.confirm(`A key rotation of account ${i} is already signed and waiting (${plan.summary}). Send those same bytes again?`)) return;
+  } else if (!window.confirm(`Rotate account ${i} to key ${plan.rotation.epoch} of your 24 words?\n\nOne transaction, signed by the current key and the `
+    + `new one, with a fee budget of ${formatEther(plan.tx.maxFee)} ETH (unused gas is refunded). After it, key ${plan.rotation.from} no `
+    + 'longer controls the account. Your seed file does not change: the new key comes from the same words.')) return;
+  if (Date.now() - plan.at > 50_000 && !plan.resend) plan = await A.prepareRotation(); // a long look at the dialog: fresh fees
+  const r = await A.signAndSend(plan);
+  if (r.ok === false) throw new Error(`the rotation was included, but a frame failed: the account keeps its key (tx ${r.hash})`);
+  if (r.ok !== true) return 'Included, but this node does not report each frame: the account\'s key is checked again on the next send.';
+  if (r.epoch == null || r.epoch !== r.expected) {
+    return `Included (tx ${r.hash}), but this node does not show the new key yet: refresh in a minute.`;
+  }
+  return `Done: account ${i} now uses key ${r.epoch} of your 24 words (tx ${r.hash}). The previous key no longer controls it.`;
 }
 
 // ---- 3 · send ----------------------------------------------------------------------------------------------------------
@@ -838,7 +884,7 @@ async function renderActivity() {
 }
 
 async function settleAll() {
-  for (const a of await records()) await (await account(a.address, a.accountIndex, false)).settle();
+  for (const a of await records()) await (await account(a.address, a.accountIndex)).settle();
   log('pending transactions checked');
 }
 
@@ -885,7 +931,7 @@ async function uaState() {
   st.account = { accountIndex: cur.accountIndex, address: cur.address, migrated: !!cur.migrated };
   if (!S.busy) { // pending transactions that were included (or can no longer be) since the last look
     try {
-      await (await account(cur.address, cur.accountIndex, false)).settle();
+      await (await account(cur.address, cur.accountIndex)).settle();
       cur = (await recordOf(cur.accountIndex)) || cur;
     } catch { /* the journal stays as it was: shown as it is */ }
   }
@@ -958,7 +1004,10 @@ async function sendNow(to, amount, onStep) {
   onStep('key');
   S.onKeyProgress = (p) => onStep('key-progress', p);
   let A;
-  try { A = await account(rec.address, rec.accountIndex); } finally { S.onKeyProgress = null; }
+  try {
+    A = await account(rec.address, rec.accountIndex);
+    await A.getKey(); // the key the account holds now (key 0 until a rotation), built here so its progress shows
+  } finally { S.onKeyProgress = null; }
   onStep('check');
   // a node refused the last signed transaction, so it never reached a pool: sign anew instead of re-sending those bytes
   // (leanSPHINCS keys keep no state, so a new signature costs nothing but the fee bump)
@@ -969,8 +1018,9 @@ async function sendNow(to, amount, onStep) {
     plan = await A.prepare({ to: target, value });
     if (plan.resend && await lastRefused()) plan = await A.prepare({ to: target, value, replace: true });
   } catch (e) {
-    if (!/already has a signed transaction/.test(explain(e))) throw e;
+    if (!/already has a signed (transaction|key rotation)/.test(explain(e))) throw e;
     if (!(await lastRefused())) {
+      if (/key rotation/.test(explain(e))) throw new Error('a key rotation of your account is still waiting for a block. It can take up to 10 minutes: send after that');
       throw new Error('your previous transaction is still waiting for a block. It can take up to 10 minutes; until then, '
         + 'sending the same transfer again re-sends it');
     }
@@ -1026,7 +1076,7 @@ async function refresh() {
 }
 
 function bind() {
-  for (const id of ['btnHStart', 'btnHSponsor', 'btnHFunder', 'btnHDevFund', 'btnHCopyFunder', 'btnHKey', 'btnHDeploy', 'btnHUse', 'btnHFund', 'btnHForget', 'btnHReview',
+  for (const id of ['btnHStart', 'btnHSponsor', 'btnHFunder', 'btnHDevFund', 'btnHCopyFunder', 'btnHKey', 'btnHDeploy', 'btnHUse', 'btnHFund', 'btnHForget', 'btnHRotate', 'btnHReview',
     'btnHSend', 'btnHMigEoa', 'btnHMigFund', 'btnHMigrate', 'btnHOldKey', 'btnHSettle']) $(id).dataset.needsNet = '1';
   const on = (id, label, fn, working) => $(id).addEventListener('click', (ev) => guard(label, fn, ev.currentTarget, working));
   on('btnHSeedDownload', 'seed file', downloadCurrentSeed);
@@ -1045,8 +1095,9 @@ function bind() {
   on('btnHRefresh', 'refresh', async () => {});
   on('btnHKey', 'key', buildKey, 'Building the key, a few seconds…');
   on('btnHDeploy', 'deploy', deploy, 'Deploying, up to a minute…');
-  on('btnHUse', 'use address', useExisting, 'Checking the address…');
+  on('btnHUse', 'use address', useExisting, 'Checking the address (a few seconds per key if it was rotated)…');
   on('btnHFund', 'fund', fundAccount, 'Sending devnet ETH, about 15 seconds…');
+  on('btnHRotate', 'rotate key', rotateKey, 'Building the new key and rotating, about 20 seconds…');
   on('btnHReview', 'review', review, 'Preparing…');
   on('btnHSend', 'send', send, 'Signing with leanSPHINCS and sending, about 15 seconds…');
   on('btnHMigEoa', 'throwaway address', createLegacy);

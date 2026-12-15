@@ -570,6 +570,31 @@ async function hegotaChecks() {
   lean &&= derived;
   report('hegota: leanSPHINCS seed derivation, migration and send identical to Python, both under MAX_VERIFY_GAS', lean,
     'validation prefix 37,400 and 71,300 gas');
+
+  // a key rotation: both keys claim the same signature hash, validate() approves on the current one, and the last frame
+  // installs the next one on the account itself; under the mempool limit even with the expiry frame
+  const s2 = by(lv.seed).slice();
+  s2[0] ^= 1;
+  const lk2 = LS.keygen(s2, LS.PROFILES.standard.b);
+  const rot0 = HG.leanRotationTx({ chainId: m.chainId, account: m.eoa, nonce: 9, publicKey: lk.publicKey, newPublicKey: lk2.publicKey,
+    maxPriorityFeePerGas: BigInt(m.maxPriorityFeePerGas), deadline: BigInt(lv.send.deadline) });
+  const rotTx = { ...rot0, maxFee: P.maxGas(rot0) * fee };
+  const prefix = rotTx.frames.slice(0, 4).reduce((s, f) => s + f.execution, 0n);
+  let rot = rotTx.frames.map((f) => f.mode).join() === [P.MODE.PROOF, P.MODE.PROOF, P.MODE.VERIFY, P.MODE.VERIFY, P.MODE.SENDER].join()
+    && prefix === 92_600n && P.fitsPublicMempool(rotTx)
+    && getAddress(rotTx.frames[4].target) === getAddress(m.eoa) && rotTx.frames[4].value === 0n
+    && rotTx.frames[4].data === HG.ACCOUNT.encodeFunctionData('switchToLeanSphincs', [hx(LS.claimKey(lk2.publicKey))]);
+  const rotSigned = HG.signLeanClaim(HG.signLeanClaim(rotTx, lk, 0), lk2, 1);
+  const h = by(P.sigHash(rotTx));
+  rot &&= P.sigHash(rotSigned) === P.sigHash(rotTx);
+  for (const [i, k] of [[0, lk], [1, lk2]]) {
+    const d = by(rotSigned.frames[i].data);
+    rot &&= LS.verifier(by(concat([d.subarray(0, 32), h, d.subarray(64)]))) && eq(d.subarray(64, 100), k.publicKey);
+  }
+  rot &&= await throws(async () => HG.signLeanClaim(rotTx, lk, 1)); // the old key cannot sign for the new one
+  rot &&= await throws(async () => HG.leanRotationTx({ chainId: m.chainId, account: m.eoa, nonce: 9, publicKey: lk.publicKey, newPublicKey: lk.publicKey }));
+  report('hegota: leanSPHINCS key rotation, both claims over one signature hash, possession checked, under MAX_VERIFY_GAS', rot,
+    `validation prefix ${Number(prefix).toLocaleString()} gas with expiry, ${P.raw(rotSigned).length / 2 - 1} bytes`);
 }
 
 // ---- hegota-devnet-0 against a real client on this machine (tools/sdk_test_server.py --hegota URL, a local geth) ----
@@ -673,6 +698,41 @@ async function hegotaLiveChecks() {
   e2e &&= !!ecdsaRefused;
   report('hegota (local geth): leanSPHINCS end to end: an account deployed by a funding key, a send through the public mempool, an EOA migration with ECDSA off, a send from it', e2e,
     `deploy ${Number(dep.gasUsed).toLocaleString()} gas, send ${Number(sentA.receipt.gasUsed ?? 0).toLocaleString()}, migration ${Number(migL.receipt?.gasUsed ?? 0).toLocaleString()}; old key: ${ecdsaRefused.slice(0, 40)}`);
+
+  // key rotation on the real client: account 2 moves to key 1 of the words in one transaction signed by both keys; key 0
+  // is then refused, key 1 sends; a journal that never saw the rotation finds key 1 by itself; the migrated address
+  // (account 3, a QRACDelegateWallet) rotates too, and a key given without the words can no longer send or rotate
+  const rotA = await LA.rotate();
+  const k21 = await HG.leanKeyFromMnemonic(words, chainId, 2, 1);
+  const stA = await LA.state();
+  let rk = rotA.ok === true && rotA.epoch === 1 && rotA.publicKey === hx(k21.publicKey)
+    && stA.epoch === 1 && stA.keyKnown === true && stA.earlierKeys === 1 && stA.signed === 1
+    && stA.signaturesLeft === HG.LEAN_SIGNATURE_LIMIT - HG.LEAN_ROTATION_RESERVE - 1
+    && (await rpc('eth_call', [{ to: dep.address, data: HG.ACCOUNT.encodeFunctionData('leanPublicKey') }, 'latest'])) === hx(LS.claimKey(k21.publicKey));
+  const nA = BigInt(await rpc('eth_getTransactionCount', [dep.address, 'latest']));
+  const headA = await rpc('eth_getBlockByNumber', ['latest', false]);
+  const old0 = HG.leanSendTx({ chainId, account: dep.address, nonce: nA, publicKey: lk2.publicKey, maxPriorityFeePerGas: HG.PRIORITY_FEE,
+    actions: [P.frame(P.MODE.SENDER, 0, to2, P.SEND_GAS, P.NEW_ACCOUNT_STATE_GAS, 1n, '0x')] });
+  const oldTx = HG.signLeanClaim({ ...old0, maxFee: P.maxGas(old0) * (2n * BigInt(headA.baseFeePerGas) + HG.PRIORITY_FEE) }, lk2, 0);
+  let oldRefused = '';
+  try { await rpc('eth_sendRawTransaction', [P.raw(oldTx)]); } catch (e) { oldRefused = e.message; }
+  if (!oldRefused) { // taken into a pool: it must never be included
+    await new Promise((ok) => setTimeout(ok, 6000));
+    oldRefused = (await rpc('eth_getTransactionReceipt', [P.txHash(oldTx)])) ? '' : 'taken, never included';
+  }
+  rk &&= !!oldRefused;
+  const sentR = await LA.send({ to: to2, value: 7n });
+  rk &&= sentR.ok === true;
+  const fresh = HG.leanAccount({ rpc, chainId, address: dep.address, leanKey: lk2, mnemonic: words, accountIndex: 2,
+    journal: J.createJournal({ lockName: 'qrac-sdk-hegota-fresh' }), pollMs: 1000 });
+  rk &&= (await fresh.open()).epoch === 1;
+  const LC = HG.leanAccount({ rpc, chainId, address: eoa2, mnemonic: words, accountIndex: 3, journal, pollMs: 1000 });
+  const rotC = await LC.rotate();
+  rk &&= rotC.ok === true && rotC.epoch === 1 && (await LC.send({ to: to2, value: 1n })).ok === true;
+  rk &&= await throws(() => LB.send({ to: to2, value: 1n })) && await throws(() => LB.rotate());
+  rk &&= BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12354n;
+  report('hegota (local geth): leanSPHINCS key rotation through the public mempool: the old key is refused, the new one sends, another journal finds it, a migrated address rotates too', rk,
+    `rotation ${Number(rotA.receipt?.gasUsed ?? 0).toLocaleString()} gas (migrated ${Number(rotC.receipt?.gasUsed ?? 0).toLocaleString()}); old key: ${oldRefused.slice(0, 50)}`);
 }
 
 (async () => {
