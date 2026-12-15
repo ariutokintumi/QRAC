@@ -1,5 +1,6 @@
-"""Read-only chain checks: QRAC contracts still live on Sepolia, on the Daisugi devnet (701563864) and on the
-November 2026 EIP-8141 devnet (1337, offline), endpoints up, key transactions still known. Usage (from the repo root): py -I tools/chain_check.py
+"""Read-only chain checks: QRAC contracts still live on Sepolia, on hegota-devnet-0 (705632405), on the Daisugi devnet
+(701563864, offline) and on the November 2026 EIP-8141 devnet (1337, offline), endpoints up, key transactions still known.
+Usage (from the repo root): py -I tools/chain_check.py
 Networks that no longer answer are reported, not fatal."""
 import json, sys, pathlib, urllib.request
 
@@ -36,36 +37,55 @@ for url in sep_rpcs:
 def hex_int(res):
     return int(res["result"], 16)
 
+print("== hegota-devnet-0 (705632405)")
+hg = D["705632405"]
+for url in (hg["rpc"], "https://qrac.me" + hg["relay"]):
+    try:
+        cid = hex_int(rpc(url, 'eth_chainId'))
+        print(f"  {url}: chainId {cid}{'' if cid == 705632405 else ' UNEXPECTED, expected 705632405'}, block {hex_int(rpc(url, 'eth_blockNumber'))}")
+    except Exception as e:
+        print(f"  {url}: not answering ({type(e).__name__}: {e})")
+try:
+    for k, a in [(k, hg[k]) for k in ("frameOps", "verifier", "wallet")] + [("first account", hg["referenceAccount"]["address"])]:
+        print(f"  {k:15s} {a}  code {code_len(hg['rpc'], a):>6} bytes")
+except Exception as e:
+    print(f"  hegota-devnet-0 error: {type(e).__name__}: {e}")
+
 print("== Daisugi (701563864)")
 dg = D["701563864"]
-dgrpc = dg["rpc"]
-try:
-    print(f"  rpc {dgrpc}: chainId {hex_int(rpc(dgrpc, 'eth_chainId'))}, block {hex_int(rpc(dgrpc, 'eth_blockNumber'))}")
-    for k in ("verifier", "frameImplementation", "frameFactory"):
-        print(f"  {k:20s} {dg[k]}  code {code_len(dgrpc, dg[k]):>6} bytes")
-    impl = rpc(dgrpc, "eth_call", [{"to": dg["frameFactory"], "data": "0x5c60da1b"}, "latest"]).get("result") or "0x"
-    got = "0x" + impl[-40:]
-    ok = got.lower() == dg["frameImplementation"].lower()
-    print(f"  factory implementation() = {got}  {'matches frameImplementation' if ok else 'DOES NOT MATCH'}")
-    ref = dg["referenceAccount"]
-    from eth_utils import keccak
-    slot = keccak(bytes.fromhex(ref["address"][2:]).rjust(32, b"\x00") + int(ref["usedNonceKey"]).to_bytes(32, "big"))
-    val = rpc(dgrpc, "eth_getStorageAt", ["0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7", "0x" + slot.hex(), "latest"]).get("result")
-    print(f"  NONCE_MANAGER slot of {ref['address']} key {ref['usedNonceKey']}: {int(val, 16)}  {'ok (used)' if int(val, 16) == 1 else 'UNEXPECTED, expected 1'}")
-    bal = hex_int(rpc(dgrpc, "eth_getBalance", [ref["address"], "latest"]))
-    print(f"  reference account balance {bal / 1e18:.6f} ETH")
-except Exception as e:
-    print(f"  Daisugi error: {type(e).__name__}: {e}")
-relay = "https://qrac.me" + dg["relay"]
-try:
-    print(f"  site relay {relay}: chainId {hex_int(rpc(relay, 'eth_chainId'))}, answers")
-except Exception as e:
-    print(f"  site relay {relay}: not answering ({type(e).__name__}: {e})")
+if dg.get("offline"):
+    print(f"  offline ({dg['offline']}): skipped")
+else:
+    dgrpc = dg["rpc"]
+    try:
+        print(f"  rpc {dgrpc}: chainId {hex_int(rpc(dgrpc, 'eth_chainId'))}, block {hex_int(rpc(dgrpc, 'eth_blockNumber'))}")
+        for k in ("verifier", "frameImplementation", "frameFactory"):
+            print(f"  {k:20s} {dg[k]}  code {code_len(dgrpc, dg[k]):>6} bytes")
+        impl = rpc(dgrpc, "eth_call", [{"to": dg["frameFactory"], "data": "0x5c60da1b"}, "latest"]).get("result") or "0x"
+        got = "0x" + impl[-40:]
+        ok = got.lower() == dg["frameImplementation"].lower()
+        print(f"  factory implementation() = {got}  {'matches frameImplementation' if ok else 'DOES NOT MATCH'}")
+        ref = dg["referenceAccount"]
+        from eth_utils import keccak
+        slot = keccak(bytes.fromhex(ref["address"][2:]).rjust(32, b"\x00") + int(ref["usedNonceKey"]).to_bytes(32, "big"))
+        val = rpc(dgrpc, "eth_getStorageAt", ["0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7", "0x" + slot.hex(), "latest"]).get("result")
+        print(f"  NONCE_MANAGER slot of {ref['address']} key {ref['usedNonceKey']}: {int(val, 16)}  {'ok (used)' if int(val, 16) == 1 else 'UNEXPECTED, expected 1'}")
+        bal = hex_int(rpc(dgrpc, "eth_getBalance", [ref["address"], "latest"]))
+        print(f"  reference account balance {bal / 1e18:.6f} ETH")
+    except Exception as e:
+        print(f"  Daisugi error: {type(e).__name__}: {e}")
+    relay = "https://qrac.me" + dg["relay"]
+    try:
+        print(f"  site relay {relay}: chainId {hex_int(rpc(relay, 'eth_chainId'))}, answers")
+    except Exception as e:
+        print(f"  site relay {relay}: not answering ({type(e).__name__}: {e})")
 
 print("== Devnet (1337, November 2026, offline)")
 dv = D["1337"]
 ex = dv["executionRpc"]
-offline = False
+offline = bool(dv.get("offline"))
+if offline:
+    print(f"  offline ({dv['offline']}): skipped")
 
 def dv_call(url, method, params=None):
     """Calls to the 1337 devnet: after the first failure every other call is skipped."""

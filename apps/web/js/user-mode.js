@@ -379,6 +379,12 @@ function panelSepolia(p, st, note = '') {
 // ------------------------------------------------------------------------------------------- Frame transactions (future)
 
 async function renderFrame() {
+  if (API.offline) {
+    view().innerHTML = `${steps(1)}<h1>This devnet is offline</h1>
+      <p>The November 2026 EIP-8141 devnet no longer runs, so this page is kept for reference. The live post-quantum
+        network is hegota-devnet-0: <a href="${UP}hegota/">create your account there</a>, free and in one click.</p>`;
+    return;
+  }
   if (!renderFrame.picked) {
     renderFrame.picked = true;
     const accts = (await API.state()).accounts.sort((x, y) => y.accountIndex - x.accountIndex);

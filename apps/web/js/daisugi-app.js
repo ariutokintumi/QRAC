@@ -94,8 +94,11 @@ async function guard(label, fn) {
   try { return await fn(); } catch (e) { console.error(e); log(`${label} failed: ${explain(e)}`); alert(`${label} failed:\n${explain(e)}`); }
 }
 
+/** Daisugi was shut down: with `offline` in deployments.json the page makes no calls to the relay or the sponsor. */
+const OFFLINE = 'Daisugi is offline: the devnet was shut down on 14 Dec 2026. The live network is hegota-devnet-0.';
 /** JSON-RPC through this site's relay (same origin). The relay answers some node errors with HTTP 500 and a JSON body. */
 async function rpc(method, params = []) {
+  if (S.D?.offline) throw new Error(OFFLINE);
   let r;
   try {
     r = await fetch(S.relay, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -111,6 +114,7 @@ async function rpc(method, params = []) {
 }
 /** Several JSON-RPC calls in one request; answers in the order of `calls` ([method, params] pairs). */
 async function rpcBatch(calls) {
+  if (S.D?.offline) throw new Error(OFFLINE);
   let r;
   try {
     r = await fetch(S.relay, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -348,7 +352,7 @@ async function prepareAccount(idx, onProgress) {
 }
 
 function requireAccount() {
-  if (!S.relayOk || !S.genesis) throw new Error('the Daisugi relay is not available: reload the page');
+  if (!S.relayOk || !S.genesis) throw new Error(S.D?.offline ? OFFLINE : 'the Daisugi relay is not available: reload the page');
   const a = currentAccount();
   if (!a) throw new Error('generate the key tree of this account first');
   if (a.locked) throw new Error('signing is locked for this account: ' + a.locked);
@@ -457,7 +461,7 @@ async function usedLeaves(address, block = 'latest', from = 0, to = CAPACITY - 1
  * still sending from the account.
  */
 async function restoreFromChain(a, onStep = () => {}) {
-  if (!S.relayOk || !S.genesis) throw new Error('the Daisugi relay is not available: reload the page');
+  if (!S.relayOk || !S.genesis) throw new Error(S.D?.offline ? OFFLINE : 'the Daisugi relay is not available: reload the page');
   if ((await getCode(a.address)) === '0x') throw new Error('this account is not on chain yet: there is nothing to restore');
   await checkDeployed(a);
   const [nonce] = await call(a.address, ACCOUNT, 'nonce');
@@ -1133,11 +1137,20 @@ function bindDev() {
   const known = await fetch(new URL('../deployments.json', import.meta.url), { cache: 'no-store' }).then((r) => r.json());
   S.D = known[CHAIN];
   S.relay = new URL(S.D.relay, location.origin).href;
-  S.sponsor = S.D.sponsor ? new URL(S.D.sponsor, location.origin).href : null;
+  S.sponsor = S.D.sponsor && !S.D.offline ? new URL(S.D.sponsor, location.origin).href : null;
   await loadSeed();
   await normalizeRecords();
   window.addEventListener('storage', (e) => { if (e.key === 'qrac.v1.mnemonic') location.reload(); }); // changed elsewhere
-  try {
+  if (S.D.offline) {
+    if ($('netPill')) { $('netPill').textContent = 'Daisugi: offline'; $('netPill').className = 'pill bad'; }
+    if ($('dNet')) $('dNet').innerHTML = `<dt>Network</dt><dd><span class="pill bad">offline</span> ${esc(S.D.offline)}</dd>`;
+    // the page stays for reference: every control that would change the seed or need the devnet is off
+    for (const el of document.querySelectorAll('main button, main input, main select, main textarea')) el.disabled = true;
+    if ($('btnDJournal')) $('btnDJournal').disabled = false; // downloading the journal stays possible
+    $('dFaucet')?.classList.add('hidden');
+    renderSeedInfo();
+    renderActivity();
+  } else try {
     const id = await rpc('eth_chainId');
     if (BigInt(id) !== BigInt(CHAIN)) throw new Error(`the relay serves chain ${BigInt(id)}, not ${CHAIN}`);
     S.genesis = (await rpc('eth_getBlockByNumber', ['0x0', false])).hash;
@@ -1218,5 +1231,5 @@ function bindDev() {
     refresh, explain, explorerTx, explorerAddr,
   };
   window.dispatchEvent(new Event('qrac:ready'));
-  log(S.relayOk ? 'Ready (Daisugi devnet).' : 'Daisugi does not answer: the devnet was shut down on 14 Dec 2026.');
+  log(S.relayOk ? 'Ready (Daisugi devnet).' : S.D.offline ? OFFLINE : 'Daisugi does not answer: the devnet was shut down on 14 Dec 2026.');
 })().catch((e) => log('Startup failed: ' + explain(e)));

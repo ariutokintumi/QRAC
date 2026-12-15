@@ -35,9 +35,10 @@ function short(a) {
   return a ? `${a.slice(0, 8)}…${a.slice(-6)}` : '';
 }
 function txLink(h) {
-  return `<a href="${S.D.explorer}${h}" target="_blank"><code>${short(h)}</code></a>`;
+  return `<a href="${S.D.explorer}${esc(h)}" target="_blank" rel="noopener"><code>${esc(short(h))}</code></a>`;
 }
 async function rpc(url, method, params = []) {
+  if (S.D?.offline) throw new Error('the November 2026 devnet is offline');
   const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
   const j = await r.json();
@@ -221,7 +222,7 @@ async function refresh() {
   renderActivity();
 }
 $('btnFRefresh').onclick = () => guard('Refresh', refresh);
-$('fIndex').onchange = () => refresh().catch((e) => log(explain(e)));
+$('fIndex').onchange = () => { if (!S.D?.offline) refresh().catch((e) => log(explain(e))); };
 
 async function mint() {
   const a = currentAccount();
@@ -420,6 +421,16 @@ function renderActivity() {
   S.D = known[CHAIN];
   S.art = { account: acc, factory: fac };
   S.iface = new E.Interface([...acc.abi.filter((x) => x.type === 'error'), ...fac.abi.filter((x) => x.type === 'error')]);
+  if (S.D.offline) { // the page stays for reference: no calls, and the buttons that need the devnet are off
+    $('netPill').textContent = 'devnet: offline';
+    $('netPill').className = 'pill bad';
+    for (const b of document.querySelectorAll('main button')) b.disabled = true;
+    window.QRACFAPI = { offline: true };
+    window.dispatchEvent(new Event('qrac:ready'));
+    try { await renderSeed(); renderActivity(); } catch (e) { log(`Could not show this browser's records: ${e.message}`); }
+    log(`This devnet is offline (${S.D.offline}). The live network is hegota-devnet-0.`);
+    return;
+  }
   S.provider = new E.JsonRpcProvider(S.D.executionRpc, Number(CHAIN), { staticNetwork: true, batchMaxCount: 1 });
   const [id, block] = await Promise.all([rpc(S.D.executionRpc, 'eth_chainId'), rpc(S.D.executionRpc, 'eth_blockNumber')]);
   $('netPill').textContent = `devnet chain ${parseInt(id, 16)} · block ${parseInt(block, 16)}`;
