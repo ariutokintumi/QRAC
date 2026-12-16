@@ -127,8 +127,8 @@ true` (LMS, the next one-time key) signs a new one with fees 10% higher. With le
 caller never got (a lost answer, a refusal, a wait that ran out, a page closed) and that the chain then shows included
 is reported, not repeated, when the account has a `journal`: `prepare()` for the same transfer returns `{ reported }`,
 and `signAndSend` of that plan returns its receipt with `already: true` and signs nothing; only the next call for that
-transfer signs a new one. If its nonce was used but no receipt is visible yet (a node behind), `prepare()` throws for 2
-minutes instead of signing it again. These marks count for a day. Without a journal nothing is recorded, and a retry
+transfer signs a new one. If its nonce was used and its outcome is not known (its receipt cannot be read now, or none is
+visible yet, for 2 minutes after the nonce passed), `prepare()` throws instead of signing it again. These marks count for a day. Without a journal nothing is recorded, and a retry
 signs again. `sendPlain` calls
 `onSigned(sent)` with the signed bytes before it sends them: keep them until it returns, and after a lost answer call
 `settlePlain({ sent })` instead of `sendPlain` again. It returns the receipt if those bytes were included, sends them

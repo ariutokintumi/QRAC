@@ -419,12 +419,14 @@ async function sponsorFund(rpc, address, publicKey) {
   throw new Error('the sponsor transfer did not show up');
 }
 
+// Historical: Daisugi was shut down on 14 Dec 2026. These checks are kept for reference and run only if a Daisugi node
+// answers through tools/sdk_test_server.py --daisugi; nothing asks the reader to start that retired network.
 async function daisugiChecks() {
   const rpc = RPC.httpRpc(`${location.origin}/rpc/daisugi`);
   let live = false;
   try { live = BigInt(await rpc('eth_chainId')) === DAISUGI_CHAIN; } catch { live = false; } // no relay without --daisugi
   if (!live) {
-    report('Frame profile (EIP-8141 + EIP-8250) on the Daisugi devnet', null, 'start tools/sdk_test_server.py --daisugi to run these');
+    report('Frame profile (EIP-8141 + EIP-8250) on the Daisugi devnet', null, 'historical: Daisugi was shut down on 14 Dec 2026');
     return;
   }
   const words = bip39.generateMnemonic();
@@ -593,6 +595,22 @@ async function hegotaChecks() {
   }
   rot &&= await throws(async () => HG.signLeanClaim(rotTx, lk, 1)); // the old key cannot sign for the new one
   rot &&= await throws(async () => HG.leanRotationTx({ chainId: m.chainId, account: m.eoa, nonce: 9, publicKey: lk.publicKey, newPublicKey: lk.publicKey }));
+  // settlePlain: no receipt at first, then a reverted one while it waits after the re-send: classified as 'reverted'
+  // (a stand-in node, no network)
+  let reads = 0;
+  let sends = 0;
+  const stub = async (method) => {
+    if (method === 'eth_chainId') return '0x539';
+    if (method === 'eth_getTransactionReceipt') return reads++ === 0 ? null : { status: '0x0', blockNumber: '0x1' };
+    if (method === 'eth_getTransactionCount') return '0x5';
+    if (method === 'eth_sendRawTransaction') { sends += 1; return '0x' + '00'.repeat(32); }
+    throw new Error(`unexpected ${method}`);
+  };
+  const raw0 = '0x02f86b8205390580843b9aca0082520894' + '11'.repeat(20) + '0180c0';
+  const sentStub = { from: getAddress('0x' + '22'.repeat(20)), nonce: '5', to: null, value: '1', raw: raw0, hash: ethersKeccak(raw0) };
+  const code16 = await HG.settlePlain({ rpc: stub, chainId: 1337, sent: sentStub, pollMs: 1, tries: 3 }).then(() => 'none', (e) => e.code || e.message);
+  report('hegota: settlePlain classifies a revert seen while it waits after a re-send as reverted (stand-in node)', code16 === 'reverted' && sends === 1,
+    `${code16}, ${sends} re-send`);
   report('hegota: leanSPHINCS key rotation, both claims over one signature hash, possession checked, under MAX_VERIFY_GAS', rot,
     `validation prefix ${Number(prefix).toLocaleString()} gas with expiry, ${P.raw(rotSigned).length / 2 - 1} bytes`);
 }
@@ -747,6 +765,28 @@ async function hegotaLiveChecks() {
   const LF = HG.leanAccount({ rpc: flaky, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
   const lostMsg = await throws(() => LF.send({ to: to3, value: 5n }));
   let lr = lostMsg;
+  // while its receipt cannot be read (every receipt lookup fails), no fresh plan for that transfer escapes, even once the
+  // account's nonce has moved past it
+  const lostHash = (await journal.read()).lean['1337:2'].pending.slice(-1)[0]?.txHash;
+  for (let t = 0; t < 30 && lostHash && !(await rpc('eth_getTransactionReceipt', [lostHash])); t++) await new Promise((ok) => setTimeout(ok, 500));
+  const noReceipts = async (method, params) => {
+    if (method === 'eth_getTransactionReceipt') throw new Error('receipt lookup down (test)'); // no node verdict
+    return rpc(method, params);
+  };
+  const LR = HG.leanAccount({ rpc: noReceipts, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  let held = '';
+  try { const p = await LR.prepare({ to: to3, value: 5n }); held = p.tx ? 'a fresh plan escaped' : 'other plan'; } catch (e) { held = e.message; }
+  lr &&= /outcome is not known yet/.test(held);
+  // the same when that send was already filed as nonce-passed more than 2 minutes ago: time alone does not release it
+  // while its receipt cannot be read
+  await journal.update((j) => {
+    const x = j.lean['1337:2'].pending.find((y) => y.txHash === lostHash);
+    if (x) Object.assign(x, { status: 'nonce-passed', raw: null, passedAt: Date.now() - 130_000 });
+  });
+  lr &&= (await journal.read()).lean['1337:2'].pending.find((y) => y.txHash === lostHash)?.status === 'nonce-passed';
+  let held2 = '';
+  try { const p = await LR.prepare({ to: to3, value: 5n }); held2 = p.tx ? 'a fresh plan escaped' : 'other plan'; } catch (e) { held2 = e.message; }
+  lr &&= /outcome is not known yet/.test(held2);
   let rep = null;
   for (let t = 0; t < 20 && !(rep && rep.reported); t++) { // until the node shows it included
     await new Promise((ok) => setTimeout(ok, 1000));

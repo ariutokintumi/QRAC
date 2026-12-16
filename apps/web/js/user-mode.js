@@ -840,9 +840,18 @@ function panelDaisugi(p, st, note = '') {
 // ------------------------------------------------------------------------------------------- hegota-devnet-0 (live)
 
 let hegotaNote = ''; // shown once on the wallet, right after the account was created
+let hegotaRenders = 0; // a render whose state comes back after a later one started is dropped (out-of-order replies)
 
 async function renderHegota() {
-  const st = await API.state();
+  const mine = ++hegotaRenders;
+  let st;
+  try {
+    st = await API.state();
+  } catch (e) {
+    if (mine !== hegotaRenders) return; // a later render already drew: an old failure does not paint over it
+    throw e;
+  }
+  if (mine !== hegotaRenders) return;
   if (!st.live) return viewDownHegota();
   if (st.unreadable) return viewDownHegota(true);
   if (!st.account) return viewCreateHegota(st);
@@ -989,6 +998,8 @@ function viewWalletHegota(st) {
     sel.onchange = async () => {
       if (busy) { sel.value = String(a.accountIndex); return; } // not under an action
       panel = null;
+      const open = document.getElementById('uaPanel');
+      if (open) open.innerHTML = ''; // a Send form of the previous account cannot be pressed while the new one loads
       await API.selectIndex(Number(sel.value));
       render();
     };
@@ -1037,6 +1048,8 @@ function panelHegota(p, st) {
     };
     const run = (k, sub) => { for (let j = 0; j < k; j++) items[j].s = 'ok'; i = k; items[k].s = 'run'; if (sub !== undefined) items[k].sub = sub; draw(); };
     try {
+      // the account on screen is the one that sends: chain, number and address go with the request
+      const target = { chainId: st.chainId, accountIndex: a.accountIndex, address: a.address };
       const r = await API.send(document.getElementById('uaTo').value, document.getElementById('uaAmt').value, (s, info) => {
         if (s === 'key') run(0, 'in this browser, a few seconds the first time');
         if (s === 'key-progress') { items[0].sub = `building it in this browser… ${Math.round(info * 100)}%`; draw(info >= 1); }
@@ -1047,7 +1060,7 @@ function panelHegota(p, st) {
               : info ? 're-sending the transaction already signed for this nonce' : '');
         }
         if (s === 'signed') { items[2].sub = '5,646-byte leanSPHINCS signature · 0 ECDSA'; run(3, 'sending it, then waiting for a block…'); }
-      });
+      }, target);
       const url = API.explorerTx(r.hash);
       const link = url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">view on the explorer</a>` : '';
       items.forEach((it) => { it.s = 'ok'; });

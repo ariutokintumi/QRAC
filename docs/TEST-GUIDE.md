@@ -85,7 +85,7 @@ The site is static (the `apps/web` folder). Browser data is kept per site, so on
 .venv\Scripts\python tools/run_tests.py
 ```
 
-Expected: 223 tests, OK (one is skipped on Windows, which has no Unix sockets). The BIP-39 word list is checked byte for byte, so `.gitattributes` keeps it LF on every checkout; for a throwaway copy on Windows you can also clone with `git clone --config core.autocrlf=input --config core.eol=lf`. They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
+Expected: 226 tests, OK (one is skipped on Windows, which has no Unix sockets). The BIP-39 word list is checked byte for byte, so `.gitattributes` keeps it LF on every checkout; for a throwaway copy on Windows you can also clone with `git clone --config core.autocrlf=input --config core.eol=lf`. They include the RFC 8554 vectors on-chain, an attacker holding the deployer's ECDSA key, every account test on standalone, minted and legacy frame accounts, the factory rules, the frame transaction codec checked against live Daisugi transactions, the Daisugi sponsor, and the hegota-devnet-0 contracts (account and delegate wallet for EIP-7851), proof-frame codec and command-line tool.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -93,23 +93,18 @@ The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 .venv\Scripts\python tools/sdk_test_server.py
 ```
 
-Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 21 checks pass (LMS, BIP-39, derivation, keys, RFC 8554,
+Open `http://127.0.0.1:8094/packages/sdk/test/`. Expected: all 22 checks pass (LMS, BIP-39, derivation, keys, RFC 8554,
 authorization, both frame transaction codecs, Keccak-256 and SHAKE256, leanSPHINCS against its specification's known
 answers, the hegota-devnet-0 migrations and sends byte for byte, a leanSPHINCS key rotation, the journal, seed files,
-networks). With `tools/devnode.py` running too, 26: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
+networks, and how a plain transfer's outcome is read). With `tools/devnode.py` running too, 27: the Sepolia account flows (mint, send, cancel, restore from the chain from a second device, rotation) and the
 EIP-1193 provider, against the real contracts on the local chain.
 
-To also run the Daisugi account flows on the real devnet (three more checks; not possible since the devnet was shut down on 14 Dec 2026), start the server with
-`--daisugi`: it relays to the Daisugi RPC and funds each new test account with 0.02 devnet ETH from the local throwaway
-key in `.devnet/daisugi/state.json`.
-
-```bash
-.venv\Scripts\python tools/sdk_test_server.py 8096 --daisugi
-```
-
-Open `http://127.0.0.1:8096/packages/sdk/test/`. The Daisugi checks create a fresh account that deploys itself with
-its first frame transaction, send from it, restore it from a second journal (the first one then locks itself), and
-lock an address that received funds nobody asked for.
+Historical: three more checks ran the Daisugi account flows on the real devnet until it was shut down on 14 Dec 2026.
+They can no longer run, and the test page marks them historical. They were started with `--daisugi` (port 8096), which
+relayed to the Daisugi RPC and funded each new test account with 0.02 devnet ETH from the local throwaway key in
+`.devnet/daisugi/state.json`. They created a fresh account that deployed itself with its first frame transaction, sent
+from it, restored it from a second journal (the first one then locked itself), and locked an address that received
+funds nobody asked for.
 
 To run the hegota-devnet-0 flows against a real client (five more checks), start a local dev node and the server with
 `--hegota` (chain id 1337 only; the server deploys what is missing with the throwaway key of

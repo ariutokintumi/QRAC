@@ -150,6 +150,23 @@ class SponsorTest(unittest.TestCase):
             self.s.fund(request(lms_public_key(3), 8), "1.2.3.4")
         self.assertEqual(self.chain.sent, [])
 
+    def test_lost_nonce_with_outside_funds_is_not_called_paid(self):
+        """No receipt for the transfer, its nonce taken, and funds from elsewhere: recorded unconfirmed, never as paid."""
+        self.chain.fail_next_send = sp.SponsorError("devnet RPC unreachable (URLError)")
+        with self.assertRaises(sp.SponsorError):
+            self.s.fund(request(lms_public_key(4), 8), "1.2.3.4")
+        address, rec = next(iter(self.s.registry["funded"].items()))
+        rec["at"] -= sp.RESEND_WAIT + 1
+        self.chain.nonce += 1  # another transfer took that nonce
+        self.chain.balance[address.lower()] = 10**17  # someone else funded the address
+        self.chain.fail_next_send = sp.SponsorError("nonce too low")
+        with self.assertRaisesRegex(sp.SponsorError, "already holds devnet ETH.*no receipt"):
+            self.s.fund(request(lms_public_key(4), 8), "1.2.3.4")
+        self.assertEqual(rec["status"], "unconfirmed")
+        with self.assertRaisesRegex(sp.SponsorError, "no receipt"):  # final: asking again sends nothing
+            self.s.fund(request(lms_public_key(4), 8), "1.2.3.4")
+        self.assertEqual(self.chain.sent, [])
+
     def test_limits_per_network_and_per_day(self):
         self.s.fund(request(lms_public_key(10), 8), "2001:db8:1:1::1")
         self.s.fund(request(lms_public_key(11), 8), "2001:db8:1:22::2")  # same /56
@@ -386,6 +403,35 @@ class HegotaSponsorTest(unittest.TestCase):
         self.assertEqual(len(self.chain.sent), 2)
         with self.assertRaisesRegex(sp.SponsorError, "failed twice"):  # recorded: asking again sends nothing
             self.s.fund(self.ask(a), "1.1.1.1")
+        self.assertEqual(len(self.chain.sent), 2)
+
+    def test_reverted_transfer_with_outside_funding(self):
+        """A reverted transfer to an address that got devnet ETH from elsewhere is recorded as reverted, not as paid."""
+        a = Account.create().address
+        first = self.s.fund(self.ask(a), "1.1.1.1")["txHash"]
+        self.chain.mine(a, 10**17)  # someone else funded it meanwhile
+        self.chain.reverted.add(first)
+        with self.assertRaisesRegex(sp.SponsorError, "reverted and paid nothing.*from elsewhere"):
+            self.s.fund(self.ask(a), "1.1.1.1")
+        rec = self.s.registry["funded"][a]
+        self.assertEqual((rec["status"], rec["elsewhere"]), ("reverted", True))
+        with self.assertRaisesRegex(sp.SponsorError, "from elsewhere"):  # asked again: still nothing sent
+            self.s.fund(self.ask(a), "1.1.1.1")
+        self.assertEqual(len(self.chain.sent), 1)
+
+    def test_retry_reverted_with_outside_funding(self):
+        """Both transfers reverted, the address funded from elsewhere meanwhile: exhausted, said as such, no third send."""
+        a = Account.create().address
+        first = self.s.fund(self.ask(a), "1.1.1.1")["txHash"]
+        self.chain.mine(a, 0)
+        self.chain.reverted.add(first)
+        second = self.s.fund(self.ask(a), "1.1.1.1")["txHash"]
+        self.chain.mine(a, 10**17)
+        self.chain.reverted.add(second)
+        with self.assertRaisesRegex(sp.SponsorError, "reverted and paid nothing.*from elsewhere"):
+            self.s.fund(self.ask(a), "1.1.1.1")
+        rec = self.s.registry["funded"][a]
+        self.assertEqual((rec["status"], rec["elsewhere"]), ("exhausted", True))
         self.assertEqual(len(self.chain.sent), 2)
 
     def test_registry_belongs_to_one_network(self):

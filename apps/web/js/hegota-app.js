@@ -623,7 +623,8 @@ async function plainSend(to, amount) {
     r = await HG.sendPlain({ rpc: S.rpc, chainId: S.chainId, wallet: requireFunder(), to, value: amount, pollMs: 2000, nonce: reuse,
       onSigned: (sent) => { mineHash = sent.hash; plainKeep(sent); } });
   } catch (e) {
-    if (mineHash && e.code === 'refused' && !kept.has(mineHash)) plainDrop(mineHash); // refused on its first send: it reached no pool
+    // refused on its first send (it reached no pool), or included and reverted (it did nothing): nothing to settle later
+    if (mineHash && (e.code === 'refused' || e.code === 'reverted') && !kept.has(mineHash)) plainDrop(mineHash);
     throw e;
   }
   if (mineHash) plainDrop(mineHash);
@@ -725,8 +726,11 @@ async function rotateKey() {
   }
   if (plan.resend) {
     if (!window.confirm(`A key rotation of account ${i} is already signed and waiting (${plan.summary}). Send those same bytes again?`)) return;
-    if (Date.now() - plan.at > 50_000) plan = await A.prepareRotation(); // the same bytes again, if they are still live
-    if (!plan.resend) throw new Error('that rotation is no longer waiting: press "Rotate to a new key" again to see its state');
+    const approved = plan.resend; // the transaction the person agreed to send again: nothing else goes out under that answer
+    if (Date.now() - plan.at > 50_000) plan = await A.prepareRotation();
+    if (plan.resend !== approved) {
+      throw new Error('the waiting rotation changed while the question was open: nothing was sent. Press "Rotate to a new key" again to see it');
+    }
   } else {
     const ask = (p, again) => window.confirm(`${again ? 'The rotation changed while the question was open. ' : ''}Rotate account ${i} to key `
       + `${p.rotation.epoch} of your 24 words?\n\nOne transaction at nonce ${p.nonce}, signed by the current key and the new one, with a fee `
@@ -1114,21 +1118,30 @@ async function uaFinish(onStep = () => {}, target = null) {
   });
 }
 
-/** Send from the account in use: key, check, sign and send. `onStep` hears key, key-progress, check, sign, signed (hash). */
-async function uaSend(to, amount, onStep = () => {}) {
+/** Send from the account in use: key, check, sign and send. `onStep` hears key, key-progress, check, sign, signed (hash).
+ *  `pin` ({ chainId, accountIndex, address }) is the account the person sees: the send goes from it, or not at all. */
+async function uaSend(to, amount, onStep = () => {}, pin = null) {
   return locked(async () => {
     S.plan = null; // a plan reviewed in Dev mode is not this one
     $('hSendRow').classList.add('hidden');
     $('hReview').innerHTML = '';
-    return sendNow(to, amount, onStep);
+    return sendNow(to, amount, onStep, pin);
   });
 }
 
-async function sendNow(to, amount, onStep) {
+async function sendNow(to, amount, onStep, pin = null) {
   requireNet();
   requireSeed();
-  const rec = (await records()).find((a) => a.accountIndex === S.uaIndex && !unmigrated(a));
+  if (pin && String(pin.chainId) !== String(S.chainId)) throw new Error('the page is on another network now: nothing was sent. Reload it');
+  if (pin && Number(pin.accountIndex) !== S.uaIndex) {
+    throw new Error('the account in use changed after this Send panel was opened: nothing was sent. Open Send again');
+  }
+  const i = pin ? Number(pin.accountIndex) : S.uaIndex;
+  const rec = (await records()).find((a) => a.accountIndex === i && !unmigrated(a));
   if (!rec) throw new Error('create your account first');
+  if (pin && getAddress(rec.address) !== getAddress(pin.address)) {
+    throw new Error('the account on screen is not the one this browser records for that number now: nothing was sent. Open Send again');
+  }
   let target;
   try { target = getAddress(String(to).trim()); } catch {
     throw new Error('the recipient is not a valid address. It has 42 characters: 0x, then only digits and the letters a to f');

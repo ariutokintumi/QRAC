@@ -910,14 +910,15 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
   /** Pending bytes with a receipt, or whose nonce moved on, leave the pending list; those without a receipt yet stay in
    *  the history as 'nonce-passed' and are checked again here, since one of them may be the one that was included. */
   async function settle() {
+    const unread = new Set(); // hashes whose receipt could not be read in this pass: nothing is decided about them
     const rec = await J.read();
-    if (!rec) return;
+    if (!rec) return unread;
     const open = [...(rec.pending || []), ...(rec.history || []).filter((x) => x.status === 'nonce-passed')];
-    if (!open.length) return;
+    if (!open.length) return unread;
     const [nonce, h] = await Promise.all([C.nonce(address), C.head()]);
     for (const p of open) {
       let r = null;
-      try { r = await C.R('eth_getTransactionReceipt', [p.txHash]); } catch { continue; } // no answer: decide nothing
+      try { r = await C.R('eth_getTransactionReceipt', [p.txHash]); } catch { unread.add(p.txHash); continue; } // no answer: decide nothing
       const passed = p.raw && BigInt(p.nonce) < nonce;
       const expired = p.raw && p.deadline != null && BigInt(p.deadline) < h.timestamp;
       if (!r && !passed && !expired) continue;
@@ -936,6 +937,7 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
         }
       });
     }
+    return unread;
   }
 
   /** `keyKnown`: the account holds the key this journal records (false: another key, for example after a rotation on
@@ -985,30 +987,37 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
    * Plan a send: the same bytes again if a signed version of this nonce is still live, unless `replace` (10% more fees).
    * A send of the same transfer whose outcome the caller never got (signAndSend threw: a lost answer, a refusal, a wait
    * that ran out, a page closed) and that the chain now shows included is not signed again: the plan reports it
-   * ({ reported }), and only the next call for that transfer signs a new one. If its nonce was used but no receipt is
-   * visible yet (a node behind), prepare() throws for 2 minutes instead of signing it again. Such marks count for a day.
+   * ({ reported }), and only the next call for that transfer signs a new one. If its nonce was used and its outcome is
+   * not known (its receipt cannot be read now, or no receipt is visible yet, for 2 minutes after the nonce passed),
+   * prepare() throws instead of signing it again. Such marks count for a day.
    */
   async function prepare({ to, value = 0n, data = '0x', replace = false, expiry = true } = {}) {
     await C.checkChain();
-    await settle();
+    const unread = (await settle()) || new Set();
     const { key: k } = await resolve();
     const rec0 = await J.read();
     const recent = (x) => Date.now() - Date.parse(x.createdAt || 0) < UNREPORTED_FOR;
     const mine = [...(rec0?.pending || []), ...(rec0?.history || [])].reverse().filter((x) => x.unreported && !x.rotation && !x.migration
       && recent(x) && sameTransfer(x, to, value, data));
     const lost = mine.find((x) => x.status === 'included' || x.status === 'failed');
-    // its nonce moved on but no receipt was seen yet: a node behind may still show it included, so do not sign it again yet
-    const all0 = [...(rec0?.pending || []), ...(rec0?.history || [])];
-    const nonceSettled = (x) => all0.some((y) => y !== x && y.nonce === x.nonce && (y.status === 'included' || y.status === 'failed'));
-    if (!lost && mine.some((x) => x.status === 'nonce-passed' && !nonceSettled(x) && Date.now() - (x.passedAt || 0) < NONCE_PASSED_WAIT)) {
-      throw new Error('an earlier send of this same transfer may have been included (its nonce was used, its receipt is not visible yet): ask again in a minute');
-    }
     if (lost) {
       const plan = Object.freeze({ reported: lost.txHash, summary: lost.summary, status: lost.status, at: Date.now() });
       plans.add(plan);
       return plan;
     }
     const [nonce, h, balance] = await Promise.all([C.nonce(address), C.head(), C.balance(address)]);
+    // an earlier send of this transfer whose nonce the account has used, with no known outcome: its receipt could not
+    // be read (settle() decides nothing then), or none is visible yet (a node behind). It may have been included, so the
+    // same transfer is not signed again until that outcome is known; a nonce-passed entry is released after 2 minutes
+    // of receipt reads that answered "none", or as soon as another entry of its nonce is known included or failed.
+    const all0 = [...(rec0?.pending || []), ...(rec0?.history || [])];
+    const nonceSettled = (x) => all0.some((y) => y !== x && y.nonce === x.nonce && (y.status === 'included' || y.status === 'failed'));
+    const unknown = mine.find((x) => x.status !== 'included' && x.status !== 'failed' && x.status !== 'expired'
+      && BigInt(x.nonce) < nonce && !nonceSettled(x)
+      && !(x.status === 'nonce-passed' && !unread.has(x.txHash) && Date.now() - (x.passedAt || 0) >= NONCE_PASSED_WAIT));
+    if (unknown) {
+      throw new Error('an earlier send of this same transfer may have been included (its nonce was used, its outcome is not known yet): ask again in a minute');
+    }
     const live = await liveAt(nonce, h);
     if (live.length && !replace) {
       const last = live[live.length - 1];
@@ -1212,7 +1221,7 @@ async function sendAndWait(C, { raw, hash }, pollMs, tries) {
   for (let i = 0; i < tries; i++) {
     const r = await C.R('eth_getTransactionReceipt', [hash]).catch(() => null);
     if (r) {
-      if (r.status !== '0x1') throw new Error(`transaction ${hash} reverted`);
+      if (r.status !== '0x1') throw Object.assign(new Error(`transaction ${hash} reverted`), { code: 'reverted', receipt: r });
       return r;
     }
     await new Promise((ok) => setTimeout(ok, pollMs));

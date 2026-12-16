@@ -77,6 +77,13 @@ RPC_TIMEOUT = 10
 RESEND_WAIT = 900  # seconds before a stored transfer that lost its nonce may be signed again (once)
 
 
+EXHAUSTED = "QRAC.me's transfers to this address failed twice and none paid: use the devnet faucet"
+REVERTED_ELSEWHERE = ("QRAC.me's transfer to this address reverted and paid nothing, and the address already holds devnet ETH "
+                      "from elsewhere: nothing more is sent")
+UNCONFIRMED_FUNDED = ("this address already holds devnet ETH; QRAC.me's own transfer to it shows no receipt, so nothing more is "
+                      "sent")
+
+
 class SponsorError(Exception):
     pass
 
@@ -256,17 +263,17 @@ class Sponsor:
         answer = {"txHash": rec.get("tx"), "address": address, "amount": f"{self.amount / 1e18:g} ETH", "repeat": True}
         receipt = rpc(self.rpc_url, "eth_getTransactionReceipt", [rec["tx"]]) if rec.get("tx") else None
         if receipt:
-            reverted = receipt.get("status") in ("0x0", 0)
-            if reverted and int(rpc(self.rpc_url, "eth_getBalance", [address, "latest"]), 16) < 10**16:
-                if not rec.get("resent"):
-                    rec["status"] = "failed"  # included, but the transfer reverted: nothing was paid
+            if receipt.get("status") in ("0x0", 0):
+                # the receipt decides: this transfer reverted and paid nothing, whatever the address holds
+                elsewhere = int(rpc(self.rpc_url, "eth_getBalance", [address, "latest"]), 16) >= 10**16
+                if not rec.get("resent") and not elsewhere:
+                    rec["status"] = "failed"  # signed again once
                     self.save()
                     return None
-                # the one retry reverted too: nothing was paid, and no third transfer goes out
-                rec.update(status="exhausted", mined=True)
+                rec.update(status="exhausted" if rec.get("resent") else "reverted", mined=True, elsewhere=elsewhere)
                 rec.pop("raw", None)
                 self.save()
-                raise SponsorError("QRAC.me's transfers to this address failed twice and none paid: use the devnet faucet")
+                raise SponsorError(REVERTED_ELSEWHERE if elsewhere else EXHAUSTED)
             rec.update(status="sent", mined=True)
             rec.pop("raw", None)
             self.save()
@@ -283,9 +290,11 @@ class Sponsor:
                     if rec.get("resent") or time.time() - rec.get("at", 0) < RESEND_WAIT:
                         raise SponsorError("the earlier transfer is not confirmed yet; try again in 15 minutes") from None
                     if int(rpc(self.rpc_url, "eth_getBalance", [address, "latest"]), 16) >= 10**16:
-                        rec.update(status="sent", mined=True)
+                        # funds are there, but no receipt shows that QRAC.me's transfer paid them: do not claim it did
+                        rec.update(status="unconfirmed", mined=True)  # funds seen that no receipt ties to QRAC.me
+                        rec.pop("raw", None)
                         self.save()
-                        raise SponsorError("this account was already funded once") from None
+                        raise SponsorError(UNCONFIRMED_FUNDED) from None
                     rec["status"] = "replaced"
                     self.save()
                     return None
@@ -325,8 +334,9 @@ class Sponsor:
         try:
             funded = self.registry.setdefault("funded", {})
             rec = funded.get(address)
-            if rec and rec.get("status") == "exhausted":  # two transfers reverted: never a third
-                raise SponsorError("QRAC.me's transfers to this address failed twice and none paid: use the devnet faucet")
+            if rec and rec.get("status") in ("exhausted", "reverted", "unconfirmed"):  # final: never another transfer
+                raise SponsorError(UNCONFIRMED_FUNDED if rec["status"] == "unconfirmed"
+                                   else REVERTED_ELSEWHERE if rec.get("elsewhere") else EXHAUSTED)
             if rec and rec.get("status") in ("sending", "sent"):
                 done = self._settle(address, rec)
                 if done is not None:
@@ -336,7 +346,7 @@ class Sponsor:
             if signed.get(str(today), 0) >= self.per_day:
                 raise SponsorError("the daily limit of the sponsor is reached: use the devnet faucet")
             today_live = [r for a2, r in funded.items() if a2 != address and r.get("day") == today
-                          and r.get("status") in ("sending", "sent")]
+                          and r.get("status") in ("sending", "sent", "unconfirmed")]  # unconfirmed may have paid
             if len(today_live) >= self.per_day:
                 raise SponsorError("the daily limit of the sponsor is reached: use the devnet faucet")
             if sum(1 for r in today_live if r.get("net") == net) >= self.per_ip:
