@@ -15,6 +15,7 @@ body.mode-dev .user-only { display: none !important; }
 .mode-switch span.on { opacity: 1; color: #fff; }
 .mode-switch .switch { position: relative; width: 38px; height: 20px; cursor: pointer; }
 .mode-switch .switch input { opacity: 0; width: 0; height: 0; }
+.mode-switch .switch input:focus-visible + .slider { outline: 2px solid #22e1ff; outline-offset: 2px; }
 .mode-switch .slider {
   position: absolute; inset: 0; border-radius: 999px; background: #39406b; transition: background .2s;
 }
@@ -76,7 +77,17 @@ body.mode-user {
 }
 .ua-link { display: block; text-align: center; margin-top: 12px; color: #9fb0ff; font-size: 13.5px; cursor: pointer; }
 .ua-link:hover { color: #fff; }
-.ua-link input { display: none; }
+/* the key file input stays in the tab order and is read by screen readers (its name is the link text around it); only
+   the text shows, with a visible ring when the keyboard reaches it */
+.ua-link input[type="file"] {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden;
+  clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; opacity: 0;
+}
+.ua-link:focus-visible { outline: 2px solid #22e1ff; outline-offset: 3px; border-radius: 6px; color: #fff; }
+.ua-link:has(input:focus-visible) { outline: 2px solid #22e1ff; outline-offset: 3px; border-radius: 6px; color: #fff; }
+@supports not selector(:has(*)) {
+  .ua-link:focus-within { outline: 2px solid #22e1ff; outline-offset: 3px; border-radius: 6px; color: #fff; }
+}
 
 .ua-balance { text-align: center; padding: 10px 0 8px; }
 .ua-balance .label { font-size: 12.5px; color: #8e97cc; text-transform: uppercase; letter-spacing: 1.2px; }

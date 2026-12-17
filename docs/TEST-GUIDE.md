@@ -16,7 +16,7 @@ Open http://localhost:8080. The site opens in **User mode**, a simple wallet. Th
 
 ## 1. Self-test (30 seconds)
 
-Open `/test.html`. You should see "All 20 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encodings (Daisugi, and hegota-devnet-0 with proof frames) exactly like the Python references, and that importing a journal follows the key-safety rules (malformed files are refused, an import never unlocks an account, and activity of another device locks it).
+Open `/test.html`. You should see "All 21 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encodings (Daisugi, and hegota-devnet-0 with proof frames) exactly like the Python references, and that importing a journal follows the key-safety rules (malformed files are refused, an import never unlocks an account, and activity of another device locks it). The last check runs User mode of the hegota-devnet-0 page over a stand-in with no network (`test/user-mode.html`): when answers come back in reverse order, the page never leaves on screen an account other than the last one chosen, an open Send form goes away when the account changes, and Send goes from the account on screen.
 
 ## 2. User mode (the simple wallet)
 
@@ -48,7 +48,7 @@ Open https://qrac.me/daisugi/ (or run `.venv\Scripts\python tools/daisugi_sponso
 
 Open https://qrac.me/hegota/ (or run `.venv\Scripts\python tools/daisugi_sponsor.py dev --network hegota` and open http://127.0.0.1:8093/hegota/ for a local copy). No wallet extension and no faucet are needed.
 
-1. Click "Create my post-quantum account"; each step shows under the button. The page creates 24 words if this browser has none (a `qrac-seed-….json` file downloads: keep it), gets 0.1 devnet ETH from the QRAC.me sponsor, builds your leanSPHINCS key and deploys the account with 0.05 devnet ETH. It takes about a minute and ends with "Done. Account 0 is yours at 0x…". If it stops, press it again: it continues where it stopped.
+1. Click "Create my post-quantum account"; each step shows under the button. The page creates 24 words if this browser has none (a `qrac-seed-….json` file downloads: keep it), gets 0.1 devnet ETH from the QRAC.me sponsor, builds your leanSPHINCS key, deploys the account and puts devnet ETH in it (up to 0.05; the step shows the amount). It takes about a minute and ends with "Done. Account 0 is yours at 0x…". If it stops, press it again: it continues where it stopped.
 2. Section 3: "Review" shows the frames (PROOF, VERIFY, VERIFY, SENDER) and 71,300 gas of validation; "Sign with leanSPHINCS and send" ends in "included", every frame ok, with a link to the explorer.
 3. Optional, in Dev mode, section 2: "Rotate to a new key" moves the account to key 1 of the same 24 words in one transaction signed by both keys (about 20 seconds). The account then shows "key 1 of your 24 words", and sends keep working with the new key; the old one no longer controls the account.
 4. Section 4 moves an ordinary address to a post-quantum key (after one send). It shows only the buttons of the step you are in: create the throwaway address, fund it, migrate it. Its state becomes "delegates to … ECDSA off". "Try its old ECDSA key" then says that the old key no longer works, at once or after watching five blocks (about a minute).
@@ -106,7 +106,7 @@ relayed to the Daisugi RPC and funded each new test account with 0.02 devnet ETH
 from it, restored it from a second journal (the first one then locked itself), and locked an address that received
 funds nobody asked for.
 
-To run the hegota-devnet-0 flows against a real client (five more checks), start a local dev node and the server with
+To run the hegota-devnet-0 flows against a real client (six more checks), start a local dev node and the server with
 `--hegota` (chain id 1337 only; the server deploys what is missing with the throwaway key of
 `.devnet/hegota/local-geth.json`, funded from the node's dev account). The node listens on 127.0.0.1 only and keeps
 geth's default host check (no `--http.vhosts '*'`): its dev account is unlocked, and a web page must not reach it.
@@ -123,8 +123,12 @@ a funding key deploys an account with a leanSPHINCS key (`deployLeanAccount`), w
 fresh EOA migrates (ECDSA off for good) and sends with leanSPHINCS, and the node refuses its old ECDSA key. Then both
 accounts rotate to key 1 of the same words (one transaction, both keys sign, through the public mempool): the node
 refuses a send signed by the old key, the new key sends, and a journal that never saw the rotation finds the new key.
-Last, lost answers: a leanSPHINCS send and a plain transfer whose answer is lost are reported or settled, never paid
-twice, and `open()` marks a migration again when its record lost the mark.
+Then lost answers: a leanSPHINCS send and a plain transfer whose answer is lost are reported or settled, never paid
+twice, and `open()` marks a migration again when its record lost the mark. Last, a send past its deadline is filed
+expired only when the account's nonce read at the head's own block shows it unused (a node behind cannot make an
+included send look expired). A refusal counts only with the expected reason: the node's own verdict, or the SDK's
+message; an error with no verdict from the node (no answer, a gateway) fails the check as inconclusive, and bytes a
+node takes into its pool count as never included only after the chain moves three blocks without them.
 
 The site's hegota-devnet-0 page runs against the same node with its own local server, which serves the site, relays to
 the node, lists the node's contracts as a `frame-proof` network and adds a dev faucet:

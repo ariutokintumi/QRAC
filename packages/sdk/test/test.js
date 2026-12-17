@@ -33,6 +33,42 @@ const vectors = async (name) => (await fetch(`/apps/web/test/${name}`)).json();
 async function throws(fn) {
   try { await fn(); return false; } catch { return true; }
 }
+// Against a real node a refusal counts only for the expected reason. `nodeRefuses`: the node's own verdict must match;
+// an error with no verdict (unreachable, a gateway, a timeout) is inconclusive, never a pass. `refusesWith`: a refusal
+// by the SDK itself, whose message must match (any other error, a transport one included, is not a pass).
+async function nodeRefuses(fn, reason) {
+  try { await fn(); } catch (e) {
+    const v = RPC.verdict(e);
+    if (!v) return { ok: false, inconclusive: true, msg: `inconclusive, no verdict from the node: ${String(e?.message || e).slice(0, 80)}` };
+    return { ok: reason.test(v), msg: v };
+  }
+  return { ok: false, accepted: true, msg: 'accepted' };
+}
+async function refusesWith(fn, reason) {
+  try { await fn(); } catch (e) { const m = String(e?.message || e); return { ok: reason.test(m), msg: m }; }
+  return { ok: false, msg: 'accepted' };
+}
+// the reasons the live checks expect: from the node (geth of hegota-devnet-0) or from the SDK itself
+const RE_OTHER_TRANSFER = /^nonce \d+ already has a signed transaction \(/; // SDK: those bytes go only for the same transfer
+const RE_NOT_THE_WORDS = /^this leanSPHINCS key is not (the )?one the 24 words give/; // SDK
+const RE_ECDSA_OFF = /^sender not an eoa/; // node: ECDSA off after the EIP-7851 migration
+const RE_OLD_KEY = /^invalid frame execution: validation prefix frame failed/; // node: the old key's claim fails validation
+const RE_KEY_GONE = /^the account's leanSPHINCS key is not this key/; // SDK, reading the key the account holds now
+const RE_ROTATION_NEEDS_WORDS = /^a rotation needs the 24 words/; // SDK
+const RE_LOCKED = /^signing is locked/; // SDK (relay): this device is behind the chain
+const RE_PLAN_KIND = /^the plan's kind does not match its header/; // SDK (relay)
+const RE_PLAN_HEADER = /^this plan is for another key epoch/; // SDK (relay)
+const RE_FORGED = /LeafAlreadyUsed\(/; // node: the contract refuses a signature of a one-time key already used
+const RE_TOO_MANY = /^rejected$/; // provider: the wallet's own refusal (4001), not a transport error
+const RE_WAIT_RAN_OUT = /^transaction 0x[0-9a-f]{64} is not included yet$/; // SDK: no receipt within the tries given
+const sleepMs = (ms) => new Promise((ok) => setTimeout(ok, ms));
+// the chain moved `blocks` blocks past `from` (verified on the node), within `ms`; false if it did not
+async function chainMoved(rpc, from, blocks = 2, ms = 30_000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleepMs(500)) {
+    try { if (BigInt(await rpc('eth_blockNumber')) >= from + BigInt(blocks)) return true; } catch { /* asked again */ }
+  }
+  return false;
+}
 
 function treeInWorker(lmsType, otsType, I, seed) {
   return new Promise((resolve, reject) => {
@@ -286,21 +322,23 @@ async function relayChecks() {
   const B = make(jB);
   await B.attach(address);
   let dev = !!(await B.record()).locked;
-  dev &&= await throws(() => B.execute([{ target: to, value: 1n, data: '0x' }]));
+  const lockedB = await refusesWith(() => B.execute([{ target: to, value: 1n, data: '0x' }]), RE_LOCKED);
+  dev &&= lockedB.ok;
   const restored = await B.restore(signer);
   dev &&= restored.ok && restored.last === 1 && restored.leaf === 1 + 1 + R.RESTORE_GAP && !(await B.record()).locked;
   const afterB = await B.send(signer, [{ target: to, value: 1n, data: '0x' }]);
   dev &&= afterB.receipt.status === 1 && afterB.entry.leaf === restored.leaf + 1;
   // the first device is now behind the chain: it locks itself instead of signing an old key
   await A1.refresh();
-  dev &&= !!(await A1.record()).locked && await throws(() => A1.execute([{ target: to, value: 1n, data: '0x' }]));
+  const lockedA = await refusesWith(() => A1.execute([{ target: to, value: 1n, data: '0x' }]), RE_LOCKED);
+  dev &&= !!(await A1.record()).locked && lockedA.ok;
   // a caller cannot vouch for itself: there is no "createdHere" for attach
   const jC = J.createJournal({ lockName: 'qrac-sdk-relay-C' });
   const C = make(jC);
   await C.attach(address, { createdHere: true });
   dev &&= !!(await C.record()).locked;
   report('Relay: a second device is locked, restores from the chain, and the first one then locks itself', dev,
-    `restoring key #${restored.leaf} after the last used #${restored.last}`);
+    `restoring key #${restored.leaf} after the last used #${restored.last}; locked: ${lockedA.msg.slice(0, 60)}`);
 
   // rotation: the next tree takes over; the old one no longer signs
   const rot = await B.rotate();
@@ -312,17 +350,19 @@ async function relayChecks() {
   // a plan that does not match its header, or an entry that is not ours, never touches the journal
   const plan = await B.prepare({ kind: A.KIND.CANCEL, payload: '0x' });
   const before2 = (await jB.read()).log.length;
-  r &&= await throws(() => B.sign({ ...plan, kind: A.KIND.ROTATE }));
-  r &&= await throws(() => B.sign({ ...plan, header: { ...plan.header, epoch: '1' } }));
+  const wrongKind = await refusesWith(() => B.sign({ ...plan, kind: A.KIND.ROTATE }), RE_PLAN_KIND);
+  const wrongEpoch = await refusesWith(() => B.sign({ ...plan, header: { ...plan.header, epoch: '1' } }), RE_PLAN_HEADER);
+  r &&= wrongKind.ok && wrongEpoch.ok;
   r &&= (await jB.read()).log.length === before2;
   const signedCancel = await B.sign(plan);
   const forged = { ...signedCancel, signature: next.entry.signature };
-  r &&= await throws(() => B.submit(forged, signer));
+  const forgedR = await refusesWith(() => B.submit(forged, signer), RE_FORGED);
+  r &&= forgedR.ok;
   r &&= (await jB.read()).log.find((e) => e.id === signedCancel.id).status === 'signed';
   await B.submit(signedCancel, signer);
   r &&= (await jB.read()).log.find((e) => e.id === signedCancel.id).status === 'confirmed';
   report('Relay: rotation to the next key tree, a send with it; mismatched plans and foreign entries refused', r,
-    'epoch 0 to 1, key #0 of the new tree');
+    `epoch 0 to 1, key #0 of the new tree; forged entry: ${forgedR.msg.slice(0, 60)}`);
 }
 
 async function providerChecks() {
@@ -371,7 +411,8 @@ async function providerChecks() {
     atomicRequired: true, calls: [{ to, value: '0x1' }, { to, value: '0x2' }] }] });
   const status = await dapp.request({ method: 'wallet_getCallsStatus', params: [id] });
   let batch = status.status === 200 && status.atomic && (await provider.getBalance(to)) === 10n ** 16n + 3n;
-  batch &&= await throws(() => dapp.request({ method: 'wallet_sendCalls', params: [{ from: address, calls: Array(5).fill({ to, value: '0x1' }) }] }));
+  const tooMany = await refusesWith(() => dapp.request({ method: 'wallet_sendCalls', params: [{ from: address, calls: Array(5).fill({ to, value: '0x1' }) }] }), RE_TOO_MANY);
+  batch &&= tooMany.ok;
   let refused = false;
   try { await dapp.request({ method: 'personal_sign', params: ['0x00', address] }); } catch (e) { refused = e.code === 4200; }
   let other = false;
@@ -657,8 +698,9 @@ async function hegotaLiveChecks() {
   const again = await B.prepare({ to, value: 1n });
   ok &&= again.resend === e0.id;
   // those bytes are re-sent only for the same transfer: another recipient or value is refused, no key reserved
-  ok &&= await throws(() => B.prepare({ to: getAddress(hx(randomBytes(20))), value: 1n })) && await throws(() => B.prepare({ to, value: 2n }))
-    && (await journal.read()).log.length === 1 && e0.to === to && e0.value === '1';
+  const otherTo = await refusesWith(() => B.prepare({ to: getAddress(hx(randomBytes(20))), value: 1n }), RE_OTHER_TRANSFER);
+  const otherValue = await refusesWith(() => B.prepare({ to, value: 2n }), RE_OTHER_TRANSFER);
+  ok &&= otherTo.ok && otherValue.ok && (await journal.read()).log.length === 1 && e0.to === to && e0.value === '1';
   report('hegota (local geth): proof account found and checked; an LMS send is refused before a key is used, or by the node with overLimit',
     ok, `node: ${(e0.note || refusal).slice(0, 90)}`);
 
@@ -690,13 +732,15 @@ async function hegotaLiveChecks() {
   const env2 = await res2.json();
   if (!res2.ok) throw new Error(`setup: ${env2.error}`);
   const funder = new Wallet(eoa2Key.privateKey);
-  e2eGuard = await throws(() => HG.deployLeanAccount({ rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
-    leanKey: lk3, mnemonic: words, accountIndex: 2, pollMs: 1000 })); // a key the words do not give for that number
+  const g1 = await refusesWith(() => HG.deployLeanAccount({ rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
+    leanKey: lk3, mnemonic: words, accountIndex: 2, pollMs: 1000 }), RE_NOT_THE_WORDS); // a key the words do not give for that number
+  e2eGuard = g1.ok;
   const dep = await HG.deployLeanAccount({ rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
     mnemonic: words, accountIndex: 2, pollMs: 1000 });
   await HG.sendPlain({ rpc, chainId, wallet: funder, to: dep.address, value: 10n ** 17n, pollMs: 1000 });
   const LA = HG.leanAccount({ rpc, chainId, address: dep.address, leanKey: lk2, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
-  e2eGuard &&= await throws(() => HG.leanAccount({ rpc, chainId, address: dep.address, leanKey: lk3, mnemonic: words, accountIndex: 2, journal }).open());
+  const g2 = await refusesWith(() => HG.leanAccount({ rpc, chainId, address: dep.address, leanKey: lk3, mnemonic: words, accountIndex: 2, journal }).open(), RE_NOT_THE_WORDS);
+  e2eGuard &&= g2.ok;
   await LA.open();
   const to2 = getAddress(hx(randomBytes(20)));
   const sentA = await LA.send({ to: to2, value: 12345n });
@@ -711,9 +755,9 @@ async function hegotaLiveChecks() {
   const head = await rpc('eth_getBlockByNumber', ['latest', false]);
   const legacy = await new Wallet(eoa2Key.privateKey).signTransaction({ type: 2, chainId, nonce: Number(BigInt(await rpc('eth_getTransactionCount', [eoa2, 'latest']))),
     to: to2, value: 1n, gasLimit: 21000n, maxFeePerGas: 2n * BigInt(head.baseFeePerGas) + 10n ** 9n, maxPriorityFeePerGas: 10n ** 9n });
-  let ecdsaRefused = '';
-  try { await rpc('eth_sendRawTransaction', [legacy]); } catch (e) { ecdsaRefused = e.message; }
-  e2e &&= !!ecdsaRefused;
+  const ecdsa = await nodeRefuses(() => rpc('eth_sendRawTransaction', [legacy]), RE_ECDSA_OFF);
+  const ecdsaRefused = ecdsa.msg;
+  e2e &&= ecdsa.ok;
   report('hegota (local geth): leanSPHINCS end to end: an account deployed by a funding key, a send through the public mempool, an EOA migration with ECDSA off, a send from it', e2e,
     `deploy ${Number(dep.gasUsed).toLocaleString()} gas, send ${Number(sentA.receipt.gasUsed ?? 0).toLocaleString()}, migration ${Number(migL.receipt?.gasUsed ?? 0).toLocaleString()}; old key: ${ecdsaRefused.slice(0, 40)}`);
 
@@ -732,13 +776,20 @@ async function hegotaLiveChecks() {
   const old0 = HG.leanSendTx({ chainId, account: dep.address, nonce: nA, publicKey: lk2.publicKey, maxPriorityFeePerGas: HG.PRIORITY_FEE,
     actions: [P.frame(P.MODE.SENDER, 0, to2, P.SEND_GAS, P.NEW_ACCOUNT_STATE_GAS, 1n, '0x')] });
   const oldTx = HG.signLeanClaim({ ...old0, maxFee: P.maxGas(old0) * (2n * BigInt(headA.baseFeePerGas) + HG.PRIORITY_FEE) }, lk2, 0);
-  let oldRefused = '';
-  try { await rpc('eth_sendRawTransaction', [P.raw(oldTx)]); } catch (e) { oldRefused = e.message; }
-  if (!oldRefused) { // taken into a pool: it must never be included
-    await new Promise((ok) => setTimeout(ok, 6000));
-    oldRefused = (await rpc('eth_getTransactionReceipt', [P.txHash(oldTx)])) ? '' : 'taken, never included';
+  const old = await nodeRefuses(() => rpc('eth_sendRawTransaction', [P.raw(oldTx)]), RE_OLD_KEY);
+  let oldRefused = old.msg; // the node's verdict, or why there is none
+  let oldOk = old.ok;
+  if (old.accepted) {
+    // taken into a pool: it must never be included. Judged only once the chain verifiably moved 3 blocks on: no receipt,
+    // and the account's nonce read at that block still unused
+    const from = BigInt(headA.number);
+    const moved = await chainMoved(rpc, from, 3);
+    const atHead = moved ? BigInt(await rpc('eth_blockNumber')) : null;
+    oldOk = moved && !(await rpc('eth_getTransactionReceipt', [P.txHash(oldTx)]))
+      && BigInt(await rpc('eth_getTransactionCount', [dep.address, '0x' + atHead.toString(16)])) === nA;
+    oldRefused = !moved ? 'inconclusive: the chain did not move' : oldOk ? `taken into the pool, not included in ${Number(atHead - from)} blocks` : 'included';
   }
-  rk &&= !!oldRefused;
+  rk &&= oldOk;
   const sentR = await LA.send({ to: to2, value: 7n });
   rk &&= sentR.ok === true;
   const fresh = HG.leanAccount({ rpc, chainId, address: dep.address, leanKey: lk2, mnemonic: words, accountIndex: 2,
@@ -747,7 +798,9 @@ async function hegotaLiveChecks() {
   const LC = HG.leanAccount({ rpc, chainId, address: eoa2, mnemonic: words, accountIndex: 3, journal, pollMs: 1000 });
   const rotC = await LC.rotate();
   rk &&= rotC.ok === true && rotC.epoch === 1 && (await LC.send({ to: to2, value: 1n })).ok === true;
-  rk &&= await throws(() => LB.send({ to: to2, value: 1n })) && await throws(() => LB.rotate());
+  const lbSend = await refusesWith(() => LB.send({ to: to2, value: 1n }), RE_KEY_GONE);
+  const lbRotate = await refusesWith(() => LB.rotate(), RE_ROTATION_NEEDS_WORDS);
+  rk &&= lbSend.ok && lbRotate.ok;
   rk &&= BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12354n;
   report('hegota (local geth): leanSPHINCS key rotation through the public mempool: the old key is refused, the new one sends, another journal finds it, a migrated address rotates too', rk,
     `rotation ${Number(rotA.receipt?.gasUsed ?? 0).toLocaleString()} gas (migrated ${Number(rotC.receipt?.gasUsed ?? 0).toLocaleString()}); old key: ${oldRefused.slice(0, 50)}`);
@@ -763,8 +816,8 @@ async function hegotaLiveChecks() {
   };
   const to3 = getAddress(hx(randomBytes(20)));
   const LF = HG.leanAccount({ rpc: flaky, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
-  const lostMsg = await throws(() => LF.send({ to: to3, value: 5n }));
-  let lr = lostMsg;
+  const lostMsg = await refusesWith(() => LF.send({ to: to3, value: 5n }), /network down \(test\)/);
+  let lr = lostMsg.ok;
   // while its receipt cannot be read (every receipt lookup fails), no fresh plan for that transfer escapes, even once the
   // account's nonce has moved past it
   const lostHash = (await journal.read()).lean['1337:2'].pending.slice(-1)[0]?.txHash;
@@ -804,8 +857,9 @@ async function hegotaLiveChecks() {
   if (!res3.ok) throw new Error(`setup: ${(await res3.json()).error}`);
   const funder3 = new Wallet(eoa3Key.privateKey);
   let sent = null;
-  const plainLost = await throws(() => HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: 7n, pollMs: 1000, tries: 0,
-    onSigned: (x) => { sent = x; } }));
+  const plainLostR = await refusesWith(() => HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: 7n, pollMs: 1000, tries: 0,
+    onSigned: (x) => { sent = x; } }), RE_WAIT_RAN_OUT);
+  const plainLost = plainLostR.ok;
   const settled = sent ? await HG.settlePlain({ rpc, chainId, sent, pollMs: 1000 }) : null;
   lr &&= plainLost && settled?.status === '0x1' && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 12n;
   const settledAgain = sent ? await HG.settlePlain({ rpc, chainId, sent, pollMs: 1000 }) : null; // asking again pays nothing more
@@ -826,6 +880,67 @@ async function hegotaLiveChecks() {
   lr &&= reopened.migrated === true && (await journal.read()).lean['1337:3'].migrated === true;
   report('hegota (local geth): a lost answer is reported, not repeated (leanSPHINCS send and plain transfer), and open() marks a migration again', lr,
     `one transfer each to ${to3.slice(0, 10)}…; migration ${reopened.migrated ? 'marked' : 'not marked'}`);
+
+  // a send past its deadline is filed expired only when a second read, the account's nonce at the head's own block,
+  // agrees that its nonce is unused. Seen through a node behind (an old nonce, no receipt) with the head from one ahead,
+  // an included send is filed nonce-passed; when that pinned read gets no answer nothing is decided; bytes whose nonce
+  // really is unused expire. The same for the LMS account's entries.
+  const exDone = await rpc('eth_getTransactionByHash', [sentR.receipt.transactionHash]); // included, nonce used
+  const exNonce = BigInt(exDone.nonce);
+  const freeNonce = BigInt(await rpc('eth_getTransactionCount', [dep.address, 'latest']));
+  const fakeHash = (n) => ethersKeccak(toUtf8Bytes(`qrac expiry test ${n} ${words.slice(0, 12)}`));
+  const exA = { nonce: exNonce.toString(), raw: '0x01', txHash: exDone.hash, status: 'signed', deadline: '1', createdAt: new Date().toISOString(), summary: 'expiry test A' };
+  const exB = { ...exA, txHash: fakeHash('B'), summary: 'expiry test B' };
+  const exC = { ...exA, nonce: freeNonce.toString(), txHash: fakeHash('C'), summary: 'expiry test C' };
+  await journal.update((j) => { j.lean['1337:2'].pending.push(exB); });
+  const quantity = (n) => '0x' + BigInt(n).toString(16);
+  const behind = (hidden, pinnedDown = false) => async (method, params) => {
+    if (method === 'eth_getTransactionReceipt' && hidden.includes(params[0])) return null; // a node behind: no receipt yet
+    if (method === 'eth_getTransactionCount' && params[1] === 'latest') return quantity(exNonce); // behind: nonce not used yet
+    if (method === 'eth_getTransactionCount' && pinnedDown) throw new Error('pinned read down (test)'); // no node verdict
+    return rpc(method, params);
+  };
+  const lean = (r) => HG.leanAccount({ rpc: r, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  const unreadB = await lean(behind([exB.txHash], true)).settle(); // B first: its pinned read fails
+  // by summary: entry A shares its hash with the real send's own entry
+  const findX = async (summary) => { const x = (await journal.read()).lean['1337:2']; return [...x.pending, ...(x.history || [])].find((y) => y.summary === summary); };
+  let ex = (await findX(exB.summary))?.status === 'signed' && unreadB.has(exB.txHash);
+  await journal.update((j) => {
+    j.lean['1337:2'].pending = j.lean['1337:2'].pending.filter((y) => y.txHash !== exB.txHash);
+    j.lean['1337:2'].pending.push(exA);
+  });
+  await lean(behind([exA.txHash])).settle();
+  const stA2 = (await findX(exA.summary))?.status;
+  ex &&= stA2 === 'nonce-passed';
+  await journal.update((j) => { j.lean['1337:2'].pending.push(exC); });
+  await lean(rpc).settle();
+  const stC = (await findX(exC.summary))?.status;
+  ex &&= stC === 'expired';
+  // the LMS account (nonce 1, nothing included): a pinned read showing its nonce used files nonce-passed, a pinned read
+  // with no answer decides nothing, and with the real node its unused nonce expires
+  const pNonce = BigInt(await rpc('eth_getTransactionCount', [env.account, 'latest']));
+  const lmsE = (n) => ({ ...e0, id: `expiry-test-${n}`, txHash: fakeHash(`L${n}`), raw: e0.raw || '0x01', status: 'signed', deadline: '1', nonce: pNonce.toString() });
+  await journal.update((j) => { j.log.push(lmsE(1)); });
+  const lmsAt = (pinned) => async (method, params) => {
+    if (method === 'eth_getTransactionCount' && params[1] !== 'latest') { if (pinned === 'down') throw new Error('pinned read down (test)'); return quantity(pNonce + 1n); }
+    return rpc(method, params);
+  };
+  const lmsAcct = (r) => HG.proofAccount({ rpc: r, chainId, address: env.account, mnemonic: words, journal, buildTree });
+  const lmsSt = async (n) => (await journal.read()).log.find((y) => y.id === `expiry-test-${n}`)?.status;
+  await lmsAcct(lmsAt('down')).settle();
+  ex &&= (await lmsSt(1)) === 'signed';
+  await lmsAcct(lmsAt('used')).settle();
+  ex &&= (await lmsSt(1)) === 'nonce-passed';
+  await journal.update((j) => { j.log.push(lmsE(2)); });
+  await lmsAcct(rpc).settle();
+  ex &&= (await lmsSt(2)) === 'expired';
+  await journal.update((j) => { // the test entries leave the journal
+    j.lean['1337:2'].pending = j.lean['1337:2'].pending.filter((y) => !String(y.summary).startsWith('expiry test'));
+    j.lean['1337:2'].history = (j.lean['1337:2'].history || []).filter((y) => !String(y.summary).startsWith('expiry test'));
+    j.log = j.log.filter((y) => !String(y.id).startsWith('expiry-test-'));
+  });
+  report('hegota (local geth): a send past its deadline is filed expired only when the nonce read at the head\'s own block agrees (leanSPHINCS and LMS)', ex,
+    `included send seen through a node behind: ${stA2}; unused nonce: ${stC}`);
 }
 
 (async () => {

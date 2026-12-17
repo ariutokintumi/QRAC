@@ -80,7 +80,7 @@ function shell() {
 
   const sw = document.createElement('div');
   sw.className = 'mode-switch';
-  sw.innerHTML = `<span data-l="dev">Dev</span><label class="switch"><input type="checkbox" id="modeToggle"><span class="slider"></span></label><span data-l="user">User</span>`;
+  sw.innerHTML = `<span data-l="dev">Dev</span><label class="switch"><input type="checkbox" id="modeToggle" aria-label="User mode"><span class="slider"></span></label><span data-l="user">User</span>`;
   document.body.appendChild(sw);
   sw.querySelector('#modeToggle').onchange = (e) => setMode(e.target.checked ? 'user' : 'dev');
 }
@@ -210,7 +210,7 @@ function walletHead(balance, address, badges, selectHtml = '') {
   return `${selectHtml}<div class="ua-balance">
       <div class="label">Balance</div>
       <div class="amount">${eth(balance)}<small>ETH</small></div>
-      <span class="ua-addr" id="uaAddr" title="Copy address">${short(address)} ⧉</span>
+      <button type="button" class="ua-addr" id="uaAddr" title="Copy address">${short(address)} ⧉</button>
     </div>
     <div class="ua-badges">${badges}</div>
     <div class="ua-actions">
@@ -232,7 +232,7 @@ function bindWalletHead(address, onPanel) {
 function selectSepolia(st, minted) {
   const a = st.account;
   return minted.length > 1
-    ? `<select class="ua-select" id="uaAcct">${minted.map((m) => `<option value="${esc(m.id)}" ${m.id === a.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.locked ? ' (locked)' : ''}</option>`).join('')}</select>`
+    ? `<select class="ua-select" id="uaAcct" aria-label="Account">${minted.map((m) => `<option value="${esc(m.id)}" ${m.id === a.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.locked ? ' (locked)' : ''}</option>`).join('')}</select>`
     : '';
 }
 function bindSelectSepolia() {
@@ -334,14 +334,14 @@ function panelSepolia(p, st, note = '') {
       <p class="ua-note">Send Sepolia ETH or tokens here. Only your post-quantum key can move them.</p></div>`;
     document.getElementById('uaCopy').onclick = (ev) => copy(a.address, ev.currentTarget);
   } else if (p === 'fund') {
-    el.innerHTML = `<div class="ua-panel"><label>Amount from your wallet (ETH)</label><input id="uaFundAmt" value="0.02">
+    el.innerHTML = `<div class="ua-panel"><label for="uaFundAmt">Amount from your wallet (ETH)</label><input id="uaFundAmt" value="0.02">
       <button class="ua-btn" id="uaFund">Add funds</button>${note}</div>`;
     document.getElementById('uaFund').onclick = (ev) => withBusy(ev.currentTarget, async () => {
       try { await API.fundCurrent(document.getElementById('uaFundAmt').value.trim()); panel = null; await render(); } catch (e) { panelSepolia('fund', st, errorBox(e)); }
     });
   } else if (p === 'send') {
-    el.innerHTML = `<div class="ua-panel"><label>To</label><input id="uaTo" placeholder="0x…">
-      <label>Amount (ETH)</label><input id="uaAmt" placeholder="0.001">
+    el.innerHTML = `<div class="ua-panel"><label for="uaTo">To</label><input id="uaTo" placeholder="0x…">
+      <label for="uaAmt">Amount (ETH)</label><input id="uaAmt" placeholder="0.001">
       <button class="ua-btn" id="uaSend">Sign and send</button>
       <p class="ua-note">Signed with a fresh one-time post-quantum key. Your wallet only delivers it (you will confirm the gas).</p>
       ${note}<div id="uaSendProg"></div></div>`;
@@ -491,14 +491,14 @@ function panelFrame(p, st, note = '') {
       <button class="ua-btn ghost" id="uaCopy">Copy address</button></div>`;
     document.getElementById('uaCopy').onclick = (ev) => copy(st.address, ev.currentTarget);
   } else if (p === 'fund') {
-    el.innerHTML = `<div class="ua-panel"><label>Amount from the devnet setup key (ETH)</label><input id="uaFundAmt" value="0.05">
+    el.innerHTML = `<div class="ua-panel"><label for="uaFundAmt">Amount from the devnet setup key (ETH)</label><input id="uaFundAmt" value="0.05">
       <button class="ua-btn" id="uaFund">Add funds</button>${note}</div>`;
     document.getElementById('uaFund').onclick = (ev) => withBusy(ev.currentTarget, async () => {
       try { await API.fund(document.getElementById('uaFundAmt').value.trim()); panel = null; await render(); } catch (e) { panelFrame('fund', st, errorBox(e)); }
     });
   } else if (p === 'send') {
-    el.innerHTML = `<div class="ua-panel"><label>To</label><input id="uaTo" value="${DEFAULT_TO}">
-      <label>Amount (ETH)</label><input id="uaAmt" value="0.000001">
+    el.innerHTML = `<div class="ua-panel"><label for="uaTo">To</label><input id="uaTo" value="${DEFAULT_TO}">
+      <label for="uaAmt">Amount (ETH)</label><input id="uaAmt" value="0.000001">
       <button class="ua-btn" id="uaSendF">Sign and send</button>
       <p class="ua-note">No wallet: the transaction carries only your post-quantum signature, and your account pays the gas.</p>
       ${note}<div id="uaSendProg"></div></div>`;
@@ -604,7 +604,7 @@ function accountSelect(st) {
   if (st.accounts.length < 2) return '';
   const opts = st.accounts.slice().sort((x, y) => x.accountIndex - y.accountIndex).map((m) => `<option value="${Number(m.accountIndex)}"
     ${m.id === st.account?.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.locked ? ' (locked)' : ''}</option>`).join('');
-  return `<select class="ua-select" id="uaAcctD">${opts}</select>`;
+  return `<select class="ua-select" id="uaAcctD" aria-label="Account">${opts}</select>`;
 }
 function bindAccountSelect() {
   const sel = document.getElementById('uaAcctD');
@@ -789,8 +789,8 @@ function panelDaisugi(p, st, note = '') {
       ${st.faucet ? `<a class="ua-btn ghost" href="${esc(st.faucet)}" target="_blank" rel="noopener">Open the Daisugi faucet</a>` : ''}</div>`;
     document.getElementById('uaCopy').onclick = (ev) => copy(st.address, ev.currentTarget);
   } else if (p === 'send') {
-    el.innerHTML = `<div class="ua-panel"><label>To</label><input id="uaTo" value="${DEFAULT_TO}">
-      <label>Amount (ETH)</label><input id="uaAmt" value="0.000001">
+    el.innerHTML = `<div class="ua-panel"><label for="uaTo">To</label><input id="uaTo" value="${DEFAULT_TO}">
+      <label for="uaAmt">Amount (ETH)</label><input id="uaAmt" value="0.000001">
       <button class="ua-btn" id="uaSendD">Sign and send</button>
       <p class="ua-note">No wallet: the transaction carries only your post-quantum signature, and your account pays the gas.</p>
       ${note}<div id="uaSendProg"></div></div>`;
@@ -926,7 +926,7 @@ async function createHegota(st, finish = null) {
     { t: 'Your 24 words', s: st.hasSeed ? 'ok' : 'run', sub: st.hasSeed ? 'already in this browser' : '' },
     { t: 'Free devnet ETH from QRAC.me' },
     { t: 'Your leanSPHINCS key and account', ...(finish ? { s: 'ok', sub: 'already on the devnet' } : {}) },
-    { t: 'Putting 0.05 devnet ETH in it' },
+    { t: 'Putting devnet ETH in it' }, // the amount shows once the page knows it
   ];
   let cur = st.hasSeed ? 1 : 0;
   let last = 0;
@@ -953,6 +953,8 @@ async function createHegota(st, finish = null) {
         draw(p >= 1);
       }
       if (s === 'fund') run(3);
+      if (s === 'fund-amount') { items[3].sub = `sending ${esc(eth(p, 6))} devnet ETH…`; draw(); }
+      if (s === 'funded') { items[3].sub = p != null ? `${esc(eth(p, 6))} devnet ETH added` : 'it already holds devnet ETH'; draw(); }
       if (s === 'ready') { items.forEach((it) => { it.s = 'ok'; }); draw(); }
     };
     await (finish ? API.finish(onStep, finish) : API.start(onStep));
@@ -962,6 +964,7 @@ async function createHegota(st, finish = null) {
     setTimeout(() => { if (!busy) render(); }, 1500); // not over another action started meanwhile
   } catch (e) {
     items[cur].s = 'bad';
+    if (cur === 3 && /^sending /.test(items[3].sub || '')) items[3].sub = 'stopped: see below (Continue checks first whether it went in)';
     viewCreateHegota(st, errorBox(e), items, `<button class="ua-btn" id="uaContinueH">Continue</button>${devModeLink()}`);
     const k = document.getElementById('uaContinueH');
     if (k) k.onclick = (ev) => withBusy(ev.currentTarget, async () => createHegota(await API.state(), finish));
@@ -972,7 +975,7 @@ function selectHegota(st) {
   if (st.accounts.length < 2) return '';
   const opts = st.accounts.slice().sort((x, y) => x.accountIndex - y.accountIndex).map((m) => `<option value="${Number(m.accountIndex)}"
     ${m.accountIndex === st.account.accountIndex ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.migrated ? ' (migrated)' : ''}</option>`).join('');
-  return `<select class="ua-select" id="uaAcctH">${opts}</select>`;
+  return `<select class="ua-select" id="uaAcctH" aria-label="Account">${opts}</select>`;
 }
 
 function viewWalletHegota(st) {
@@ -1026,8 +1029,8 @@ function panelHegota(p, st) {
     return;
   }
   if (p !== 'send') return;
-  el.innerHTML = `<div class="ua-panel"><label>To</label><input id="uaTo" value="${DEFAULT_TO}">
-    <label>Amount (ETH)</label><input id="uaAmt" value="0.0001">
+  el.innerHTML = `<div class="ua-panel"><label for="uaTo">To</label><input id="uaTo" value="${DEFAULT_TO}">
+    <label for="uaAmt">Amount (ETH)</label><input id="uaAmt" value="0.0001">
     <button class="ua-btn" id="uaSendH">Sign and send</button>
     <p class="ua-note">No wallet: the transaction carries only your leanSPHINCS signature, the protocol checks it, and your
       account pays the gas.</p><div id="uaSendProg"></div></div>`;

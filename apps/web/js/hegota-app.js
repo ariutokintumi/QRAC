@@ -431,7 +431,8 @@ async function fundFromSponsor() {
 // ---- one click: words, funding key, devnet ETH, key and account -------------------------------------------------------------
 
 /** Everything up to an account that can send. Each step is skipped when it is already done, so it can be pressed again.
- *  `onStep` (User mode) hears seed, sponsor, deploy, fund and ready (with the account number). */
+ *  `onStep` (User mode) hears seed, sponsor, deploy, fund, fund-amount and funded (see fundNew), and ready (with the
+ *  account number). */
 async function start(onStep = () => {}) {
   requireNet();
   const step = log;
@@ -479,10 +480,7 @@ async function start(onStep = () => {}) {
     onStep('fund');
     step('Step 4 of 4: putting devnet ETH in the account…');
     const rec = await recordOf(i);
-    if ((await balanceOf(rec.address)) === 0n) {
-      const left = await balanceOf(funder().address);
-      await fundRecord(rec, left >= START_AMOUNT + MIN_FUNDING * 2n ? START_AMOUNT : left / 2n);
-    }
+    await fundNew(rec, await balanceOf(funder().address), onStep);
     onStep('ready', i);
     return (`Done. Account ${i} is yours at ${rec.address}, with no ECDSA key over it. Send from it in section 3. Check that you `
       + 'have your seed file: some phone apps block the download, and "Download seed file" below gives it again.');
@@ -613,8 +611,8 @@ async function plainSend(to, amount) {
     }
   }
   if (done) {
-    return { already: true, hash: done.hash, text: `An earlier transfer of ${formatEther(BigInt(done.value))} ETH to this address, whose outcome `
-      + 'this page had not seen, was included. Nothing new was sent; press again to send more.' };
+    return { already: true, hash: done.hash, value: BigInt(done.value), text: `An earlier transfer of ${formatEther(BigInt(done.value))} ETH to `
+      + 'this address, whose outcome this page had not seen, was included. Nothing new was sent; press again to send more.' };
   }
   let mineHash = null;
   let r;
@@ -628,13 +626,31 @@ async function plainSend(to, amount) {
     throw e;
   }
   if (mineHash) plainDrop(mineHash);
-  return { already: false, hash: r.transactionHash, text: '' };
+  return { already: false, hash: r.transactionHash, value: amount, text: '' };
 }
 
 async function fundRecord(rec, amount) {
+  return (await fundRecordSent(rec, amount)).text;
+}
+async function fundRecordSent(rec, amount) {
   const r = await plainSend(rec.address, amount);
   if (!r.already) log(`funded ${rec.address} with ${formatEther(amount)} ETH (tx ${r.hash})`);
-  return r.text;
+  return r;
+}
+
+/** The last step of the one click: devnet ETH into an account that holds none, from the funding key (which holds `has`).
+ *  The amount depends on what that key holds, so `onStep` hears it once known: 'fund-amount' with the amount about to go,
+ *  then 'funded' with what went in (an earlier transfer this page had not seen can be the one), both in wei, or 'funded'
+ *  with null when the account already held devnet ETH and nothing was sent. */
+async function fundNew(rec, has, onStep) {
+  if ((await balanceOf(rec.address)) !== 0n) {
+    onStep('funded', null);
+    return;
+  }
+  const amount = has >= START_AMOUNT + MIN_FUNDING * 2n ? START_AMOUNT : has / 2n;
+  onStep('fund-amount', amount);
+  const r = await fundRecordSent(rec, amount);
+  onStep('funded', r.value);
 }
 
 async function forgetRecord() {
@@ -1074,12 +1090,12 @@ async function uaState() {
   return st;
 }
 
-/** One click, as the Start button: `onStep` hears seed, sponsor, deploy, fund, key-progress and ready. */
+/** One click, as the Start button: `onStep` hears seed, sponsor, deploy, fund, fund-amount, funded, key-progress and ready. */
 async function uaStart(onStep = () => {}) {
   return locked(async () => {
     S.onKeyProgress = (p) => onStep('key-progress', p);
     try {
-      await start((s, i) => { if (s === 'ready') S.uaIndex = i; onStep(s); });
+      await start((s, p) => { if (s === 'ready') S.uaIndex = p; onStep(s, p); });
     } finally {
       S.onKeyProgress = null;
       refresh().catch(() => {}); // Dev mode shows the same state when the person switches
@@ -1088,7 +1104,7 @@ async function uaStart(onStep = () => {}) {
 }
 
 /** The account in use is deployed but holds nothing (its setup stopped before the last step): fund it from the funding
- *  key, asking the sponsor first when that key is short. `onStep` hears sponsor, fund and ready. `target` pins the chain,
+ *  key, asking the sponsor first when that key is short. `onStep` hears sponsor, fund, fund-amount, funded and ready. `target` pins the chain,
  *  account number and address the person saw, through every retry: nothing goes to another account. */
 async function uaFinish(onStep = () => {}, target = null) {
   return locked(async () => {
@@ -1112,7 +1128,7 @@ async function uaFinish(onStep = () => {}, target = null) {
       has = await balanceOf(funder().address);
     }
     onStep('fund');
-    if ((await balanceOf(rec.address)) === 0n) await fundRecord(rec, has >= START_AMOUNT + MIN_FUNDING * 2n ? START_AMOUNT : has / 2n);
+    await fundNew(rec, has, onStep);
     onStep('ready');
     refresh().catch(() => {});
   });

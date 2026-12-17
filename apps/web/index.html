@@ -58,7 +58,7 @@
         <div class="row">
           <button id="btnNewSeed">Create new seed (downloads a seed file)</button>
           <button id="btnShowImport" class="secondary">Type / paste 24 words</button>
-          <label class="m0"><input type="file" id="fileSeed" accept=".json,.txt" class="hidden">
+          <label class="m0"><input type="file" id="fileSeed" accept=".json,.txt" class="file-pick">
             <span class="pill clickable">Import seed file…</span></label>
         </div>
         <div id="importBox" class="hidden">
@@ -278,7 +278,7 @@
       <label><input type="checkbox" id="chkAutoDownload"> Download the journal after every signature</label>
       <div class="row">
         <button id="btnDownloadJournal" class="secondary">Download journal</button>
-        <label class="secondary m0"><input type="file" id="fileJournal" accept=".json" class="hidden">
+        <label class="secondary m0"><input type="file" id="fileJournal" accept=".json" class="file-pick">
           <span class="pill clickable">Import journal…</span></label>
       </div>
       <label for="authImport">Paste an exported authorization (JSON) to deliver it with the connected wallet</label>

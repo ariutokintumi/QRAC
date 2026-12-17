@@ -186,7 +186,20 @@ function client(rpc, chainId) {
     nonce: async (a) => BigInt(await R('eth_getTransactionCount', [a, 'latest'])),
     async head() {
       const b = await R('eth_getBlockByNumber', ['latest', false]);
-      return { timestamp: BigInt(b.timestamp), baseFee: BigInt(b.baseFeePerGas || 0) };
+      return { timestamp: BigInt(b.timestamp), baseFee: BigInt(b.baseFeePerGas || 0), hash: b.hash || null };
+    },
+    /** Bytes of `nonce` from `a` past their deadline at head `h`: is that nonce still unused at that same block? One read
+     *  pinned to the head's own block by its hash (EIP-1898, canonical only), so a node behind for the nonce, another
+     *  ahead for the head, or one on another fork cannot together call an included send expired. true: unused then, and
+     *  the deadline has passed, so these bytes can never be included; false: the nonce was used by then (by these bytes
+     *  or others); null: no answer (or a node without that block), nothing is decided. */
+    async unusedAt(a, nonce, h) {
+      if (!h.hash) return null;
+      try {
+        return BigInt(await R('eth_getTransactionCount', [a, { blockHash: h.hash, requireCanonical: true }])) <= BigInt(nonce);
+      } catch {
+        return null;
+      }
     },
   };
 }
@@ -376,7 +389,11 @@ export function proofAccount({ rpc, chainId, address, mnemonic, accountIndex = 0
       } else if (e.raw && BigInt(e.nonce) < nonce) {
         patch = { status: 'nonce-passed', raw: null, note: 'the nonce moved on and no receipt was found yet: checked again later' };
       } else if (e.raw && e.deadline != null && BigInt(e.deadline) < h.timestamp) {
-        patch = { status: 'expired', raw: null, note: 'past its deadline: it can never be included now (the key stays used)' };
+        // a second read, pinned to the head's block, before calling it expired (the nonce read may come from a node behind)
+        const unused = await C.unusedAt(address, e.nonce, h);
+        if (unused === null) continue; // no answer: decide nothing
+        patch = unused ? { status: 'expired', raw: null, note: 'past its deadline: it can never be included now (the key stays used)' }
+          : { status: 'nonce-passed', raw: null, note: 'the nonce moved on and no receipt was found yet: checked again later' };
       }
       if (patch) {
         await journal.update((j) => {
@@ -919,8 +936,16 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     for (const p of open) {
       let r = null;
       try { r = await C.R('eth_getTransactionReceipt', [p.txHash]); } catch { unread.add(p.txHash); continue; } // no answer: decide nothing
-      const passed = p.raw && BigInt(p.nonce) < nonce;
-      const expired = p.raw && p.deadline != null && BigInt(p.deadline) < h.timestamp;
+      let passed = p.raw && BigInt(p.nonce) < nonce;
+      let expired = false;
+      if (!r && !passed && p.raw && p.deadline != null && BigInt(p.deadline) < h.timestamp) {
+        // past its deadline by this head: expired only if a second read, the nonce at the head's own block, agrees that
+        // its nonce is still unused (the nonce read above may come from a node behind, the head from one ahead)
+        const unused = await C.unusedAt(address, p.nonce, h);
+        if (unused === null) { unread.add(p.txHash); continue; } // no answer: decide nothing
+        if (unused) expired = true;
+        else passed = true; // used by then: checked again later as nonce-passed, since these bytes may be the ones included
+      }
       if (!r && !passed && !expired) continue;
       const st = r ? frameStatuses(r) : null;
       await J.note((lean) => {

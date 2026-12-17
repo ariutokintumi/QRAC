@@ -20,6 +20,25 @@ function report(name, ok, detail = '') {
 }
 const hx = (b) => hexlify(b);
 const by = (h) => getBytes(h);
+
+/** Load the User mode fixture in a hidden frame and wait for its result (at most 60 seconds: a background tab is slow). */
+function userModeFixture() {
+  return new Promise((resolve) => {
+    const f = document.createElement('iframe');
+    f.hidden = true;
+    f.title = 'User mode fixture';
+    const done = (r) => { clearInterval(t); f.remove(); resolve(r); };
+    const end = Date.now() + 60_000;
+    const t = setInterval(() => {
+      let r = null;
+      try { r = f.contentWindow?.UA_RESULT; } catch { r = { ok: false, detail: 'the fixture cannot be read' }; }
+      if (r) done(r);
+      else if (Date.now() > end) done({ ok: false, detail: 'the fixture gave no result in 60 s' });
+    }, 100);
+    f.src = 'test/user-mode.html';
+    document.body.appendChild(f);
+  });
+}
 const eq = (a, b) => hx(a) === (typeof b === 'string' ? b.toLowerCase() : hx(b));
 
 function treeInWorker(lmsType, otsType, I, seed) {
@@ -246,6 +265,10 @@ async function run() {
   try { mergeJournal(mine(), { version: 1, accounts: { '11155111:0': acct(0, pkA, 2, { address: '0x' + '22'.repeat(20) }) }, log: [] }); } catch { moved = true; }
   report('Journal import never unlocks, and locks on activity of another device', jOk && other && moved,
     'own backup, newer file, new account, another key, another address');
+
+  // User mode of the hegota page over a stand-in API (test/user-mode.html, no network): answers in reverse order
+  const ua = await userModeFixture();
+  report('User mode: a late answer never shows another account, and Send goes from the account on screen', ua.ok, ua.detail);
 
   summary.textContent = failed === 0 ? `All ${passed} checks passed` : `${failed} of ${passed + failed} checks FAILED`;
   summary.className = 'pill ' + (failed === 0 ? 'ok' : 'bad');

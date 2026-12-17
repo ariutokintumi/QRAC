@@ -39,7 +39,7 @@
     <h2>Start: your post-quantum account in one click</h2>
     <p class="small">Free, on a test network, with no wallet extension and no faucet. The button creates 24 words in this
       browser (your seed file downloads: keep it), gets 0.1 devnet ETH from QRAC.me, builds your leanSPHINCS key, and
-      deploys your account with 0.05 devnet ETH in it. It takes about a minute. Then send from it in section 3.</p>
+      deploys your account and puts devnet ETH in it (up to 0.05). It takes about a minute. Then send from it in section 3.</p>
     <div class="row"><button id="btnHStart">Create my post-quantum account</button></div>
     <p class="act hidden" id="hStartStep" data-notice role="status"></p>
   </section>
@@ -63,7 +63,7 @@
     <div class="row">
       <button id="btnHNewSeed" class="secondary">Create new seed (downloads a seed file)</button>
       <button id="btnHSeedDownload" class="secondary">Download seed file</button>
-      <label class="m0"><input type="file" id="hSeedFile" accept=".json,.txt" class="hidden"><span class="pill clickable">Import seed file…</span></label>
+      <label class="m0"><input type="file" id="hSeedFile" accept=".json,.txt" class="file-pick"><span class="pill clickable">Import seed file…</span></label>
     </div>
     <p class="act hidden" data-notice role="status"></p>
     <p class="small muted">The same 24 words as the other pages of this site. Each account number gives its own

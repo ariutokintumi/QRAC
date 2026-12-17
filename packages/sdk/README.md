@@ -261,13 +261,15 @@ these checks can no longer run; they are kept for reference.
 
 leanSPHINCS is checked against the specification's known answers, and the hegota-devnet-0 migrations and sends (LMS
 and leanSPHINCS) byte for byte against the Python reference, in every run. With `--hegota URL` and a local
-hegota-devnet-0 dev node (geth image `ethpandaops/geth:hegota-devnet-0` with `--dev`, chain id 1337 only), five more
+hegota-devnet-0 dev node (geth image `ethpandaops/geth:hegota-devnet-0` with `--dev`, chain id 1337 only), six more
 checks run against that real client: an LMS account (refused before a key is used, or by the node with `overLimit`);
 an LMS migration that passes the wallet and opcode-helper checks and stops before signing; leanSPHINCS end to end (an
 account deployed by a funding key, a send through the public mempool, a migration of a fresh EOA with ECDSA off, a
 send from it, and its old ECDSA key refused by the node); a leanSPHINCS key rotation (the old key refused, the new one
-sends, another journal finds it, a migrated address rotates too); and lost answers (a send and a plain transfer whose
-answer is lost are reported or settled, never paid twice, and `open()` marks a migration again).
+sends, another journal finds it, a migrated address rotates too); lost answers (a send and a plain transfer whose
+answer is lost are reported or settled, never paid twice, and `open()` marks a migration again); and expiry (a send is
+filed expired only when the nonce read at the head's own block shows it unused). A refusal counts only with the
+expected reason; an error with no verdict from the node fails the check as inconclusive.
 
 ```
 .venv\Scripts\python tools/sdk_test_server.py 8097 --hegota http://127.0.0.1:8547
