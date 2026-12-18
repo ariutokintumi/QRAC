@@ -26,6 +26,7 @@
     "./frame-sig": "./src/frametx-sig.js",
     "./frame-proof": "./src/frametx-proof.js",
     "./frame-claim": "./src/frametx-claim.js",
+    "./leansphincs160": "./src/leansphincs160.js",
     "./lms-worker": "./src/lms-worker.js"
   },
   "files": ["src", "README.md"],

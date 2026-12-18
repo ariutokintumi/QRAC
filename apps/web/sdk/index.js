@@ -1,6 +1,6 @@
 // @qrac/sdk: post-quantum (LMS, RFC 8554) accounts for Ethereum, without a build step.
 //
-//   import { bip39, keys, journal, seed, authorization, networks, relay, daisugi, hegota, frameSig, frameProof, frameClaim } from '@qrac/sdk';
+//   import { bip39, keys, journal, seed, authorization, networks, relay, daisugi, hegota, frameSig, frameProof, frameClaim, leanSphincs160 } from '@qrac/sdk';
 //
 // The signed domains ('QRAC.Authorization.v1', 'QRAC.FrameTx.v1', 'QRAC.FrameClaim.v1'), the derivation tags
 // ('QRAC/v1/...') and the seed file labels are frozen: changing them would change every account.
@@ -26,3 +26,4 @@ export * as eip1193 from './eip1193.js';
 export * as frameSig from './frametx-sig.js';
 export * as frameProof from './frametx-proof.js';
 export * as frameClaim from './frametx-claim.js'; // EIP-8141 as of 18 Dec 2026, planned for hegota-devnet-1
+export * as leanSphincs160 from './leansphincs160.js'; // leanSPHINCS:160-v1, the set the open EIPs PR 12932 proposes

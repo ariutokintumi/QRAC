@@ -13,7 +13,8 @@
 //     replacement, evidence of a used nonce);
 //   - a revert seen while waiting after a re-send is 'reverted' (QRAC-20261216-02);
 //   - the frame codec for EIP-8141 as of 18 Dec 2026 (frametx-claim.js, the text planned for hegota-devnet-1) against
-//     the EIP's 11 test vectors, PR 12932's mixed-signature vector (open), and cross-vectors from the Python reference.
+//     the EIP's 11 test vectors, PR 12932's mixed-signature vector (open), and cross-vectors from the Python reference;
+//   - leanSPHINCS:160-v1 (leansphincs160.js, the set of PR 12932) against ethereum/lean-sphincs's known answers.
 // Not here, and why:
 //   - the page's side of those findings: the funding loop that keeps the records and asks for consent, and the rotation
 //     re-confirmation (QRAC-20261215-02), live in js/hegota-app.js and need a browser;
@@ -29,6 +30,7 @@ const HG = await sdk('hegota.js');
 const LS = await sdk('leansphincs.js');
 const P = await sdk('frametx-proof.js');
 const FC = await sdk('frametx-claim.js');
+const L160 = await sdk('leansphincs160.js');
 const J = await sdk('journal.js');
 const E = await sdk('eth.js');
 
@@ -70,6 +72,42 @@ await guard('codec', async () => {
   if (!wrap) bad.push('encodeClaim length');
   report('frame codec (EIP-8141 as of 18 Dec 2026): SHAKE256 signature hash, length-prefixed claims, hashes, gas and HASCLAIM match the EIP vectors and the Python reference', !bad.length,
     bad.length ? `wrong: ${bad.join(', ')}` : `${vec.length} vectors (11 of the EIP, 1 of PR 12932), ${cross.length} cross-vectors`);
+});
+
+// ---- leanSPHINCS:160-v1 (the set the open EIPs PR 12932 proposes) against lean-sphincs's known answers
+await guard('lean160', async () => {
+  const kat = json('packages/sdk/test/leansphincs160-kat.json');
+  const hb = (x) => E.getBytes('0x' + x);
+  const sk = L160.keygen(hb(kat.seed), kat.profile_b);
+  let ok = E.hexlify(sk.publicKey).slice(2) === kat.publicKey && E.hexlify(sk.prf).slice(2) === kat.parts.prf
+    && L160.PROFILES.standard.b === 10 && L160.PROFILES.standard.limit === 130_687 && L160.PROFILES.automated.b === 20
+    && L160.PROFILES.automated.limit === 33_981_680 && L160.SIG === 6772;
+  const sig = L160.sign(sk, hb(kat.message));
+  ok &&= E.hexlify(sig).slice(2) === kat.signature;
+  ok &&= L160.verify(hb(kat.publicKey), hb(kat.message), hb(kat.signature))
+    && !L160.verify(hb(kat.publicKey), hb(kat.message).reverse(), hb(kat.signature))
+    && L160.verify(hb(kat.highPublicKey), hb(kat.message), hb(kat.highSignature))
+    && !L160.verify(hb(kat.rootBitPublicKey), hb(kat.message), hb(kat.rootBitSignature));
+  const hs = hb(kat.highSignature);
+  const at = L160.N + L160.K * (L160.A + 1) * L160.N + (4 + L160.V * L160.N + 5 * L160.N);
+  const sum376 = E.getBytes(E.concat([hs.subarray(0, at), hb(kat.sum376Wots), hs.subarray(at + 804)]));
+  ok &&= sum376.length === 6772 && !L160.verify(hb(kat.highPublicKey), hb(kat.message), sum376);
+  // the verifier input of PR 12932: 40 || 40 || pk || msg || signature, the message signed as it is
+  const msg = hb('ab'.repeat(40));
+  const claimSig = L160.signClaimMessage(sk, msg);
+  const input = E.getBytes(E.concat([Uint8Array.of(40, 40), sk.publicKey, msg, claimSig]));
+  ok &&= input.length === 6854 && L160.verifier(input) && !L160.verifier(E.getBytes(E.concat([Uint8Array.of(40, 32), input.subarray(2)])));
+  // the PR's own mixed-signature vector: its leanSPHINCS proof, made by the PR's reference, verifies here
+  const mixed = json('tools/tests/data/eip8141-pr12932-mixed-signatures-4cebdca7.json');
+  const ptx = FC.fromRaw(mixed.rawTransaction);
+  const i = ptx.frames.findIndex((f) => f.mode === FC.MODE.PROOF && f.data.startsWith('0x2828'));
+  const prSig = E.getBytes(FC.splitClaim(ptx.frames[i].data).proof);
+  ok &&= L160.verifier(E.getBytes(E.concat([FC.resolvedClaims(ptx)[i], prSig])));
+  // QRAC's own label: the same seed as the Python reference (tools/qrac/derive.py derive_leansphincs160_seed)
+  const bip39 = hb('408b285c123836004f4b8842c89324c1f01382450c0d439af345ba7fc49acf705489c6fc77dbd4e3dc1dd8cc6bc9f043db8ada1e243c4a0eafb290d399480840');
+  ok &&= E.hexlify(await L160.deriveSeed(bip39, 705632405, 2, 1)) === '0x16d437a083de285d8d43b57498143abcf5d27f2ea5fadf13d748438b46995731';
+  report('leanSPHINCS:160-v1: key, signature and verification match lean-sphincs 27c690a byte for byte; the verifier input of PR 12932; QRAC\'s own seed label', ok,
+    '40-byte key, 6,772-byte signature');
 });
 
 // ---- settlePlain: a revert seen while waiting after a re-send (QRAC-20261216-02)

@@ -221,9 +221,10 @@ one file with a path to its own copy.
 | `authorization` | The message a Sepolia `QRACAccount` checks (`QRAC.Authorization.v1`): execute, rotate, cancel |
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim |
+| `leanSphincs160` | leanSPHINCS:160-v1, the set the open EIPs PR 12932 proposes for `LEANSPHINCS_VERIFIER`: `keygen`, `sign`, `verify`, `signClaimMessage`, `verifier`, `deriveSeed`; 40-byte keys and messages, 6,772-byte signatures, 130,687 signing requests per standard key (repeats included); the claim key is the public key itself, so there is no `claimKey`; its own seed label `QRAC/v1/leansphincs160-seed` (no accounts on it yet) |
 | `frameClaim` | EIP-8141 as of 18 Dec 2026, the text planned for hegota-devnet-1: length-prefixed claims, the SHAKE256 signature hash, `HASCLAIM` on a claim in memory (encoding, hashes and gas; no accounts on it yet) |
 | `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `settlePlain`, `settlePlainAll` and `plainFundingPlan`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
-| `leanSphincs` | leanSPHINCS: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
+| `leanSphincs` | leanSPHINCS, the 144-bit set of hegota-devnet-0: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
 | `keccak` | Keccak-f[1600]: `keccak256` and `shake256` on bytes |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |
 | `daisugi` | `frameSigAccount`: the Daisugi flows (open, expectFunding, noteFunding, create, prepare, signAndSend, send, settle, state, restore); `findAccounts` (read only) |
@@ -247,7 +248,7 @@ one file with a path to its own copy.
 ## Tests
 
 The shared modules are byte-identical copies of the wallet's (`apps/web/js`), checked by `tools/tests/test_sdk.py`.
-Offline checks under Node.js 22.7 or later (no browser, no network, no install), from the repository root: `node packages/sdk/test/offline.mjs` (the `frameClaim` codec against EIP-8141's vectors, lost answers, funding transfers and a revert after a re-send, all against stand-in nodes).
+Offline checks under Node.js 22.7 or later (no browser, no network, no install), from the repository root: `node packages/sdk/test/offline.mjs` (the `frameClaim` codec against EIP-8141's vectors, `leanSphincs160` against ethereum/lean-sphincs's known answers, lost answers, funding transfers and a revert after a re-send, all against stand-in nodes).
 
 The SDK's own tests run in a browser against the same vectors as the Python references:
 

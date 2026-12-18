@@ -5,6 +5,7 @@ BIP-39 (24 words) and QRAC key derivation v1. Python reference for apps/web/js/b
     treeSeed = HMAC-SHA256(key = bip39Seed, "QRAC/v1/lms-seed" || 0x00 || ctx)
     I        = HMAC-SHA256(key = bip39Seed, "QRAC/v1/lms-I"    || 0x00 || ctx)[0:16]
     leanSeed = HMAC-SHA256(key = bip39Seed, "QRAC/v1/leansphincs-seed" || 0x00 || ctx)   (leanSPHINCS, 32 bytes)
+    lean160  = HMAC-SHA256(key = bip39Seed, "QRAC/v1/leansphincs160-seed" || 0x00 || ctx) (leanSPHINCS:160-v1, 32 bytes)
 """
 
 from __future__ import annotations
@@ -55,3 +56,10 @@ def derive_tree(bip39_seed: bytes, chain_id: int, account_index: int, epoch: int
 def derive_leansphincs_seed(bip39_seed: bytes, chain_id: int, account_index: int, epoch: int) -> bytes:
     """The 32-byte seed of the leanSPHINCS key of (chain, account, key epoch) (tools/qrac/leansphincs.py keygen)."""
     return hmac.new(bip39_seed, _ctx("leansphincs-seed", chain_id, account_index, epoch), hashlib.sha256).digest()
+
+
+def derive_leansphincs160_seed(bip39_seed: bytes, chain_id: int, account_index: int, epoch: int) -> bytes:
+    """The 32-byte seed of the leanSPHINCS:160-v1 key of (chain, account, key epoch) (tools/qrac/leansphincs160.py
+    keygen). Its own label: the 160-bit set is another key, never the same secret as a key of the 144-bit set. The label
+    belongs to leanSPHINCS:160-v1 only: any later parameter set gets another label."""
+    return hmac.new(bip39_seed, _ctx("leansphincs160-seed", chain_id, account_index, epoch), hashlib.sha256).digest()
