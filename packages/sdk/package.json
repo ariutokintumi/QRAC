@@ -43,5 +43,7 @@
     "directory": "packages/sdk"
   },
   "homepage": "https://qrac.me",
+  "author": "EVVM (https://evvm.org)",
+  "contributors": ["Germán Abal (https://x.com/ariutokintumi)"],
   "keywords": ["ethereum", "post-quantum", "lms", "rfc8554", "hash-based-signatures", "account-abstraction", "eip-8141"]
 }

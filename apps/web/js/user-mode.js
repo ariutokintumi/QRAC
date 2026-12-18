@@ -81,6 +81,7 @@ function shell() {
     </div>
     <p class="ua-foot">Post-quantum accounts for Ethereum · testnets only · <a data-go-dev>Advanced options (Dev mode)</a></p>
     <p class="ua-foot ua-credit">Open source (MIT) · <a href="https://github.com/ariutokintumi/QRAC" target="_blank" rel="noopener">GitHub</a> · Built by <a href="https://x.com/ariutokintumi" target="_blank" rel="noopener">Germán Abal (@ariutokintumi)</a></p>
+    <a class="ua-evvm" href="https://evvm.org" target="_blank" rel="noopener"><span>SDK &amp; Project by:</span><img src="${UP}assets/brand/evvm-logo-white.svg" alt="EVVM" width="168" height="42"></a>
   </div>`;
   document.body.prepend(app);
   app.querySelector('[data-go-dev]').onclick = () => setMode('dev');

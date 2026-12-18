@@ -4,7 +4,7 @@
 
 A post-quantum wallet for Ethereum that runs 100% in your browser, and an open SDK (in progress) so any wallet, dApp or agent can add post-quantum accounts.
 
-Website: **[qrac.me](https://qrac.me)** · Born at [ETHGlobal Mumbai 2026](https://ethglobal.com/showcase/qrac-me-byztf) in November 2026.
+Website: **[qrac.me](https://qrac.me)** · An [EVVM](https://evvm.org) project · Born at [ETHGlobal Mumbai 2026](https://ethglobal.com/showcase/qrac-me-byztf) in November 2026.
 
 Testnets only. Not audited.
 
@@ -141,7 +141,7 @@ QRAC.me is designed and maintained by one person, with AI coding assistants (Cla
 
 ## Support the project
 
-QRAC.me is a one-person, open-source (MIT) project and is open to grants and support. If you run a wallet, an event or a grant program and want to work on post-quantum accounts, contact ariutokintumi.eth.
+QRAC.me is an open-source (MIT) [EVVM](https://evvm.org) project, built by one person, and is open to grants and support. If you run a wallet, an event or a grant program and want to work on post-quantum accounts, contact ariutokintumi.eth.
 
 ## References
 
@@ -150,6 +150,12 @@ QRAC.me is a one-person, open-source (MIT) project and is open to grants and sup
 - [EIP-8141: Frame Transaction](https://eips.ethereum.org/EIPS/eip-8141)
 - [EIP-8250: keyed nonces for frame transactions](https://eips.ethereum.org/EIPS/eip-8250)
 - [ERC-1167: minimal proxy](https://eips.ethereum.org/EIPS/eip-1167)
+
+## SDK & Project by
+
+<a href="https://evvm.org"><picture><source media="(prefers-color-scheme: dark)" srcset="apps/web/assets/brand/evvm-logo-white.svg"><img src="apps/web/assets/brand/evvm-logo-black.png" width="160" alt="EVVM"></picture></a>
+
+QRAC.me, with its SDK (`@qrac/sdk`), is an [EVVM](https://evvm.org) project.
 
 ## License
 

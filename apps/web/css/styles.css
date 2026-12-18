@@ -168,3 +168,5 @@ table.results tr.bad td:nth-child(2) { color: var(--bad); font-weight: 600; }
 /* Site footer: project links and author, on every page. */
 .site-foot { margin: 32px 0 8px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 0.85rem; color: var(--muted); text-align: center; }
 .site-foot a { color: inherit; text-decoration: underline; }
+.site-foot a.evvm-credit { display: flex; flex-direction: column; align-items: center; gap: 6px; width: max-content; margin: 16px auto 4px; font-size: 0.75rem; text-decoration: none; }
+.site-foot a.evvm-credit img { display: block; width: 140px; height: auto; }

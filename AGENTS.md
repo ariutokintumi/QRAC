@@ -5,8 +5,9 @@ what the project is. This file covers how the code is organized and the rules a 
 
 ## The project in one paragraph
 
-QRAC.me is a post-quantum wallet for Ethereum that runs 100% in the browser, plus smart-account contracts and (in
-progress) an SDK. A 24-word BIP-39 seed derives LMS key trees (RFC 8554, H10/W4: 1,024 one-time keys per tree). Each
+QRAC.me, an [EVVM](https://evvm.org) project, is a post-quantum wallet for Ethereum that runs 100% in the browser, plus
+smart-account contracts and (in progress) an SDK. A 24-word BIP-39 seed derives LMS key trees (RFC 8554, H10/W4:
+1,024 one-time keys per tree). Each
 account is a smart account whose only owner is the tree root. Actions are signed with a one-time key and verified
 on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays the signed action and pays gas through
 `QRACAccount.submit()`. On EIP-8141 networks the account validates its own frame transaction.

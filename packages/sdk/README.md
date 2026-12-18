@@ -1,7 +1,7 @@
 # @qrac/sdk
 
 Post-quantum accounts for Ethereum, as a library: the same code that runs the [QRAC.me](https://qrac.me) wallet, for
-any wallet, dApp or agent that wants accounts whose only key is hash-based.
+any wallet, dApp or agent that wants accounts whose only key is hash-based. An [EVVM](https://evvm.org) project.
 
 - **LMS** ([RFC 8554](https://www.rfc-editor.org/rfc/rfc8554.html)), H10/W4: 1,024 one-time keys per tree, 2,508-byte
   signatures, security from SHA-256 only. Checked against the RFC test vectors and an independent Python reference.
@@ -295,3 +295,7 @@ hegota-devnet-0 page already does: the site serves a copy of `src/` in `apps/web
 `tools/sync_site_sdk.py`, and builds leanSPHINCS keys in a Web Worker).
 
 MIT license. Part of [QRAC.me](https://github.com/ariutokintumi/QRAC).
+
+SDK & Project by:
+
+<a href="https://evvm.org"><picture><source media="(prefers-color-scheme: dark)" srcset="../../apps/web/assets/brand/evvm-logo-white.svg"><img src="../../apps/web/assets/brand/evvm-logo-black.png" width="140" alt="EVVM"></picture></a>
