@@ -16,7 +16,7 @@ Open http://localhost:8080. The site opens in **User mode**, a simple wallet. Th
 
 ## 1. Self-test (30 seconds)
 
-Open `/test.html`. You should see "All 21 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encodings (Daisugi, and hegota-devnet-0 with proof frames) exactly like the Python references, and that importing a journal follows the key-safety rules (malformed files are refused, an import never unlocks an account, and activity of another device locks it). The last check runs User mode of the hegota-devnet-0 page over a stand-in with no network (`test/user-mode.html`): when answers come back in reverse order, the page never leaves on screen an account other than the last one chosen, an open Send form goes away when the account changes, and Send goes from the account on screen.
+Open `/test.html`. You should see "All 21 checks passed". It checks that this browser computes SHA-256, LMS (including the official RFC 8554 Test Case 2), BIP-39, key derivation, the authorization message and the frame transaction encodings (Daisugi, and hegota-devnet-0 with proof frames) exactly like the Python references, and that importing a journal follows the key-safety rules (malformed files are refused, an import never unlocks an account, and activity of another device locks it). The last check runs User mode of the hegota-devnet-0 page over a stand-in with no network (`test/user-mode.html`): when answers come back in reverse order, the page never leaves on screen an account other than the last one chosen; while another account loads, the previous one's wallet (Send, Copy, Finish setup) is gone; Send goes from the account on screen; and the visitor's stored Dev/User choice is never read or written (the fixture keeps it in memory).
 
 ## 2. User mode (the simple wallet)
 
@@ -124,7 +124,9 @@ fresh EOA migrates (ECDSA off for good) and sends with leanSPHINCS, and the node
 accounts rotate to key 1 of the same words (one transaction, both keys sign, through the public mempool): the node
 refuses a send signed by the old key, the new key sends, and a journal that never saw the rotation finds the new key.
 Then lost answers: a leanSPHINCS send and a plain transfer whose answer is lost are reported or settled, never paid
-twice, and `open()` marks a migration again when its record lost the mark. Last, a send past its deadline is filed
+twice, and `open()` marks a migration again when its record lost the mark. A send whose receipt does not show, however
+long, holds the same transfer until its receipt shows or the person agrees to send again; a plain transfer whose nonce
+was used is called dead only next to the transfer of that nonce that has a receipt. Last, a send past its deadline is filed
 expired only when the account's nonce read at the head's own block shows it unused (a node behind cannot make an
 included send look expired). A refusal counts only with the expected reason: the node's own verdict, or the SDK's
 message; an error with no verdict from the node (no answer, a gateway) fails the check as inconclusive, and bytes a

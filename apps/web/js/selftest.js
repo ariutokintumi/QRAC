@@ -268,7 +268,7 @@ async function run() {
 
   // User mode of the hegota page over a stand-in API (test/user-mode.html, no network): answers in reverse order
   const ua = await userModeFixture();
-  report('User mode: a late answer never shows another account, and Send goes from the account on screen', ua.ok, ua.detail);
+  report('User mode: a late answer never shows another account, switching clears the previous wallet, Send goes from the account on screen, the stored mode is untouched', ua.ok, ua.detail);
 
   summary.textContent = failed === 0 ? `All ${passed} checks passed` : `${failed} of ${passed + failed} checks FAILED`;
   summary.className = 'pill ' + (failed === 0 ? 'ok' : 'bad');

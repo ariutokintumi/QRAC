@@ -23,7 +23,14 @@ function eth(v, digits = 4) {
   if (n < 0.0001) return '<0.0001';
   return n.toLocaleString(undefined, { maximumFractionDigits: digits });
 }
-const getMode = () => { try { return localStorage.getItem(MODE_KEY) || 'user'; } catch { return 'user'; } };
+// the self-test fixture (test/user-mode.html, body data-mode-store="memory") keeps the mode in memory: a test never
+// reads or writes the visitor's stored choice
+const MEMORY_MODE = document.body.dataset.modeStore === 'memory';
+let memoryMode = 'user';
+const getMode = () => {
+  if (MEMORY_MODE) return memoryMode;
+  try { return localStorage.getItem(MODE_KEY) || 'user'; } catch { return 'user'; }
+};
 const view = () => document.getElementById('uaView');
 const errorBox = (e) => `<div class="ua-error">${esc(API?.explain ? API.explain(e) : (e?.message || e))}</div>`;
 const steps = (n) => `<div class="ua-steps">${[1, 2, 3].map((i) => `<i class="${i <= n ? 'on' : ''}"></i>`).join('')}</div>`;
@@ -86,7 +93,8 @@ function shell() {
 }
 
 function setMode(m) {
-  try { localStorage.setItem(MODE_KEY, m); } catch { /* private mode */ }
+  if (MEMORY_MODE) memoryMode = m;
+  else try { localStorage.setItem(MODE_KEY, m); } catch { /* private mode */ }
   apply(m);
 }
 
@@ -235,9 +243,25 @@ function selectSepolia(st, minted) {
     ? `<select class="ua-select" id="uaAcct" aria-label="Account">${minted.map((m) => `<option value="${esc(m.id)}" ${m.id === a.id ? 'selected' : ''}>Account #${Number(m.accountIndex)} · ${esc(short(m.address))}${m.locked ? ' (locked)' : ''}</option>`).join('')}</select>`
     : '';
 }
+/** Switching accounts: the previous account's whole wallet goes away at once (Copy, Finish, Send and every other action);
+ *  only the selector stays, so nothing can act on that account while the new one loads. Under an action the switch waits. */
+function switchAccount(sel, label, select) {
+  sel.onchange = async () => {
+    if (busy) { const d = [...sel.options].find((o) => o.defaultSelected); if (d) sel.value = d.value; return; } // not under an action
+    panel = null;
+    for (const el of [...view().children]) if (el !== sel) el.remove();
+    view().insertAdjacentHTML('beforeend', `<p class="ua-empty" role="status">Loading ${esc(label(sel))}…</p>`);
+    try { await select(sel.value); } finally {
+      await render();
+      // the keyboard comes back to the selector only if the new view took focus away (not from a field in use)
+      if (!document.activeElement || document.activeElement === document.body) document.getElementById(sel.id)?.focus();
+    }
+  };
+}
+
 function bindSelectSepolia() {
   const sel = document.getElementById('uaAcct');
-  if (sel) sel.onchange = async () => { panel = null; try { await API.selectAccount(sel.value); } finally { render(); } };
+  if (sel) switchAccount(sel, () => 'the account', (v) => API.selectAccount(v));
 }
 
 function viewWalletSepolia(st, minted) {
@@ -608,7 +632,7 @@ function accountSelect(st) {
 }
 function bindAccountSelect() {
   const sel = document.getElementById('uaAcctD');
-  if (sel) sel.onchange = async () => { panel = null; await API.selectIndex(Number(sel.value)); render(); };
+  if (sel) switchAccount(sel, (x) => `account #${Number(x.value)}`, (v) => API.selectIndex(Number(v)));
 }
 
 function viewLockedDaisugi(st) {
@@ -967,7 +991,19 @@ async function createHegota(st, finish = null) {
     if (cur === 3 && /^sending /.test(items[3].sub || '')) items[3].sub = 'stopped: see below (Continue checks first whether it went in)';
     viewCreateHegota(st, errorBox(e), items, `<button class="ua-btn" id="uaContinueH">Continue</button>${devModeLink()}`);
     const k = document.getElementById('uaContinueH');
-    if (k) k.onclick = (ev) => withBusy(ev.currentTarget, async () => createHegota(await API.state(), finish));
+    if (k) {
+      k.onclick = (ev) => withBusy(ev.currentTarget, async () => {
+        const now = await API.state();
+        // the account in use is no longer the one this setup was finishing: back to its wallet, nothing is sent
+        if (finish && now.account && Number(now.account.accountIndex) !== Number(finish.accountIndex)) {
+          hegotaNote = `<p class="ua-note">The account in use changed: the setup of account #${Number(finish.accountIndex)} was not continued.</p>`;
+          panel = null;
+          await render();
+          return;
+        }
+        await createHegota(now, finish);
+      });
+    }
   }
 }
 
@@ -998,14 +1034,7 @@ function viewWalletHegota(st) {
   if (f) f.onclick = (ev) => withBusy(ev.currentTarget, () => createHegota(st, { chainId: st.chainId, accountIndex: a.accountIndex, address: a.address }));
   const sel = document.getElementById('uaAcctH');
   if (sel) {
-    sel.onchange = async () => {
-      if (busy) { sel.value = String(a.accountIndex); return; } // not under an action
-      panel = null;
-      const open = document.getElementById('uaPanel');
-      if (open) open.innerHTML = ''; // a Send form of the previous account cannot be pressed while the new one loads
-      await API.selectIndex(Number(sel.value));
-      render();
-    };
+    switchAccount(sel, (x) => `account #${Number(x.value)}`, (v) => API.selectIndex(Number(v)));
   }
   document.getElementById('uaSeedH').onclick = () => API.downloadSeed().catch((e) => view().insertAdjacentHTML('beforeend', errorBox(e)));
   document.getElementById('uaMigH').onclick = () => {

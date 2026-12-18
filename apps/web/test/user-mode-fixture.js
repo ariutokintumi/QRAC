@@ -1,13 +1,27 @@
 // A fixture of the site self-test (test.html): User mode of the hegota page over a stand-in API, with no network. It
 // checks that answers coming back in reverse order never leave on screen an account other than the last one chosen (a
-// late failure included), that switching accounts removes an open Send form at once, and that Send goes with the
-// chain, number and address on screen. The result is left in window.UA_RESULT ({ ok, detail }).
+// late failure included), that switching accounts removes the previous account's whole wallet at once (Send, Copy and
+// Finish setup) while the new one loads, that Send goes with the chain, number and address on screen, and that the
+// visitor's stored mode choice is never written (the page keeps it in memory: body data-mode-store="memory"). The
+// result is left in window.UA_RESULT ({ ok, detail }).
 const MODE_KEY = 'qrac.v1.uimode';
 const CHAIN = 705632405;
 const ACCTS = [0, 1, 2].map((i) => ({ accountIndex: i, address: `0x${String(i + 1).repeat(40)}`, migrated: false }));
 let cur = 0;
+const BALANCES = [10n ** 17n, 10n ** 17n, 0n]; // account 2 holds nothing: its wallet shows "Finish setup"
 const delays = []; // one per state() call, in order: { ms, fail }
 const sent = [];
+const finished = [];
+// any read or write of the stored mode choice is recorded (writes are blocked): the test must make none, so a test left
+// early or a change in another tab has nothing to undo
+const modeWrites = [];
+const modeReads = [];
+const realGet = Storage.prototype.getItem;
+const realSet = Storage.prototype.setItem;
+const realRemove = Storage.prototype.removeItem;
+Storage.prototype.getItem = function getItem(k) { if (k === MODE_KEY) modeReads.push(k); return realGet.call(this, k); };
+Storage.prototype.setItem = function setItem(k, v) { if (k === MODE_KEY) { modeWrites.push(k); return undefined; } return realSet.call(this, k, v); };
+Storage.prototype.removeItem = function removeItem(k) { if (k === MODE_KEY) { modeWrites.push(k); return undefined; } return realRemove.call(this, k); };
 const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 window.QRACHAPI = {
@@ -16,10 +30,11 @@ window.QRACHAPI = {
     const d = delays.shift() || { ms: 0 };
     await wait(d.ms);
     if (d.fail) throw new Error('state failed (test)');
-    return { live: true, chainId: CHAIN, hasSeed: true, seedId: 'test', accounts: ACCTS, account: ACCTS[at], balance: 10n ** 17n,
+    return { live: true, chainId: CHAIN, hasSeed: true, seedId: 'test', accounts: ACCTS, account: ACCTS[at], balance: BALANCES[at],
       log: [], faucet: '' };
   },
   async selectIndex(i) { cur = i; },
+  async finish(onStep, pin) { finished.push(pin); },
   async send(to, amount, onStep, pin) {
     sent.push(pin);
     return { hash: `0x${'0'.repeat(64)}`, block: 1n, ok: true };
@@ -87,22 +102,33 @@ async function run() {
   out.push(`Send form ${removed ? 'removed on switching' : 'left open'}`);
   // Send carries the account on screen
   ok &&= press(sendButton()) && await until(() => document.getElementById('uaSendH'));
-  if (press(document.getElementById('uaSendH'))) await until(() => sent.length);
+  if (press(document.getElementById('uaSendH'))) await until(() => sent.length && !document.getElementById('uaSendH')?.disabled); // the send is over
   const pin = sent[0];
   const pinned = !!pin && String(pin.chainId) === String(CHAIN) && pin.accountIndex === 2 && pin.address === ACCTS[2].address;
   ok &&= pinned;
   out.push(`Send pinned to ${pin ? `account ${pin.accountIndex}` : 'nothing'}`);
+  // account 2 shows Copy (the address chip) and Finish setup; while a switch to account 0 loads, neither is there to press
+  const before = !!document.getElementById('uaAddr') && !!document.getElementById('uaFinishH');
+  delays.push({ ms: 400 });
+  const gone = before && choose(0) && !document.getElementById('uaAddr') && !document.getElementById('uaFinishH')
+    && !document.getElementById('uaPanel') && /Loading account #0/.test(document.getElementById('uaView').textContent);
+  const loaded = await until(() => shows(0));
+  ok &&= gone && loaded && finished.length === 0;
+  out.push(`Copy and Finish ${!before ? 'not shown before switching' : gone ? 'gone while switching' : 'still there while switching'}`);
+  // the Dev/User switch changes the mode in memory only: the stored choice is never written
+  const t = document.getElementById('modeToggle');
+  let switched = false;
+  if (t) {
+    t.click();
+    const dev = document.body.classList.contains('mode-dev');
+    t.click();
+    switched = dev && document.body.classList.contains('mode-user');
+  }
+  ok &&= switched && modeWrites.length === 0 && modeReads.length === 0;
+  out.push(`stored mode reads ${modeReads.length}, writes ${modeWrites.length}`);
   return { ok, detail: out.join('; ') };
 }
 
-// User mode draws only in User mode (its default when storage is blocked); the visitor's choice comes back after
-let before;
-let saved = false;
-try {
-  before = localStorage.getItem(MODE_KEY);
-  localStorage.setItem(MODE_KEY, 'user');
-  saved = true;
-} catch { /* storage blocked: User mode is the default */ }
 import('../js/user-mode.js')
   .then(() => {
     const note = document.getElementById('fixtureNote'); // the "nothing here is real" line goes on top of the wallet view
@@ -110,12 +136,4 @@ import('../js/user-mode.js')
     return run();
   })
   .catch((e) => ({ ok: false, detail: String(e?.message || e) }))
-  .then((r) => {
-    if (saved) {
-      try {
-        if (before === null) localStorage.removeItem(MODE_KEY);
-        else localStorage.setItem(MODE_KEY, before);
-      } catch { /* nothing to restore */ }
-    }
-    window.UA_RESULT = r;
-  });
+  .then((r) => { window.UA_RESULT = r; });

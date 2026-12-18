@@ -62,12 +62,16 @@ const RE_FORGED = /LeafAlreadyUsed\(/; // node: the contract refuses a signature
 const RE_TOO_MANY = /^rejected$/; // provider: the wallet's own refusal (4001), not a transport error
 const RE_WAIT_RAN_OUT = /^transaction 0x[0-9a-f]{64} is not included yet$/; // SDK: no receipt within the tries given
 const sleepMs = (ms) => new Promise((ok) => setTimeout(ok, ms));
-// the chain moved `blocks` blocks past `from` (verified on the node), within `ms`; false if it did not
+// the first block the node shows at least `blocks` past `from`, within `ms` ({ number, hash }, read in one answer, so
+// later reads can be pinned to it); null if the chain did not get there
 async function chainMoved(rpc, from, blocks = 2, ms = 30_000) {
   for (const end = Date.now() + ms; Date.now() < end; await sleepMs(500)) {
-    try { if (BigInt(await rpc('eth_blockNumber')) >= from + BigInt(blocks)) return true; } catch { /* asked again */ }
+    try {
+      const b = await rpc('eth_getBlockByNumber', ['latest', false]);
+      if (b && BigInt(b.number) >= from + BigInt(blocks)) return { number: BigInt(b.number), hash: b.hash };
+    } catch { /* asked again */ }
   }
-  return false;
+  return null;
 }
 
 function treeInWorker(lmsType, otsType, I, seed) {
@@ -780,14 +784,23 @@ async function hegotaLiveChecks() {
   let oldRefused = old.msg; // the node's verdict, or why there is none
   let oldOk = old.ok;
   if (old.accepted) {
-    // taken into a pool: it must never be included. Judged only once the chain verifiably moved 3 blocks on: no receipt,
-    // and the account's nonce read at that block still unused
-    const from = BigInt(headA.number);
-    const moved = await chainMoved(rpc, from, 3);
-    const atHead = moved ? BigInt(await rpc('eth_blockNumber')) : null;
-    oldOk = moved && !(await rpc('eth_getTransactionReceipt', [P.txHash(oldTx)]))
-      && BigInt(await rpc('eth_getTransactionCount', [dep.address, '0x' + atHead.toString(16)])) === nA;
-    oldRefused = !moved ? 'inconclusive: the chain did not move' : oldOk ? `taken into the pool, not included in ${Number(atHead - from)} blocks` : 'included';
+    // taken into a pool: it must never be included. Counted from the block the node shows once it accepted the bytes:
+    // three blocks later (one block read in one answer), no receipt, and the account's nonce read at that same block (by
+    // its hash) still unused. Anything the node does not answer is inconclusive, never a pass
+    let from = null;
+    try { from = BigInt(await rpc('eth_blockNumber')); } catch { from = null; }
+    if (from != null && from < BigInt(headA.number)) from = null; // a node behind the one read before signing: inconclusive
+    const at = from == null ? null : await chainMoved(rpc, from, 3);
+    let receipt;
+    let nonceAt;
+    try {
+      receipt = at ? await rpc('eth_getTransactionReceipt', [P.txHash(oldTx)]) : undefined;
+      nonceAt = at ? BigInt(await rpc('eth_getTransactionCount', [dep.address, { blockHash: at.hash, requireCanonical: true }])) : null;
+    } catch { nonceAt = null; }
+    oldOk = !!at && receipt === null && nonceAt === nA;
+    oldRefused = receipt ? 'included'
+      : (!at || nonceAt == null) ? 'inconclusive: the chain did not move, or the node did not answer for that block'
+        : nonceAt === nA ? `taken into the pool, not included in the ${Number(at.number - from)} blocks after it was accepted` : 'nonce used by then';
   }
   rk &&= oldOk;
   const sentR = await LA.send({ to: to2, value: 7n });
@@ -827,9 +840,8 @@ async function hegotaLiveChecks() {
     return rpc(method, params);
   };
   const LR = HG.leanAccount({ rpc: noReceipts, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
-  let held = '';
-  try { const p = await LR.prepare({ to: to3, value: 5n }); held = p.tx ? 'a fresh plan escaped' : 'other plan'; } catch (e) { held = e.message; }
-  lr &&= /outcome is not known yet/.test(held);
+  const heldCode = async (A) => { try { const p = await A.prepare({ to: to3, value: 5n }); return p.tx ? 'a fresh plan escaped' : 'other plan'; } catch (e) { return e.code || e.message; } };
+  lr &&= (await heldCode(LR)) === 'outcome-unknown';
   // the same when that send was already filed as nonce-passed more than 2 minutes ago: time alone does not release it
   // while its receipt cannot be read
   await journal.update((j) => {
@@ -837,9 +849,39 @@ async function hegotaLiveChecks() {
     if (x) Object.assign(x, { status: 'nonce-passed', raw: null, passedAt: Date.now() - 130_000 });
   });
   lr &&= (await journal.read()).lean['1337:2'].pending.find((y) => y.txHash === lostHash)?.status === 'nonce-passed';
-  let held2 = '';
-  try { const p = await LR.prepare({ to: to3, value: 5n }); held2 = p.tx ? 'a fresh plan escaped' : 'other plan'; } catch (e) { held2 = e.message; }
-  lr &&= /outcome is not known yet/.test(held2);
+  lr &&= (await heldCode(LR)) === 'outcome-unknown';
+  // a receipt delayed beyond every limit: a node that answers "no receipt" (it is behind), for an entry filed
+  // nonce-passed and signed more than a day ago. Still held; only the person's consent (sendAgain) plans a new send,
+  // and that consent is recorded, so the earlier send holds no more
+  const hidden = async (method, params) => (method === 'eth_getTransactionReceipt' && params[0] === lostHash ? null : rpc(method, params));
+  const LH = HG.leanAccount({ rpc: hidden, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  const lostEntry = () => journal.read().then((j) => j.lean['1337:2'].pending.find((y) => y.txHash === lostHash));
+  const created0 = (await lostEntry())?.createdAt;
+  await journal.update((j) => {
+    const x = j.lean['1337:2'].pending.find((y) => y.txHash === lostHash);
+    if (x) Object.assign(x, { createdAt: new Date(Date.now() - 25 * 3600_000).toISOString(), passedAt: Date.now() - 25 * 3600_000 });
+  });
+  const longHeld = await heldCode(LH);
+  const heldMarked = !!(await lostEntry())?.heldAt;
+  const consented = await LH.prepare({ to: to3, value: 5n, sendAgain: true });
+  const afterConsent = await LH.prepare({ to: to3, value: 5n });
+  lr &&= longHeld === 'outcome-unknown' && heldMarked && !!consented.tx && !!(await lostEntry())?.sendAgainAt && !!afterConsent.tx;
+  // without that consent, a send held that long is reported when its receipt shows (here: a node that has it), not
+  // signed again, even though it was signed more than a day ago
+  await journal.update((j) => {
+    const x = j.lean['1337:2'].pending.find((y) => y.txHash === lostHash);
+    if (x) delete x.sendAgainAt;
+  });
+  let late = null;
+  for (let t = 0; t < 20 && !(late && late.reported); t++) {
+    late = await LF.prepare({ to: to3, value: 5n });
+    if (!late.reported) await new Promise((ok) => setTimeout(ok, 1000));
+  }
+  lr &&= late?.reported === lostHash;
+  await journal.update((j) => { // back as it was: the rest of this check reads the same entry
+    const x = [...j.lean['1337:2'].pending, ...(j.lean['1337:2'].history || [])].find((y) => y.txHash === lostHash);
+    if (x) { x.createdAt = created0; delete x.heldAt; }
+  });
   let rep = null;
   for (let t = 0; t < 20 && !(rep && rep.reported); t++) { // until the node shows it included
     await new Promise((ok) => setTimeout(ok, 1000));
@@ -871,9 +913,21 @@ async function hegotaLiveChecks() {
   const bigRefused = await HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: all3, pollMs: 1000, tries: 3,
     onSigned: (x) => { big = x; } }).then(() => '', (e) => e.code || 'other');
   const bigSettle = big ? await HG.settlePlain({ rpc, chainId, sent: big, pollMs: 200, tries: 3 }).then(() => '', (e) => e.code || 'other') : 'none';
-  const atNonce = big ? await HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: 3n, pollMs: 1000, nonce: big.nonce }) : null;
+  let atSent = null;
+  const atNonce = big ? await HG.sendPlain({ rpc, chainId, wallet: funder3, to: to3, value: 3n, pollMs: 1000, nonce: big.nonce,
+    onSigned: (x) => { atSent = x; } }) : null;
   const bigAfter = big ? await HG.settlePlain({ rpc, chainId, sent: big, pollMs: 200 }).then(() => '', (e) => e.code || 'other') : 'none';
   lr &&= bigRefused === 'refused' && bigSettle === 'refused' && atNonce?.status === '0x1' && bigAfter === 'nonce-used'
+    && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 15n;
+  // a used nonce alone does not say which transfer took it: settlePlainAll calls the refused bytes dead only next to the
+  // transfer of that nonce that has a receipt; alone they are 'unknown'. So is a transfer that was included while a node
+  // behind answers "no receipt" past every extra read (a receipt delayed beyond both limits)
+  const codes = async (sents, r = rpc) => (await HG.settlePlainAll({ rpc: r, chainId, sents, pollMs: 200 })).map((o) => (o.receipt ? 'included' : o.code)).join();
+  const alone = big ? await codes([big]) : 'none';
+  const withEvidence = big && atSent ? await codes([big, atSent]) : 'none';
+  const hideSent = async (method, params) => (method === 'eth_getTransactionReceipt' && params[0] === sent?.hash ? null : rpc(method, params));
+  const delayed = sent ? await codes([sent], hideSent) : 'none';
+  lr &&= alone === 'unknown' && withEvidence === 'nonce-used,included' && delayed === 'unknown'
     && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 15n;
   await journal.update((j) => { delete j.lean['1337:3'].migrated; });
   const reopened = await HG.leanAccount({ rpc, chainId, address: eoa2, mnemonic: words, accountIndex: 3, journal, wallet: env2.wallet, pollMs: 1000 }).open();
