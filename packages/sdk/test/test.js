@@ -654,8 +654,26 @@ async function hegotaChecks() {
   const raw0 = '0x02f86b8205390580843b9aca0082520894' + '11'.repeat(20) + '0180c0';
   const sentStub = { from: getAddress('0x' + '22'.repeat(20)), nonce: '5', to: null, value: '1', raw: raw0, hash: ethersKeccak(raw0) };
   const code16 = await HG.settlePlain({ rpc: stub, chainId: 1337, sent: sentStub, pollMs: 1, tries: 3 }).then(() => 'none', (e) => e.code || e.message);
-  report('hegota: settlePlain classifies a revert seen while it waits after a re-send as reverted (stand-in node)', code16 === 'reverted' && sends === 1,
-    `${code16}, ${sends} re-send`);
+  // what those results mean for a new funding transfer (no network): only unknown transfers to the same recipient need
+  // consent, naming exactly them; a transfer to another recipient is kept and does not stop it; consent drops no record
+  // (a failed replacement leaves them all to be checked again); an unknown transfer that was not shown is caught
+  const X = getAddress('0x' + '33'.repeat(20));
+  const Y = getAddress('0x' + '44'.repeat(20));
+  const F = getAddress('0x' + '22'.repeat(20));
+  const u = (hash, to, nonce) => ({ sent: { hash, to, nonce: String(nonce), from: F, value: '1', raw: '0x' }, code: 'unknown' });
+  const two = [u('0xaa', X, 1), u('0xbb', Y, 2)];
+  const fp = HG.plainFundingPlan({ results: two, to: X });
+  let fund = fp.unknownSame.map((x) => x.hash).join() === '0xaa' && fp.unknownOther.map((x) => x.hash).join() === '0xbb'
+    && fp.drop.length === 0 && fp.done === null;
+  fund &&= HG.plainFundingPlan({ results: [...two, u('0xcc', X, 3)], to: X, shown: ['0xaa'] }).changed === true // one more appeared
+    && HG.plainFundingPlan({ results: [...two, u('0xcc', X, 3)], to: X, shown: ['0xaa', '0xcc'] }).changed === false
+    && HG.plainFundingPlan({ results: [two[1]], to: X, shown: ['0xaa'] }).changed === false; // one resolved meanwhile
+  const after = HG.plainFundingPlan({ results: two, to: X }); // the next pass after a refused replacement: the same records
+  fund &&= after.unknownSame.length === 1 && after.drop.length === 0;
+  const inc = HG.plainFundingPlan({ results: [{ sent: { hash: '0xdd', to: X, nonce: '4', from: F, value: '7', raw: '0x' }, receipt: { status: '0x1' } }, u('0xaa', X, 1)], to: X });
+  fund &&= inc.done?.hash === '0xdd' && inc.drop.join() === '0xdd';
+  report('hegota: settlePlain classifies a revert seen while it waits after a re-send as reverted; funding asks only about unknown transfers to the same recipient, drops none by consent, catches a changed set (stand-in node)',
+    code16 === 'reverted' && sends === 1 && fund, `${code16}, ${sends} re-send`);
   report('hegota: leanSPHINCS key rotation, both claims over one signature hash, possession checked, under MAX_VERIFY_GAS', rot,
     `validation prefix ${Number(prefix).toLocaleString()} gas with expiry, ${P.raw(rotSigned).length / 2 - 1} bytes`);
 }
@@ -861,16 +879,21 @@ async function hegotaLiveChecks() {
     const x = j.lean['1337:2'].pending.find((y) => y.txHash === lostHash);
     if (x) Object.assign(x, { createdAt: new Date(Date.now() - 25 * 3600_000).toISOString(), passedAt: Date.now() - 25 * 3600_000 });
   });
-  const longHeld = await heldCode(LH);
+  let held3 = null;
+  try { await LH.prepare({ to: to3, value: 5n }); } catch (e) { held3 = e; }
   const heldMarked = !!(await lostEntry())?.heldAt;
-  const consented = await LH.prepare({ to: to3, value: 5n, sendAgain: true });
-  const afterConsent = await LH.prepare({ to: to3, value: 5n });
-  lr &&= longHeld === 'outcome-unknown' && heldMarked && !!consented.tx && !!(await lostEntry())?.sendAgainAt && !!afterConsent.tx;
-  // without that consent, a send held that long is reported when its receipt shows (here: a node that has it), not
-  // signed again, even though it was signed more than a day ago
+  // consent names exactly the sends shown: none, or another hash, is not consent
+  const notCovered = async (list) => { try { await LH.prepare({ to: to3, value: 5n, sendAgain: list }); return false; } catch (e) { return e.code === 'outcome-unknown'; } };
+  const partial = await notCovered([]) && await notCovered(['0x' + '12'.repeat(32)]);
+  const consented = await LH.prepare({ to: to3, value: 5n, sendAgain: held3?.txHashes });
+  // a plan is not a send: nothing is recorded until the agreed send is included, so the same transfer still asks
+  const stillHeld = !(await lostEntry())?.sendAgainAt && (await heldCode(LH)) === 'outcome-unknown';
+  lr &&= held3?.code === 'outcome-unknown' && held3.txHashes?.includes(lostHash) && heldMarked && partial
+    && !!consented.tx && consented.sendAgain?.join() === held3.txHashes.join() && stillHeld;
+  // a receipt first seen more than a day after the send was signed (never held before): reported, not signed again
   await journal.update((j) => {
     const x = j.lean['1337:2'].pending.find((y) => y.txHash === lostHash);
-    if (x) delete x.sendAgainAt;
+    if (x) { delete x.passedAt; delete x.heldAt; }
   });
   let late = null;
   for (let t = 0; t < 20 && !(late && late.reported); t++) {
@@ -878,9 +901,27 @@ async function hegotaLiveChecks() {
     if (!late.reported) await new Promise((ok) => setTimeout(ok, 1000));
   }
   lr &&= late?.reported === lostHash;
+  // the history cap never evicts a send whose outcome is not reconciled: here unresolved (nonce-passed, its receipt
+  // hidden by a node behind) and the oldest of 51 entries when the cap acts. The account's real history is put back after
+  const sentAHash = sentA.receipt.transactionHash;
+  const sentANonce = BigInt((await rpc('eth_getTransactionByHash', [sentAHash])).nonce).toString();
+  let realHistory = null;
+  let lostSaved = null;
+  await journal.update((j) => {
+    const L = j.lean['1337:2'];
+    realHistory = L.history.filter((y) => y.txHash !== lostHash);
+    const x = L.history.find((y) => y.txHash === lostHash);
+    lostSaved = { ...x };
+    Object.assign(x, { status: 'nonce-passed', passedAt: Date.now() }); // unresolved again, as before its receipt was seen
+    L.history = [x, ...Array.from({ length: 49 }, (_, n) => ({ nonce: '0', txHash: `0x${n.toString(16).padStart(64, '0')}`, status: 'included', summary: 'cap test filler' }))];
+    L.pending.push({ nonce: sentANonce, raw: '0x01', txHash: sentAHash, status: 'signed', summary: 'cap test', createdAt: new Date().toISOString() });
+  });
+  await LH.settle(); // files 'cap test' included and moves it to the history: the cap acts (lostHash's receipt stays hidden)
+  const capped = (await journal.read()).lean['1337:2'].history;
+  lr &&= capped.length === 50 && capped.find((y) => y.txHash === lostHash)?.status === 'nonce-passed';
   await journal.update((j) => { // back as it was: the rest of this check reads the same entry
-    const x = [...j.lean['1337:2'].pending, ...(j.lean['1337:2'].history || [])].find((y) => y.txHash === lostHash);
-    if (x) { x.createdAt = created0; delete x.heldAt; }
+    const L = j.lean['1337:2'];
+    L.history = [...realHistory, { ...lostSaved, createdAt: created0 }];
   });
   let rep = null;
   for (let t = 0; t < 20 && !(rep && rep.reported); t++) { // until the node shows it included

@@ -696,7 +696,6 @@ export const LEAN_SIGNATURE_LIMIT = LS.PROFILES.standard.limit;
 export const LEAN_ROTATE_GAS = 60_000n; // switchToLeanSphincs: one claim test and one slot that is already set
 export const LEAN_EPOCH_SEARCH = 8; // key epochs a device without a record tries; rotate() stops at the last one
 export const LEAN_ROTATION_RESERVE = 16; // the last signatures of a key, kept for rotations away from it
-const UNREPORTED_FOR = 86_400_000; // a send whose outcome the caller never got, seen included, is reported for a day
 
 /** The leanSPHINCS key of (chain, account number, epoch) from the 24 words: standard profile, about 1.6 s to build. */
 export async function leanKeyFromMnemonic(mnemonic, chainId, accountIndex = 0, epoch = 0) {
@@ -958,8 +957,7 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
           cur.pending = cur.pending.filter((y) => y !== x);
           (cur.history ??= []).push(x);
           if (cur.history.length > 50) { // the oldest entry goes, unless it is a send still held for its unknown outcome
-            const held = (y) => y.unreported && !y.sendAgainAt // held for its outcome, or held once and waiting to be reported
-              && (!['included', 'failed', 'expired'].includes(y.status) || y.passedAt != null || y.heldAt != null);
+            const held = (y) => y.unreported && y.status !== 'expired'; // not reconciled yet: unknown, or seen and not reported
             const k = cur.history.findIndex((y) => !held(y));
             if (k >= 0) cur.history.splice(k, 1);
           }
@@ -1003,8 +1001,8 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     return { priority, floor, fee: 2n * h.baseFee + priority };
   }
 
-  function resendPlan(last) {
-    const plan = Object.freeze({ resend: last.txHash, summary: last.summary, at: Date.now() });
+  function resendPlan(last, consent = []) {
+    const plan = Object.freeze({ resend: last.txHash, summary: last.summary, at: Date.now(), ...(consent.length ? { sendAgain: consent } : {}) });
     plans.add(plan);
     return plan;
   }
@@ -1015,26 +1013,24 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
   /**
    * Plan a send: the same bytes again if a signed version of this nonce is still live, unless `replace` (10% more fees).
    * A send of the same transfer whose outcome the caller never got (signAndSend threw: a lost answer, a refusal, a wait
-   * that ran out, a page closed) and that the chain now shows included is not signed again: the plan reports it
-   * ({ reported }), and only the next call for that transfer signs a new one (for a day). If its nonce was used and its
+   * that ran out, a page closed) and that the chain shows included is not signed again, however long after: the plan
+   * reports it ({ reported }), and only the next call for that transfer signs a new one. If its nonce was used and its
    * outcome is not known (no receipt of it can be read, however long ago that was), prepare() throws, with code
-   * 'outcome-unknown' and its `txHash`, instead of signing the same transfer again: a used nonce does not say which
-   * transaction used it. It holds until its receipt shows, or another send of that nonce is known included or failed,
-   * or the caller passes `sendAgain: true` after the person agreed to a new send that may arrive as well as the earlier
-   * one. That consent is recorded with the earlier sends when prepare() is called with it, whether or not the new plan
-   * is then signed: they hold no more.
+   * 'outcome-unknown', `txHash` and every such send in `txHashes`, instead of signing the same transfer again: a used
+   * nonce does not say which transaction used it. It holds until its receipt shows, or another send of that nonce is
+   * known included or failed, or the person agrees to a new send that may arrive as well: the caller shows them exactly
+   * `txHashes` and passes them back as `sendAgain`. That consent covers only those sends (another unknown one throws
+   * again) and only this plan: it is recorded with them when the new send is included, not before, so a send that is
+   * cancelled, refused or lost leaves them held.
    */
-  async function prepare({ to, value = 0n, data = '0x', replace = false, expiry = true, sendAgain = false } = {}) {
+  async function prepare({ to, value = 0n, data = '0x', replace = false, expiry = true, sendAgain = null } = {}) {
     await C.checkChain();
     await settle();
     const { key: k } = await resolve();
     const rec0 = await J.read();
-    const recent = (x) => Date.now() - Date.parse(x.createdAt || 0) < UNREPORTED_FOR;
-    // a send once held for its unknown outcome (and never released by consent) is reported when it shows, at any age
-    const wasHeld = (x) => (x.passedAt != null || x.heldAt != null) && !x.sendAgainAt;
     const same = [...(rec0?.pending || []), ...(rec0?.history || [])].reverse().filter((x) => x.unreported && !x.rotation && !x.migration
       && sameTransfer(x, to, value, data));
-    const lost = same.find((x) => (x.status === 'included' || x.status === 'failed') && (recent(x) || wasHeld(x)));
+    const lost = same.find((x) => x.status === 'included' || x.status === 'failed');
     if (lost) {
       const plan = Object.freeze({ reported: lost.txHash, summary: lost.summary, status: lost.status, at: Date.now() });
       plans.add(plan);
@@ -1049,23 +1045,18 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     const nonceSettled = (x) => all0.some((y) => y !== x && y.nonce === x.nonce && (y.status === 'included' || y.status === 'failed'));
     const unknown = same.filter((x) => x.status !== 'included' && x.status !== 'failed' && x.status !== 'expired' && !x.sendAgainAt
       && BigInt(x.nonce) < nonce && !nonceSettled(x));
-    if (unknown.length && !sendAgain) {
-      const held = new Set(unknown.map((x) => x.txHash)); // marked, so the send is reported whenever it shows
+    const agreed = new Set((Array.isArray(sendAgain) ? sendAgain : []).map((x) => lower(x)));
+    if (unknown.some((x) => !agreed.has(lower(x.txHash)))) { // consent names every one of them, or nothing is planned
+      const held = new Set(unknown.map((x) => x.txHash));
       await J.note((lean) => {
         const cur = lean[id];
         for (const x of [...(cur?.pending || []), ...(cur?.history || [])]) if (held.has(x.txHash) && !x.heldAt) x.heldAt = new Date().toISOString();
       });
       throw Object.assign(new Error('an earlier send of this same transfer may have been included (its nonce was used, its outcome is not '
         + 'known yet): nothing new is signed until it is known, unless the person agrees to a new send that may arrive as well'),
-      { code: 'outcome-unknown', txHash: unknown[0].txHash });
+      { code: 'outcome-unknown', txHash: unknown[0].txHash, txHashes: unknown.map((x) => x.txHash) });
     }
-    if (unknown.length) { // the person agreed: these earlier sends hold no more (they are still settled, and reported if seen)
-      const hashes = new Set(unknown.map((x) => x.txHash));
-      await J.note((lean) => {
-        const cur = lean[id];
-        for (const x of [...(cur?.pending || []), ...(cur?.history || [])]) if (hashes.has(x.txHash)) x.sendAgainAt = new Date().toISOString();
-      });
-    }
+    const consent = Object.freeze(unknown.map((x) => x.txHash)); // recorded with them once the new send is included
     const live = await liveAt(nonce, h);
     if (live.length && !replace) {
       const last = live[live.length - 1];
@@ -1079,7 +1070,7 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
         throw new Error(`nonce ${nonce} already has a signed transaction (${last.summary}), which is re-sent as it is: ask for the `
           + 'same transfer, or replace it (replace: true)');
       }
-      return resendPlan(last);
+      return resendPlan(last, consent);
     }
     const { priority, floor, fee } = fees(live, h);
     const deadline = expiry && (await C.code(P.EXPIRY_VERIFIER)) !== '0x' ? h.timestamp + EXPIRY_SECONDS : null;
@@ -1101,7 +1092,7 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     if (balance < tx.maxFee + value) throw new Error(`the account holds ${formatEther(balance)} ETH; this needs ${formatEther(tx.maxFee + value)} (fee budget and value)`);
     if (!P.fitsPublicMempool(tx)) throw new Error(OVER_LIMIT);
     const plan = Object.freeze({ nonce, deadline, tx, publicKey: pkHex(k), summary: `send ${formatEther(value)} ETH to ${target}`, to: target,
-      value: value.toString(), data, at: Date.now() });
+      value: value.toString(), data, at: Date.now(), ...(consent.length ? { sendAgain: consent } : {}) });
     plans.add(plan);
     return plan;
   }
@@ -1180,6 +1171,9 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       }
       const statuses = frameStatuses(r);
       await mark(plan.reported, false);
+      // an agreed send whose own answer was lost, now seen included: the consent it carried is recorded as well
+      const agreed = (((await J.read())?.pending || []).concat((await J.read())?.history || [])).find((x) => x.txHash === plan.reported)?.consentFor;
+      if (agreed?.length && !(statuses && !statuses.every((v) => v === 1))) await consentedWrite(agreed, plan.reported).catch(() => {});
       log(`the earlier transaction of this transfer, ${plan.reported}, was included in block ${Number(r.blockNumber)}: nothing new was signed`);
       return { ok: statuses ? statuses.every((v) => v === 1) : null, receipt: r, statuses, hash: plan.reported, already: true };
     }
@@ -1189,6 +1183,7 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       log(`re-sending the transaction already signed for nonce ${p.nonce} (no new signature)`);
       await mark(p.txHash, true);
       const r = await delivered(p.raw, p.txHash);
+      await consented(plan, r, p.txHash);
       return p.rotation ? { ...r, ...(await rotated(r, p.rotation.epoch)) } : r;
     }
     if ((await C.nonce(address)) !== plan.nonce) throw new Error('the account nonce moved: prepare again');
@@ -1211,11 +1206,29 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
       // born unreported (the page may close before the answer): cleared only when the caller gets the outcome
       x.pending.push({ nonce: plan.nonce.toString(), raw, txHash: hash, status: 'signed', unreported: true, deadline: plan.deadline == null ? null : plan.deadline.toString(),
         maxFee: plan.tx.maxFee.toString(), maxPriorityFeePerGas: plan.tx.maxPriorityFeePerGas.toString(), summary: plan.summary,
-        ...(plan.rotation ? { rotation: plan.rotation } : { to: plan.to, value: plan.value, data: plan.data }), createdAt: new Date().toISOString() });
+        ...(plan.rotation ? { rotation: plan.rotation } : { to: plan.to, value: plan.value, data: plan.data }),
+        ...(plan.sendAgain?.length ? { consentFor: [...plan.sendAgain] } : {}), createdAt: new Date().toISOString() });
     });
     log(`nonce ${plan.nonce}, leanSPHINCS${plan.rotation ? `, rotation to key ${plan.rotation.epoch}` : ''}: ${hash}`);
     const r = await delivered(raw, hash);
+    await consented(plan, r, hash);
     return plan.rotation ? { ...r, ...(await rotated(r, plan.rotation.epoch)) } : r;
+  }
+
+  /** The agreed new send (`plan.sendAgain`, the earlier sends the person was shown) is included: those sends hold no more.
+   *  A failed write only means the person is asked again: it never turns a delivered send into an error. */
+  async function consented(plan, r, hash) {
+    if (!plan.sendAgain?.length || r.ok === false) return;
+    await consentedWrite(plan.sendAgain, hash).catch(() => {});
+  }
+  async function consentedWrite(list, hash) {
+    const covered = new Set(list);
+    await J.note((lean) => {
+      const cur = lean[id];
+      for (const x of [...(cur?.pending || []), ...(cur?.history || [])]) {
+        if (covered.has(x.txHash) && !x.sendAgainAt) Object.assign(x, { sendAgainAt: new Date().toISOString(), sendAgainFor: hash });
+      }
+    });
   }
 
   /** After a rotation's receipt: the key the account holds now (`epoch`; the new one, `expected`, unless a frame failed
@@ -1408,6 +1421,40 @@ export async function settlePlainAll({ rpc, chainId, sents, pollMs = 3000, tries
     else if (o.code === 'refused' && byAnother(o)) o.code = 'nonce-used';
   }
   return out;
+}
+
+/**
+ * What settlePlainAll's results mean for a new plain transfer to `to` (no network). `done`: a kept transfer to `to` was
+ * included (it counts as this one). `drop`: hashes that can be forgotten (included, or never to be included with
+ * evidence). `reuse`: the lowest nonce of bytes a node refuses while it is free (a new transfer takes it). `pending`: no
+ * answer, nothing decided. `unknownSame`: transfers to `to` that may have paid: a new one needs the person's consent,
+ * naming exactly these. `unknownOther`: transfers to other recipients whose outcome is not known: kept, and not a reason
+ * to stop this one. Consent never drops a record. With `shown` (the hashes the person was shown), `changed` says that
+ * an unknown transfer to `to` appeared that they were not shown: ask again.
+ */
+export function plainFundingPlan({ results, to, shown = null }) {
+  const same = (x) => { try { return !!x?.to && getAddress(x.to) === getAddress(String(to)); } catch { return false; } };
+  const plan = { done: null, reuse: null, drop: [], pending: [], unknownSame: [], unknownOther: [], changed: false };
+  for (const o of results || []) {
+    const s = o.sent;
+    if (o.receipt) {
+      plan.drop.push(s.hash);
+      if (!plan.done && same(s)) plan.done = s;
+    } else if (o.code === 'refused') {
+      if (plan.reuse == null || BigInt(s.nonce) < BigInt(plan.reuse)) plan.reuse = s.nonce;
+    } else if (o.code === 'nonce-used' || o.code === 'nonce-gap' || o.code === 'reverted') {
+      plan.drop.push(s.hash);
+    } else if (o.code === 'unknown') {
+      (same(s) ? plan.unknownSame : plan.unknownOther).push(s);
+    } else {
+      plan.pending.push(o);
+    }
+  }
+  if (shown) {
+    const seen = new Set(shown.map((h) => lower(h)));
+    plan.changed = plan.unknownSame.some((s) => !seen.has(lower(s.hash)));
+  }
+  return plan;
 }
 
 /**

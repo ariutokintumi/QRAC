@@ -576,69 +576,64 @@ const plainLeft = () => {
 };
 const plainKeep = (sent) => localStorage.setItem(plainItem(), JSON.stringify({ ...plainLeft(), [sent.hash]: sent }));
 const plainDrop = (hash) => { const m = plainLeft(); delete m[hash]; localStorage.setItem(plainItem(), JSON.stringify(m)); };
-// these bytes can never be included (or did nothing): a new transfer is safe. 'nonce-used' counts only with positive
-// evidence (settlePlainAll: another kept transfer of that nonce has a receipt); without it the result is 'unknown'. A
-// refused re-send is not on this list either: the bytes may still be in a pool, so a new transfer then takes their nonce,
-// and at most one of the two is included
-const PLAIN_DEAD = new Set(['nonce-used', 'nonce-gap', 'reverted']);
+/** Settle every kept transfer of the funding key and act on what is certain: included or provably dead bytes are dropped
+ *  (an included one to `to` counts as this transfer). Returns HG.plainFundingPlan's answer. */
+async function checkLeftovers(to, shown = null) {
+  const left0 = Object.values(plainLeft());
+  if (left0.length) log(`checking ${left0.length} earlier transfer(s) of the funding key first…`);
+  const results = await HG.settlePlainAll({ rpc: S.rpc, chainId: S.chainId, sents: left0, pollMs: 2000 });
+  const plan = HG.plainFundingPlan({ results, to, shown });
+  for (const o of results) {
+    const left = o.sent;
+    if (!plan.drop.includes(left.hash)) continue;
+    plainDrop(left.hash);
+    if (o.receipt) log(`an earlier transfer of the funding key was included: ${formatEther(BigInt(left.value))} ETH to ${left.to} (tx ${left.hash})`);
+    else if (o.code === 'nonce-used') log(`the earlier transfer ${left.hash} can never be included: another kept transfer of its nonce ${left.nonce} has a receipt. Dropped`);
+    else log(`the earlier transfer ${left.hash} will not be included (${explain(o.error)}): dropped`);
+  }
+  for (const o of results) if (o.code === 'refused') log(`the node refuses the earlier transfer ${o.sent.hash} (${explain(o.error)}): a new one takes its nonce ${o.sent.nonce}, so only one of them can be included`);
+  return plan;
+}
 
 /** A transfer from the funding key to `to`. Its signed bytes are kept until it has an outcome: a transfer whose outcome
  *  this page never saw (a lost answer, a wait that ran out, a page closed) is settled first, never paid twice. If such
  *  an earlier transfer went to the same address and was included, it counts as this one: the text says so and nothing
  *  new is sent (pressing again sends). Bytes that can no longer be included are dropped; bytes the node refuses on a
  *  re-send are kept, and the new transfer takes their nonce. A first send the node refuses is dropped: it reached no pool.
- *  An earlier transfer whose nonce was used with no receipt in sight may have paid: nothing new is sent unless the person
- *  agrees, in a separate question, to a new transfer that may arrive as well. */
+ *  An earlier transfer to the same address whose nonce was used with no receipt in sight may have paid: nothing new is
+ *  sent unless the person agrees, in a question that names each of them and this transfer, and the check is made again
+ *  after the answer. Their records are kept either way (checked, and asked about, again next time); unknown transfers
+ *  to other addresses are kept and do not stop this one. */
 async function plainSend(to, amount) {
-  let done = null;
-  let reuse = null; // the nonce of an earlier transfer the node refuses while it is still free
-  const left0 = Object.values(plainLeft());
-  if (left0.length) log(`checking ${left0.length} earlier transfer(s) of the funding key first…`);
-  const results = await HG.settlePlainAll({ rpc: S.rpc, chainId: S.chainId, sents: left0, pollMs: 2000 });
-  const pending = []; // no answer from the node: nothing is decided about them
-  const unknown = []; // nonce used, no receipt, no evidence of which transaction used it
-  for (const o of results) {
-    const left = o.sent;
-    if (o.receipt) {
-      plainDrop(left.hash);
-      log(`an earlier transfer of the funding key was included: ${formatEther(BigInt(left.value))} ETH to ${left.to} (tx ${left.hash})`);
-      if (!done && left.to && getAddress(left.to) === getAddress(to)) done = left;
-    } else if (o.code === 'refused') {
-      if (reuse == null || BigInt(left.nonce) < BigInt(reuse)) reuse = left.nonce;
-      log(`the node refuses the earlier transfer ${left.hash} (${explain(o.error)}): a new one takes its nonce ${left.nonce}, so only one of them can be included`);
-    } else if (PLAIN_DEAD.has(o.code)) {
-      plainDrop(left.hash);
-      log(o.code === 'nonce-used'
-        ? `the earlier transfer ${left.hash} can never be included: another kept transfer of its nonce ${left.nonce} has a receipt. Dropped`
-        : `the earlier transfer ${left.hash} will not be included (${explain(o.error)}): dropped`);
-    } else if (o.code === 'unknown') {
-      unknown.push(left);
-    } else {
-      pending.push(o);
-    }
-  }
-  if (done) {
-    return { already: true, hash: done.hash, value: BigInt(done.value), text: `An earlier transfer of ${formatEther(BigInt(done.value))} ETH to `
-      + 'this address, whose outcome this page had not seen, was included. Nothing new was sent; press again to send more.' };
-  }
-  if (pending.length) {
-    throw new Error(`an earlier transfer of the funding key (${pending[0].sent.hash}) has no outcome yet (${explain(pending[0].error)}). `
+  const already = (done) => ({ already: true, hash: done.hash, value: BigInt(done.value), text: `An earlier transfer of `
+    + `${formatEther(BigInt(done.value))} ETH to this address, whose outcome this page had not seen, was included. Nothing new was sent; press again to send more.` });
+  let c = await checkLeftovers(to);
+  if (c.done) return already(c.done);
+  if (c.pending.length) {
+    throw new Error(`an earlier transfer of the funding key (${c.pending[0].sent.hash}) has no outcome yet (${explain(c.pending[0].error)}). `
       + 'Nothing new was sent: try again in a minute');
   }
-  if (unknown.length) {
-    const list = unknown.map((u) => `- ${formatEther(BigInt(u.value))} devnet ETH to ${u.to} (${u.hash})`).join('\n');
-    const ask = `${unknown.length === 1 ? 'An earlier transfer' : `${unknown.length} earlier transfers`} of the funding key may have gone `
-      + `through: ${unknown.length === 1 ? 'its nonce was used, but no node shows its receipt' : 'their nonces were used, but no node shows their receipts'}.\n${list}\n\nSend this new transfer anyway? `
-      + `${unknown.length === 1 ? 'Both' : 'All of them and the new one'} may arrive. Cancel to wait and check again later.`;
+  for (const u of c.unknownOther) log(`kept: the earlier transfer ${u.hash} to ${u.to} has no known outcome; it is checked again next time`);
+  if (c.unknownSame.length) {
+    const shown = c.unknownSame.map((u) => u.hash);
+    const amountOf = (u) => { try { return `${formatEther(BigInt(u.value))} devnet ETH`; } catch { return 'an unknown amount'; } };
+    const list = c.unknownSame.map((u) => `- ${amountOf(u)} (${u.hash})`).join('\n');
+    const ask = `${shown.length === 1 ? 'An earlier transfer' : `${shown.length} earlier transfers`} of the funding key to ${to} may have gone `
+      + `through: ${shown.length === 1 ? 'its nonce was used, but no node shows its receipt' : 'their nonces were used, but no node shows their receipts'}.`
+      + `\n${list}\n\nSend this new transfer of ${formatEther(amount)} devnet ETH anyway? `
+      + `${shown.length === 1 ? 'Both' : 'All of them and the new one'} may arrive. Cancel to wait and check again later.`;
     if (!window.confirm(ask)) {
-      throw new Error(`an earlier transfer of the funding key (${unknown[0].hash}) may have gone through and its outcome is not known. `
+      throw new Error(`an earlier transfer of the funding key to this address (${shown[0]}) may have gone through and its outcome is not known. `
         + 'Nothing new was sent: try again in a few minutes');
     }
-    for (const x of unknown) {
-      plainDrop(x.hash);
-      log(`with your consent, the earlier transfer ${x.hash} (outcome not known) is no longer checked first`);
+    c = await checkLeftovers(to, shown); // again after the answer: the question may have been open a while
+    if (c.done) return already(c.done);
+    if (c.pending.length || c.changed) {
+      throw new Error('the earlier transfers of the funding key changed while the question was open: nothing was sent. Try again');
     }
+    log(`with your consent, a new transfer goes out; the ${shown.length} earlier transfer(s) stay recorded and are checked again next time`);
   }
+  const reuse = c.reuse;
   let mineHash = null;
   let r;
   const kept = new Set(Object.keys(plainLeft())); // a replacement can come out byte for byte equal to a kept leftover
@@ -1167,22 +1162,30 @@ async function uaFinish(onStep = () => {}, target = null) {
   });
 }
 
-/** A.prepare, asking the person when an earlier send of the same transfer has no known outcome (the SDK's code
- *  'outcome-unknown': its nonce was used and no receipt shows). Only with their consent is a new send planned, and it
- *  may arrive as well as the earlier one. */
-async function prepareSend(A, args) {
+/** A.prepare, asking the person when earlier sends of the same transfer have no known outcome (the SDK's code
+ *  'outcome-unknown': their nonce was used and no receipt shows). The question names the transfer and every one of
+ *  those sends; consent covers exactly them, and only the send planned now (the SDK records it once that send is
+ *  included). `consent`: an answer already given in this same action, so the person is not asked twice. */
+async function prepareSend(A, args, consent = null) {
   try {
-    return await A.prepare(args);
+    return await A.prepare({ ...args, ...(consent ? { sendAgain: consent } : {}) });
   } catch (e) {
     if (e.code !== 'outcome-unknown') throw e;
+    const hashes = e.txHashes || [e.txHash];
     const what = `${formatEther(BigInt(args.value ?? 0))} ETH to ${args.to}`;
-    const ask = `An earlier send of this same transfer (${what}) may have gone through: its nonce was used, but no node shows its outcome `
-      + `(${e.txHash}).\n\nSend it again anyway? The earlier send and the new one may both arrive. Cancel to wait and check again later.`;
+    const ask = `${hashes.length === 1 ? 'An earlier send' : `${hashes.length} earlier sends`} of this same transfer (${what}) may have gone `
+      + `through: the nonce was used, but no node shows the outcome.\n${hashes.map((h) => `- ${h}`).join('\n')}\n\nSend it again anyway? `
+      + `${hashes.length === 1 ? 'The earlier send and the new one' : 'All of them and the new one'} may arrive. Cancel to wait and check again later.`;
     if (!window.confirm(ask)) {
       throw new Error('an earlier send of this same transfer may have gone through and its outcome is not known. Nothing new was signed: '
         + 'try again in a few minutes');
     }
-    return A.prepare({ ...args, sendAgain: true });
+    try {
+      return await A.prepare({ ...args, sendAgain: hashes });
+    } catch (e2) {
+      if (e2.code === 'outcome-unknown') throw new Error('the earlier sends of this transfer changed while the question was open: nothing was signed. Try again');
+      throw e2;
+    }
   }
 }
 
@@ -1231,7 +1234,7 @@ async function sendNow(to, amount, onStep, pin = null) {
   let plan;
   try {
     plan = await prepareSend(A, { to: target, value });
-    if (plan.resend && await lastRefused()) plan = await prepareSend(A, { to: target, value, replace: true });
+    if (plan.resend && await lastRefused()) plan = await prepareSend(A, { to: target, value, replace: true }, plan.sendAgain || null);
   } catch (e) {
     if (!/already has a signed (transaction|key rotation)/.test(explain(e))) throw e;
     if (!(await lastRefused())) {

@@ -127,19 +127,22 @@ true` (LMS, the next one-time key) signs a new one with fees 10% higher. With le
 caller never got (a lost answer, a refusal, a wait that ran out, a page closed) and that the chain then shows included
 is reported, not repeated, when the account has a `journal`: `prepare()` for the same transfer returns `{ reported }`,
 and `signAndSend` of that plan returns its receipt with `already: true` and signs nothing; only the next call for that
-transfer signs a new one (for a day). If its nonce was used and its outcome is not known (no receipt of it can be read,
-however long ago that was: a used nonce does not say which transaction used it), `prepare()` throws with code
-`outcome-unknown` and its `txHash` instead of signing it again. It holds until its receipt shows, or another send of
-that nonce is known included or failed, or the caller passes `sendAgain: true` after the person agreed to a new send
-that may arrive as well; that consent is recorded with the earlier sends when `prepare()` is called with it. A send once
-held that way is reported whenever its receipt shows, however old. Without a journal nothing is recorded, and a
+transfer signs a new one, however long after the send was signed. If its nonce was used and its outcome is not known
+(no receipt of it can be read, however long ago that was: a used nonce does not say which transaction used it),
+`prepare()` throws with code `outcome-unknown`, `txHash` and every such send in `txHashes` instead of signing it again.
+It holds until its receipt shows, or another send of that nonce is known included or failed, or the person agrees to a
+new send that may arrive as well: show them exactly `txHashes` and pass them back as `sendAgain`. That consent covers
+only those sends and only that plan, and is recorded with them once the new send is included (a send cancelled,
+refused or lost leaves them held). Without a journal nothing is recorded, and a
 retry signs again. `sendPlain` calls `onSigned(sent)` with the signed bytes before it sends them: keep them until it
 returns, and after a lost answer call `settlePlain({ sent })` instead of `sendPlain` again. It returns the receipt if
 those bytes were included, sends them again while their nonce is free. It throws `reverted` when they did nothing, and
 `nonce-gap` (a chain that restarted, confirmed over several reads): then a new transfer is safe. It throws `nonce-used`
 when the nonce moved past them with no receipt in sight, which alone does not say which transaction took it:
 `settlePlainAll({ sents })` settles every kept transfer and keeps `nonce-used` only when another of them with the same
-sender and nonce has a receipt, and says `unknown` otherwise (a new transfer may pay twice: ask the person first). A `refused`
+sender and nonce has a receipt, and says `unknown` otherwise; `plainFundingPlan({ results, to })` says what that means
+for a new transfer to `to`: only unknown transfers to the same recipient need the person's consent, and consent drops
+no record. A `refused`
 re-send may still be in a pool: a new transfer is safe only at that same nonce (`sendPlain({ nonce })`), where at most
 one of the two can be included. If a
 deployment's answer is lost, the error names its transaction and the account's address.
@@ -218,7 +221,7 @@ one file with a path to its own copy.
 | `authorization` | The message a Sepolia `QRACAccount` checks (`QRAC.Authorization.v1`): execute, rotate, cancel |
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim |
-| `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `settlePlain` and `settlePlainAll`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
+| `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `settlePlain`, `settlePlainAll` and `plainFundingPlan`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
 | `leanSphincs` | leanSPHINCS: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
 | `keccak` | Keccak-f[1600]: `keccak256` and `shake256` on bytes |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |

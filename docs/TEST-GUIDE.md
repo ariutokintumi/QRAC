@@ -125,8 +125,10 @@ accounts rotate to key 1 of the same words (one transaction, both keys sign, thr
 refuses a send signed by the old key, the new key sends, and a journal that never saw the rotation finds the new key.
 Then lost answers: a leanSPHINCS send and a plain transfer whose answer is lost are reported or settled, never paid
 twice, and `open()` marks a migration again when its record lost the mark. A send whose receipt does not show, however
-long, holds the same transfer until its receipt shows or the person agrees to send again; a plain transfer whose nonce
-was used is called dead only next to the transfer of that nonce that has a receipt. Last, a send past its deadline is filed
+long, holds the same transfer until its receipt shows or the person agrees to send again (the consent names those sends
+and is recorded only once the new send is included); a plain transfer whose nonce was used is called dead only next to
+the transfer of that nonce that has a receipt, and a new funding transfer asks only about unknown transfers to the same
+address. Last, a send past its deadline is filed
 expired only when the account's nonce read at the head's own block shows it unused (a node behind cannot make an
 included send look expired). A refusal counts only with the expected reason: the node's own verdict, or the SDK's
 message; an error with no verdict from the node (no answer, a gateway) fails the check as inconclusive, and bytes a
