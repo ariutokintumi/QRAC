@@ -25,6 +25,7 @@
     "./eip1193": "./src/eip1193.js",
     "./frame-sig": "./src/frametx-sig.js",
     "./frame-proof": "./src/frametx-proof.js",
+    "./frame-claim": "./src/frametx-claim.js",
     "./lms-worker": "./src/lms-worker.js"
   },
   "files": ["src", "README.md"],

@@ -75,7 +75,7 @@ What QRAC.me does not claim: privacy, MEV protection, compatibility with apps th
 | Account action on Sepolia (one transfer) | about 507k gas |
 | Creating an account on Sepolia | 10.5M gas standalone, 738k gas minted (14x cheaper) |
 | Key tree in the browser | 1,024 keys in 1 to 3.5 s, one signature in a few ms |
-| Tests | 226 Python tests, 21 browser checks, 33 SDK browser checks that run today (3 more kept for the retired Daisugi devnet) |
+| Tests | 234 Python tests, 21 browser checks, 33 SDK browser checks that run today (3 more kept for the retired Daisugi devnet), and 4 offline SDK checks under Node.js |
 
 ## Try it
 
@@ -113,7 +113,7 @@ Contracts compile with default Remix settings (solc 0.8.28). The wallet can also
 
 ## Development
 
-Tools needed: Python 3 and a browser. No Node.js, Foundry or Hardhat.
+Tools needed: Python 3 and a browser. No Foundry or Hardhat; Node.js is optional, for the offline SDK checks.
 
 ```bash
 py -m venv .venv
@@ -137,7 +137,7 @@ Working with an AI coding assistant? Point it to [AGENTS.md](AGENTS.md).
 
 ## Built with AI
 
-QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests: 226 Python tests, 21 browser checks and 33 SDK browser checks that run today (3 more, for the retired Daisugi devnet, are kept for reference).
+QRAC.me is designed and maintained by one person, with AI coding assistants (Claude Code, ChatGPT, Gemini). The LMS code is checked against the RFC 8554 test vectors and an independent Python reference, and the contracts and the wallet have automated tests: 234 Python tests, 21 browser checks, 33 SDK browser checks that run today (3 more, for the retired Daisugi devnet, are kept for reference) and 4 offline SDK checks under Node.js.
 
 ## Support the project
 

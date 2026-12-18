@@ -1,0 +1,234 @@
+// Offline checks of the SDK under Node.js alone: no browser, no network, no install. From the repository root:
+//
+//   node packages/sdk/test/offline.mjs
+//
+// Node.js 22.7 or later (tested with 26.15.1): the SDK files are ES modules without a package.json "type", which
+// Node detects by their syntax. It loads the site's copy of the SDK (apps/web/sdk/, identical to packages/sdk/src
+// except eth.js, which imports the vendored ethers build), so no package has to be installed. Every node here is a
+// stand-in in memory with synthetic fixtures. It covers, without a browser:
+//   - lost answers on the SDK side (QRAC-20261215-01, QRAC-20261218-01): a leanSPHINCS send whose outcome is not known
+//     is held until evidence or consent; consent names every send shown and is recorded only once the new send is
+//     included (not after a refused send or a failed frame); a send seen included long after is reported; the history
+//     cap keeps it; funding transfers: settlePlainAll and plainFundingPlan (two recipients, a changed set, a refused
+//     replacement, evidence of a used nonce);
+//   - a revert seen while waiting after a re-send is 'reverted' (QRAC-20261216-02);
+//   - the frame codec for EIP-8141 as of 18 Dec 2026 (frametx-claim.js, the text planned for hegota-devnet-1) against
+//     the EIP's 11 test vectors, PR 12932's mixed-signature vector (open), and cross-vectors from the Python reference.
+// Not here, and why:
+//   - the page's side of those findings: the funding loop that keeps the records and asks for consent, and the rotation
+//     re-confirmation (QRAC-20261215-02), live in js/hegota-app.js and need a browser;
+//   - the User mode views (QRAC-20261216-01, 17-01, 17-02): /test.html in a browser;
+//   - the checks against a real client: the SDK test page with a local hegota-devnet-0 node;
+//   - the sponsor (QRAC-20261215-10, 11): Python, tools/run_tests.py, also offline.
+
+import { readFileSync } from 'node:fs';
+
+const root = new URL('../../../', import.meta.url);
+const sdk = (f) => import(new URL(`apps/web/sdk/${f}`, root));
+const HG = await sdk('hegota.js');
+const LS = await sdk('leansphincs.js');
+const P = await sdk('frametx-proof.js');
+const FC = await sdk('frametx-claim.js');
+const J = await sdk('journal.js');
+const E = await sdk('eth.js');
+
+const results = [];
+function report(name, ok, detail = '') {
+  results.push(ok);
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`);
+}
+async function guard(name, fn) {
+  try { await fn(); } catch (e) { report(name, false, `crashed: ${String(e?.stack || e).slice(0, 300)}`); }
+}
+const json = (p) => JSON.parse(readFileSync(new URL(p, root), 'utf8'));
+const addr = (n) => E.getAddress('0x' + n.repeat(20));
+const h32 = (n) => '0x' + n.repeat(32);
+
+// ---- the hegota-devnet-1 codec against EIP-8141's vectors (assets of ethereum/EIPs, CC0)
+await guard('codec', async () => {
+  const vec = [...json('tools/tests/data/eip8141-tx-hash-vectors-d2bd6d42.json'), json('tools/tests/data/eip8141-pr12932-mixed-signatures-4cebdca7.json')];
+  let bad = [];
+  for (const v of vec) {
+    const tx = FC.fromRaw(v.rawTransaction);
+    const ok = FC.raw(tx) === v.rawTransaction && FC.sigHash40(tx) === v.wideSigHash && FC.sigHash(tx) === v.sigHash
+      && JSON.stringify(FC.proofDigests(tx)) === JSON.stringify(v.proofDigests) && FC.witnessHash(tx) === v.witnessHash
+      && FC.txHash(tx) === v.txHash && (!v.resolvedClaims || JSON.stringify(FC.resolvedClaims(tx)) === JSON.stringify(v.resolvedClaims));
+    if (!ok) bad.push(v.name);
+  }
+  // cross-vectors from the Python reference (tools/gen_claim_vectors.py): gas, mempool fit and HASCLAIM answers too
+  const cross = json('tools/tests/data/frametx-claim-cross.json');
+  for (const c of cross) {
+    const tx = FC.fromRaw(c.rawTransaction);
+    const ok = FC.sigHash40(tx) === c.wideSigHash && FC.sigHash(tx) === c.sigHash && FC.txHash(tx) === c.txHash
+      && FC.txHash(tx, 'sighash') === c.txHashSighash && FC.intrinsicGas(tx) === BigInt(c.intrinsicGas)
+      && FC.floorGas(tx) === BigInt(c.floorGas) && FC.maxGas(tx) === BigInt(c.maxGas) && FC.fitsPublicMempool(tx) === c.fitsPublicMempool
+      && c.hasClaim.every((p) => FC.hasClaim(tx, p.verifier, p.slice) === p.found);
+    if (!ok) bad.push(`cross ${c.name}`);
+  }
+  let wrap = false; // a 288-byte key must not wrap its length byte into a short claim
+  try { FC.encodeClaim('0x' + '01'.repeat(288)); } catch { wrap = true; }
+  if (!wrap) bad.push('encodeClaim length');
+  report('frame codec (EIP-8141 as of 18 Dec 2026): SHAKE256 signature hash, length-prefixed claims, hashes, gas and HASCLAIM match the EIP vectors and the Python reference', !bad.length,
+    bad.length ? `wrong: ${bad.join(', ')}` : `${vec.length} vectors (11 of the EIP, 1 of PR 12932), ${cross.length} cross-vectors`);
+});
+
+// ---- settlePlain: a revert seen while waiting after a re-send (QRAC-20261216-02)
+await guard('revert', async () => {
+  let reads = 0;
+  let sends = 0;
+  const stub = async (method) => {
+    if (method === 'eth_chainId') return '0x539';
+    if (method === 'eth_getTransactionReceipt') return reads++ === 0 ? null : { status: '0x0', blockNumber: '0x1' };
+    if (method === 'eth_getTransactionCount') return '0x5';
+    if (method === 'eth_sendRawTransaction') { sends += 1; return h32('00'); }
+    throw new Error(`unexpected ${method}`);
+  };
+  const raw0 = '0x02f86b8205390580843b9aca0082520894' + '11'.repeat(20) + '0180c0';
+  const sent = { from: addr('22'), nonce: '5', to: null, value: '1', raw: raw0, hash: E.keccak256(raw0) };
+  const code = await HG.settlePlain({ rpc: stub, chainId: 1337, sent, pollMs: 1, tries: 3 }).then(() => 'none', (e) => e.code || e.message);
+  report('settlePlain: a revert seen while waiting after a re-send is reverted, with one re-send', code === 'reverted' && sends === 1, `${code}, ${sends} re-send`);
+});
+
+// ---- funding transfers: a used nonce is evidence only next to the transfer that took it (QRAC-20261215-01, 18-01)
+await guard('funding', async () => {
+  // a stand-in node: the sender's nonce is 9; receipts only for the hashes in `included`
+  const plainNode = (included) => async (method, params) => {
+    if (method === 'eth_chainId') return '0x539';
+    if (method === 'eth_getTransactionReceipt') return included.has(params[0]) ? { status: '0x1', blockNumber: '0x2' } : null;
+    if (method === 'eth_getTransactionCount') return '0x9';
+    throw new Error(`unexpected ${method}`);
+  };
+  const mk = (tag, nonce, to) => {
+    const raw = '0x02f0' + tag; // bytes stand in for a signed transfer: only their hash is checked
+    return { from: addr('22'), nonce: String(nonce), to, value: '1', raw, hash: E.keccak256(raw) };
+  };
+  const A = mk('aa', 3, addr('33'));
+  const B = mk('bb', 3, addr('33')); // the transfer that took nonce 3
+  const C = mk('cc', 4, addr('44'));
+  const codes = async (sents, included) => (await HG.settlePlainAll({ rpc: plainNode(included), chainId: 1337, sents, pollMs: 1 }))
+    .map((o) => (o.receipt ? 'included' : o.code)).join();
+  const alone = await codes([A], new Set());
+  const evidence = await codes([A, B], new Set([B.hash]));
+  let ok = alone === 'unknown' && evidence === 'nonce-used,included';
+  const u = (s) => ({ sent: s, code: 'unknown' });
+  const two = [u(A), u(C)];
+  const plan = HG.plainFundingPlan({ results: two, to: addr('33') });
+  ok &&= plan.unknownSame.map((x) => x.hash).join() === A.hash && plan.unknownOther.map((x) => x.hash).join() === C.hash && plan.drop.length === 0;
+  const D = mk('dd', 5, addr('33'));
+  ok &&= HG.plainFundingPlan({ results: [...two, u(D)], to: addr('33'), shown: [A.hash] }).changed === true
+    && HG.plainFundingPlan({ results: [...two, u(D)], to: addr('33'), shown: [A.hash, D.hash] }).changed === false
+    && HG.plainFundingPlan({ results: [u(C)], to: addr('33'), shown: [A.hash] }).changed === false;
+  // a replacement the node refused (its bytes may still be in a pool): the unknown records stay, and the next transfer
+  // takes the refused one's nonce
+  const R = mk('ee', 9, addr('33'));
+  const again = HG.plainFundingPlan({ results: [...two, { sent: R, code: 'refused', error: new Error('refused') }], to: addr('33') });
+  ok &&= again.unknownSame.map((x) => x.hash).join() === A.hash && again.unknownOther.map((x) => x.hash).join() === C.hash
+    && again.drop.length === 0 && again.reuse === R.nonce;
+  report('funding: a used nonce is evidence only next to the transfer with a receipt; only transfers to the same address need consent, none is dropped by it or by a refused replacement, a changed set is caught',
+    ok, `alone ${alone}; with evidence ${evidence}; after a refused replacement ${again.unknownSame.length} kept`);
+});
+
+// ---- leanSPHINCS sends with a lost answer (QRAC-20261215-01, 18-01): a stand-in account node and an in-memory journal
+await guard('lean', async () => {
+  const chainId = 1337;
+  const address = addr('55');
+  const to = addr('66');
+  const key = LS.keygen(E.getBytes(h32('07')));
+  const claim = E.hexlify(LS.claimKey(key.publicKey));
+  let nonce = 9n;
+  const receipts = new Map(); // hash -> receipt
+  const sent = [];
+  let nodeMode = 'include'; // what the stand-in does with the next raw transaction: include, refuse, or include with a failed frame
+  const node = async (method, params) => {
+    switch (method) {
+      case 'eth_chainId': return '0x539';
+      case 'eth_getTransactionCount': return '0x' + nonce.toString(16);
+      case 'eth_getBlockByNumber': return { number: '0x20', hash: h32('ab'), timestamp: '0x' + Math.floor(Date.now() / 1000).toString(16), baseFeePerGas: '0x3b9aca00' };
+      case 'eth_getBalance': return '0x' + (10n ** 20n).toString(16);
+      case 'eth_getCode': return '0x';
+      case 'eth_getTransactionReceipt': return receipts.get(params[0]) || null;
+      case 'eth_call': {
+        const f = HG.ACCOUNT.parseTransaction({ data: params[0].data });
+        if (f.name === 'scheme') return HG.ACCOUNT.encodeFunctionResult('scheme', [2]);
+        if (f.name === 'leanPublicKey') return HG.ACCOUNT.encodeFunctionResult('leanPublicKey', [claim]);
+        throw new Error(`unexpected call ${f.name}`);
+      }
+      case 'eth_sendRawTransaction': {
+        const h = P.txHash(P.fromRaw(params[0]));
+        sent.push(h);
+        if (nodeMode === 'refuse') throw Object.assign(new Error('rejected (test)'), { rpc: { message: 'rejected (test)' } }); // a node verdict
+        receipts.set(h, nodeMode === 'fail'
+          ? { status: '0x1', blockNumber: '0x21', frameReceipts: [{ status: '0x1' }, { status: '0x1' }, { status: '0x0' }] } // a frame failed
+          : { status: '0x1', blockNumber: '0x21' }); // included at once
+        nonce += 1n;
+        return h;
+      }
+      default: throw new Error(`unexpected ${method}`);
+    }
+  };
+  const journal = J.createJournal();
+  const id = '1337:0';
+  const day = 25 * 3600_000;
+  const entry = (h, n, extra = {}) => ({ nonce: String(n), raw: null, txHash: h, status: 'nonce-passed', unreported: true, to, value: '5', data: '0x',
+    summary: 'send 5 wei', createdAt: new Date(Date.now() - day).toISOString(), passedAt: Date.now() - day, ...extra });
+  const H1 = h32('a1');
+  await journal.update((j) => {
+    j.lean = { [id]: { id, chainId: String(chainId), accountIndex: 0, address, publicKey: E.hexlify(key.publicKey), signed: 0, pending: [entry(H1, 3)] } };
+  });
+  const A = HG.leanAccount({ rpc: node, chainId, address, leanKey: key, journal, pollMs: 1 });
+  const tryPrep = async (opts = {}) => { try { return { plan: await A.prepare({ to, value: 5n, ...opts }) }; } catch (e) { return { error: e }; } };
+  const rec = async () => (await journal.read()).lean[id];
+  const find = async (h) => { const r = await rec(); return [...r.pending, ...(r.history || [])].find((x) => x.txHash === h); };
+
+  // held, signed more than a day ago, whose receipt no node shows: no time limit releases it
+  const held = await tryPrep();
+  let ok = held.error?.code === 'outcome-unknown' && held.error.txHashes?.join() === H1;
+  // consent names every send shown: none, or another hash, is not consent
+  ok &&= (await tryPrep({ sendAgain: [] })).error?.code === 'outcome-unknown' && (await tryPrep({ sendAgain: [h32('99')] })).error?.code === 'outcome-unknown';
+  // a second unknown send appears: the answer given for the first one does not cover it
+  const H2 = h32('a2');
+  await journal.update((j) => { j.lean[id].pending.push(entry(H2, 4)); });
+  const changed = await tryPrep({ sendAgain: [H1] });
+  ok &&= changed.error?.code === 'outcome-unknown' && [...changed.error.txHashes].sort().join() === [H1, H2].sort().join();
+  ok &&= sent.length === 0 && (await rec()).signed === 0; // nothing was signed while the sends were held
+  const agreed = await tryPrep({ sendAgain: [H1, H2] });
+  ok &&= !!agreed.plan?.tx && agreed.plan.sendAgain?.length === 2 && !(await find(H1)).sendAgainAt; // a plan records nothing
+  // the agreed send refused by the node, then included with a failed frame: neither records the consent
+  nodeMode = 'refuse';
+  const refused = await A.signAndSend(agreed.plan).then(() => 'sent', (e) => e.message);
+  const afterRefused = !(await find(H1)).sendAgainAt && !(await find(H2)).sendAgainAt && (await tryPrep()).error?.code === 'outcome-unknown';
+  nodeMode = 'fail';
+  const failedPlan = (await tryPrep({ sendAgain: [H1, H2], replace: true })).plan;
+  const failed = failedPlan ? await A.signAndSend(failedPlan) : null;
+  const afterFailed = failed?.ok === false && !(await find(H1)).sendAgainAt && (await tryPrep()).error?.code === 'outcome-unknown';
+  ok &&= /refused/.test(refused) && afterRefused && afterFailed;
+  const consentHeld = ok;
+  // the agreed send is signed and included: only then is the consent recorded, with the send that covered it
+  nodeMode = 'include';
+  const r = await A.signAndSend((await tryPrep({ sendAgain: [H1, H2] })).plan);
+  const c1 = await find(H1);
+  ok &&= r.receipt && c1.sendAgainAt && c1.sendAgainFor === r.hash && !(await tryPrep()).error;
+  // a send first seen included more than a day after it was signed, never held before: reported, not signed again
+  const H3 = h32('a3');
+  await journal.update((j) => { j.lean[id].pending.push(entry(H3, 6, { passedAt: undefined, status: 'signed', raw: '0x01' })); });
+  receipts.set(H3, { status: '0x1', blockNumber: '0x22' });
+  const late = await tryPrep({ value: 5n });
+  ok &&= late.plan?.reported === H3;
+  // the history cap keeps an unresolved send that is the oldest of 51 entries
+  const H4 = h32('a4');
+  await journal.update((j) => {
+    const L = j.lean[id];
+    L.history = [entry(H4, 2), ...Array.from({ length: 49 }, (_, n) => ({ nonce: '0', txHash: '0x' + n.toString(16).padStart(64, '0'), status: 'included' }))];
+    L.pending.push({ nonce: '1', raw: '0x01', txHash: h32('c1'), status: 'signed', summary: 'cap test' });
+  });
+  receipts.set(h32('c1'), { status: '0x1', blockNumber: '0x23' });
+  await A.settle();
+  const hist = (await rec()).history;
+  ok &&= hist.length === 50 && hist.some((x) => x.txHash === H4 && x.status === 'nonce-passed');
+  report('leanSPHINCS: a send with no known outcome is held at any age; consent names every send shown and is recorded only once the new send is included (not after a refusal or a failed frame); a late receipt is reported; the cap keeps it',
+    ok, `held ${held.error?.code}; consent kept back until inclusion: ${consentHeld}; late ${late.plan?.reported === H3 ? 'reported' : 'not reported'}; ${sent.length} sends signed`);
+});
+
+const failed = results.filter((x) => !x).length;
+console.log(failed ? `${failed} of ${results.length} checks FAILED` : `All ${results.length} checks passed`);
+process.exit(failed ? 1 : 0);
