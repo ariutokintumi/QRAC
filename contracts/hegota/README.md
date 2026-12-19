@@ -25,6 +25,28 @@ byte (checked in `test.html`); the migration transaction is in Python only for n
 `tools/tests/test_hegota_lean_cli.py`; the helper's operand order is checked on a local EVM with stand-in opcodes of
 the same stack shape.
 
+## Drafts for hegota-devnet-1 (`v2/`)
+
+Not deployed. The same account, delegate wallet, LMS verifier and opcode helper, as new contracts with a V2 suffix, for
+EIP-8141 as of EIPs master `d2bd6d42` (18 Dec 2026) plus the open PR 12932, which hegota-devnet-1 plans to include.
+The contracts above are not changed.
+
+- **Claims with lengths:** a claim is `k || m || key || msg`, and `HASCLAIM(verifier, offset, length)` reads it from
+  memory (`QRACFrameOpsV2.yul` copies it there). A zero msg of 32 or 40 bytes stands for the signature hash, so the
+  account never reads the hash (`TXPARAM(0x08)` is gone).
+- **LMS, two forms, chosen per account at creation:** the one-time keys sign the 32-byte signature hash under
+  `QRAC.FrameClaim.v1` (the same bytes as above) or the full 40-byte hash under `QRAC.FrameClaim.v2` (recommended).
+  `QRACLMSClaimVerifierV2` checks both; an account accepts only its own form. An LMS claim stays over the public
+  mempool's 100,000 gas limit (about 47,000 + 291 per Winternitz chain step, at most about 335,000).
+- **leanSPHINCS:** the 40-byte key of the 160-bit set, kept in two slots, with the protocol claim
+  `0x28 || 0x28 || key || 40 zero bytes`.
+- **Storage:** a new ERC-7201 namespace, `qrac.proofaccount.v2`.
+- **Delegate wallet:** `initialize(newPublicKey, lmsClaimBytes)`. A call from the account to itself that reaches the
+  fallback, or `receive()` before set-up, reverts, so a migration whose last frame misses `initialize` is undone
+  instead of leaving the account with ECDSA off and no key.
+
+Tests: `tools/tests/test_hegota_v2.py` (20, on a local EVM with stand-ins for the new instructions).
+
 ## Status and open points
 
 - **Opcodes:** `TXPARAM 0xb0`, `HASCLAIM 0xb4` and `APPROVE 0xaa` at spec `4ac9c0fd`, `SETSELFDELEGATE 0xa7` (EIP-7851),
