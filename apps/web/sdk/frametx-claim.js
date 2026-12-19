@@ -10,7 +10,8 @@
 //   sigHash40  = shake256(0x06 || rlp(payload where each PROOF frame's data is [claim, len(proof)]), 40)
 //   sigHash    = sigHash40[0:32]                                                   (not keccak of the preimage)
 //   txHash     = keccak256(0x06 || rlp([sigHash, keccak256(keccak256(proof_1) || ...)]))   (EIPs master), or
-//                sigHash itself if EIPs PR 12974 is merged (txHash(tx, 'sighash'))
+//                sigHash itself if EIPs PR 12974 is merged (txHash(tx, 'sighash')), or keccak256(raw), which a local
+//                run of ethpandaops/reth:hegota-devnet-1 (reth 2.12.1-8e77317) returned (txHash(tx, 'raw'))
 //
 // TXPARAM no longer gives the signature hash: code tests a claim over the transaction with HASCLAIM(verifier, offset,
 // length) on a claim in memory whose msg is zero. FRAME_TX_INTRINSIC_COST is 9,000.
@@ -125,11 +126,13 @@ export function witnessHash(tx) {
   return keccak256(concat(proofDigests(tx)));
 }
 
-/** The identifying hash used by JSON-RPC: the witness form of EIPs master, or the 32-byte signature hash ('sighash')
- *  if PR 12974 is merged. A caller should also trust the hash eth_sendRawTransaction returns. */
+/** The identifying hash used by JSON-RPC: the witness form of EIPs master, the 32-byte signature hash ('sighash') if
+ *  PR 12974 is merged, or keccak256 of the raw bytes ('raw'), which the reth image for hegota-devnet-1 of 18 Dec 2026
+ *  returns. A caller should trust the hash eth_sendRawTransaction returns. */
 export function txHash(tx, mode = 'witness') {
   if (mode === 'sighash') return sigHash(tx);
-  if (mode !== 'witness') throw new Error("mode is 'witness' or 'sighash'");
+  if (mode === 'raw') return keccak256(raw(tx));
+  if (mode !== 'witness') throw new Error("mode is 'witness', 'sighash' or 'raw'");
   return keccak256(concat([toBeHex(TX_TYPE, 1), encodeRlp([sigHash(tx), witnessHash(tx)])]));
 }
 

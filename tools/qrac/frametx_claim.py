@@ -10,7 +10,8 @@ The hegota-devnet-0 profile is tools/qrac/frametx_proof.py and does not change.
     sig_hash_40 = shake256(0x06 || rlp(payload where each PROOF frame's data is [claim, len(proof)]), 40)
     sig_hash    = sig_hash_40[:32]                                                   (not keccak of the preimage)
     tx hash     = keccak(0x06 || rlp([sig_hash, keccak(keccak(proof_1) || keccak(proof_2) || ...)]))  (master)
-                  sig_hash itself if EIPs PR 12974 is merged (tx_hash(..., mode="sighash"))
+                  sig_hash itself if EIPs PR 12974 is merged (tx_hash(..., mode="sighash")), or keccak(raw),
+                  which a local run of ethpandaops/reth:hegota-devnet-1 (reth 2.12.1-8e77317) returned (mode="raw")
 
 TXPARAM no longer gives the signature hash: code tests a claim over the transaction with HASCLAIM(verifier, offset,
 length) on a claim in memory whose msg is zero. FRAME_TX_INTRINSIC_COST is 9,000.
@@ -130,12 +131,15 @@ class FrameTx(fp.FrameTx):
         return keccak(b"".join(self.proof_digests()))
 
     def tx_hash(self, mode: str = "witness") -> bytes:
-        """The identifying hash used by JSON-RPC: the witness form of EIPs master, or the 32-byte signature hash
-        (mode="sighash") if PR 12974 is merged. A caller should also trust the hash eth_sendRawTransaction returns."""
+        """The identifying hash used by JSON-RPC: the witness form of EIPs master, the 32-byte signature hash
+        (mode="sighash") if PR 12974 is merged, or keccak256 of the raw bytes (mode="raw"), which the reth image for
+        hegota-devnet-1 of 18 Dec 2026 returns. A caller should trust the hash eth_sendRawTransaction returns."""
         if mode == "sighash":
             return self.sig_hash()
+        if mode == "raw":
+            return keccak(self.raw())
         if mode != "witness":
-            raise ValueError("mode is 'witness' or 'sighash'")
+            raise ValueError("mode is 'witness', 'sighash' or 'raw'")
         return keccak(bytes([TX_TYPE]) + rlp.encode([self.sig_hash(), self.witness_hash()]))
 
     def resolved_claims(self) -> list[bytes]:

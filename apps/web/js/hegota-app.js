@@ -357,12 +357,58 @@ async function renderFunder() {
   const faucet = S.net?.faucet;
   $('hFaucet').classList.toggle('hidden', !(typeof faucet === 'string' && faucet.startsWith('https://')));
   if (typeof faucet === 'string' && faucet.startsWith('https://')) $('hFaucet').href = faucet;
+  const left = Object.values(plainLeft());
+  $('btnHPlainForget').classList.toggle('hidden', !left.length);
   if (!f) {
     kv('hFunder', [['Funding key', '<span class="muted">none yet</span>']]);
     return;
   }
-  const bal = await S.rpc('eth_getBalance', [f.address, 'latest']);
-  kv('hFunder', [['Address', explorer('address', f.address)], ['Balance', eth(bal)]]);
+  const rows = [['Address', explorer('address', f.address)]];
+  if (left.length) {
+    let shown;
+    try { // the full hash, selectable: it is what the forget question asks for
+      shown = left.map((s) => `${code(String(s.hash))}: ${esc(plainAmount(s))} to ${esc(short(String(s.to ?? '')))}, nonce ${esc(String(s.nonce))}`).join('<br>');
+    } catch { shown = '<span class="muted">a damaged record</span>'; }
+    rows.push(['Kept transfers', `${shown} <span class="small muted">(not settled yet: checked before every funding)</span>`]);
+  }
+  kv('hFunder', rows);
+  const bal = await S.rpc('eth_getBalance', [f.address, 'latest']).catch(() => null);
+  kv('hFunder', [rows[0], ['Balance', bal == null ? '<span class="muted">not read</span>' : eth(bal)], ...rows.slice(1)]);
+}
+
+/** The amount of a kept funding transfer, as text; a damaged record never throws. */
+function plainAmount(s) {
+  try { return `${formatEther(BigInt(s.value))} devnet ETH`; } catch { return 'an unknown amount'; }
+}
+
+/** QRAC-20261215-01: a kept funding transfer stays until its outcome is known. The person may forget one, after
+ *  reviewing it alone: they name its hash, and confirm that it may still arrive (a new transfer to that address could
+ *  then pay twice). This page drops a kept transfer otherwise only once its outcome is known (included, reverted, or
+ *  its nonce taken by another kept transfer with a receipt); records missing their bytes, hash, nonce or sender cannot
+ *  be settled and are left out, and the Sepolia page's Erase removes everything this site keeps. */
+async function forgetPlain() {
+  const entries = Object.entries(plainLeft());
+  if (!entries.length) return 'There are no kept transfers.';
+  const list = entries.map(([, s]) => `- ${String(s.hash)}: ${plainAmount(s)} to ${String(s.to)}, nonce ${String(s.nonce)}`).join('\n');
+  const h = window.prompt(`Transfers of the funding key not settled yet:\n${list}\n\nPaste the hash of the one to forget (section 1 shows each in full):`);
+  if (!h) return 'Nothing was forgotten.';
+  const found = entries.find(([, x]) => String(x.hash).toLowerCase() === h.trim().toLowerCase());
+  if (!found) throw new Error('that hash is not one of the kept transfers: nothing was forgotten');
+  const [storeKey, s] = found;
+  // one read of its receipt (nothing is sent again): an included transfer is settled, not forgotten
+  const r = await S.rpc('eth_getTransactionReceipt', [String(s.hash)]).catch(() => undefined);
+  if (r) {
+    plainDropKey(storeKey);
+    log(`the kept transfer ${s.hash} was included (block ${Number(r.blockNumber)}${r.status === '0x1' ? '' : ', reverted'}): settled, no longer kept`);
+    return 'That transfer was included: settled.';
+  }
+  const sure = window.confirm(`Forget the transfer ${s.hash} (${plainAmount(s)} to ${String(s.to)})?\n\n`
+    + `${r === null ? 'This node shows no receipt for it now. ' : 'Its receipt could not be read now. '}It may still have arrived, or still arrive. `
+    + 'Once forgotten it is no longer checked, and a new transfer to that address is not stopped by it: both may arrive.');
+  if (!sure) return 'Nothing was forgotten.';
+  plainDropKey(storeKey);
+  log(`forgot the kept transfer ${s.hash} (${plainAmount(s)} to ${String(s.to)}) at your request: it is no longer checked`);
+  return 'Forgotten.';
 }
 
 async function createFunder() {
@@ -576,6 +622,7 @@ const plainLeft = () => {
 };
 const plainKeep = (sent) => localStorage.setItem(plainItem(), JSON.stringify({ ...plainLeft(), [sent.hash]: sent }));
 const plainDrop = (hash) => { const m = plainLeft(); delete m[hash]; localStorage.setItem(plainItem(), JSON.stringify(m)); };
+const plainDropKey = plainDrop; // records are stored under their own hash: the key of an entry is what is deleted
 /** Settle every kept transfer of the funding key and act on what is certain: included or provably dead bytes are dropped
  *  (an included one to `to` counts as this transfer). Returns HG.plainFundingPlan's answer. */
 async function checkLeftovers(to, shown = null) {
@@ -622,7 +669,8 @@ async function plainSend(to, amount) {
     const ask = `${shown.length === 1 ? 'An earlier transfer' : `${shown.length} earlier transfers`} of the funding key to ${to} may have gone `
       + 'through, and the outcome is not known:'
       + `\n${list}\n\nSend this new transfer of ${formatEther(amount)} devnet ETH anyway? `
-      + `${shown.length === 1 ? 'Both' : 'All of them and the new one'} may arrive. Cancel to wait and check again later.`;
+      + `${shown.length === 1 ? 'Both' : 'All of them and the new one'} may arrive. Cancel to wait and check again later. `
+      + 'The earlier ones stay recorded either way (Dev mode, section 1, can forget one).';
     if (!window.confirm(ask)) {
       throw new Error(`an earlier transfer of the funding key to this address (${shown[0]}) may have gone through and its outcome is not known. `
         + 'Nothing new was sent: try again in a few minutes');
@@ -1312,6 +1360,7 @@ function bind() {
   on('btnHDevFund', 'dev ETH', () => devFund(requireFunder().address));
   on('btnHCopyFunder', 'copy', async () => { await navigator.clipboard.writeText(requireFunder().address); return 'Address copied.'; });
   on('btnHRefresh', 'refresh', async () => {});
+  on('btnHPlainForget', 'forget a kept transfer', forgetPlain);
   on('btnHKey', 'key', buildKey, 'Building the key, a few seconds…');
   on('btnHDeploy', 'deploy', deploy, 'Deploying, up to a minute…');
   on('btnHUse', 'use address', useExisting, 'Checking the address (a few seconds per key if it was rotated)…');

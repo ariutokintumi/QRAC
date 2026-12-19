@@ -60,7 +60,7 @@ await guard('codec', async () => {
     const tx = FC.fromRaw(v.rawTransaction);
     const ok = FC.raw(tx) === v.rawTransaction && FC.sigHash40(tx) === v.wideSigHash && FC.sigHash(tx) === v.sigHash
       && JSON.stringify(FC.proofDigests(tx)) === JSON.stringify(v.proofDigests) && FC.witnessHash(tx) === v.witnessHash
-      && FC.txHash(tx) === v.txHash && (!v.resolvedClaims || JSON.stringify(FC.resolvedClaims(tx)) === JSON.stringify(v.resolvedClaims));
+      && FC.txHash(tx) === v.txHash && FC.txHash(tx, 'raw') === E.keccak256(v.rawTransaction) && (!v.resolvedClaims || JSON.stringify(FC.resolvedClaims(tx)) === JSON.stringify(v.resolvedClaims));
     if (!ok) bad.push(v.name);
   }
   // cross-vectors from the Python reference (tools/gen_claim_vectors.py): gas, mempool fit and HASCLAIM answers too

@@ -10,6 +10,7 @@ import os
 import unittest
 
 import rlp
+from eth_utils import keccak
 
 from qrac import frametx_claim as fc
 
@@ -38,6 +39,7 @@ class TestVectors(unittest.TestCase):
                 self.assertEqual(tx.proof_digests(), [b(x) for x in v["proofDigests"]])
                 self.assertEqual(tx.witness_hash(), b(v["witnessHash"]))
                 self.assertEqual(tx.tx_hash(), b(v["txHash"]))
+                self.assertEqual(tx.tx_hash("raw"), keccak(b(v["rawTransaction"])))
                 if "resolvedClaims" in v:
                     self.assertEqual(tx.resolved_claims(), [b(x) for x in v["resolvedClaims"]])
                 if "partial" in v and "signingPreimage" in v["partial"]:
