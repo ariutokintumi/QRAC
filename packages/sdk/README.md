@@ -23,6 +23,9 @@ any wallet, dApp or agent that wants accounts whose only key is hash-based. An [
   keeps the address. With a leanSPHINCS key (`leanAccount`, `migrateEoaLean`) both go through the public mempool, and
   run on the live network (addresses in `networks.js`). With an LMS key (`proofAccount`, `migrateEoa`) every transaction is
   over the mempool's validation limit for now, so the SDK refuses before it uses a key unless you pass `overLimit`.
+- **The same flows on hegota-devnet-1** (planned for 21 to 23 Dec 2026): pass `profile: hegota1.FRAME_CLAIM_PROFILE`
+  (EIP-8141 as of 18 Dec 2026, the V2 contracts, leanSPHINCS:160-v1). Tested end to end on a local node of the
+  devnet-1 reth image; not on a public network yet.
 - **Transaction formats** of the networks QRAC runs on: Sepolia (an ordinary wallet delivers the signed action),
   Daisugi ([EIP-8141](https://eips.ethereum.org/EIPS/eip-8141) frame transactions with
   [EIP-8250](https://eips.ethereum.org/EIPS/eip-8250) keyed nonces) and hegota-devnet-0 (EIP-8141 proof frames).
@@ -149,9 +152,36 @@ re-send may still be in a pool: a new transfer is safe only at that same nonce (
 one of the two can be included. If a
 deployment's answer is lost, the error names its transaction and the account's address.
 
+### Network profiles (hegota-devnet-1)
+
+Every flow of `hegota` takes `profile`: what differs between networks (the frame codec, the account contracts, the
+leanSPHINCS set). The default, `hegota.FRAME_PROOF_PROFILE`, is hegota-devnet-0. `hegota1.FRAME_CLAIM_PROFILE` runs the
+same flows, with the same key-safety rules, on the text planned for hegota-devnet-1: length-prefixed claims over a
+40-byte signature hash, the V2 contracts and leanSPHINCS:160-v1 keys (40 bytes, 130,687 signing requests per standard
+key, their own seed label).
+
+```js
+import { hegota, hegota1 } from '@qrac/sdk';
+const profile = hegota1.FRAME_CLAIM_PROFILE;
+const key = await hegota.leanKeyFromMnemonic(words, chainId, 0, 0, profile);   // leanSPHINCS:160-v1, about 4 s
+const { address } = await hegota.deployLeanAccount({ profile, rpc, chainId, wallet: funder, verifier, frameOps, leanKey: key,
+  mnemonic: words, accountIndex: 0, claimBytes: 40 });
+const acct = hegota.leanAccount({ profile, rpc, chainId, address, mnemonic: words, accountIndex: 0, journal: j });
+await acct.send({ to, value: 10n ** 15n });
+```
+
+A V2 account keeps the size of its LMS claims for good, chosen when it is made (`claimBytes`, 32 or 40; 40, the
+default, signs the whole 40-byte signature hash under `QRAC.FrameClaim.v2`; 32 signs its first 32 under
+`QRAC.FrameClaim.v1`). `proofAccount` reads it from the account; `deployLeanAccount`, `migrateEoa` and `migrateEoaLean`
+take it. The identifying hash of a frame transaction is still moving (EIPs master hashes the witness, the open PR 12974
+uses the signature hash, and the reth image for devnet-1 of 18 Dec 2026 uses keccak256 of the raw bytes): the profile
+records its own (`frameClaimProfile({ txHash: 'witness' | 'sighash' | 'raw' })`, default `witness`) and reads every
+receipt under all three and under the hash the node returns, so a send whose answer was lost is still found and
+reported, not signed again.
+
 A leanSPHINCS key of the standard profile may sign 340,000 distinct messages; the journal counts them on each device (its `lean` section, signed bytes and counts, does not travel with an imported journal file). A key passed as `leanKey` together with the words must be one they give for that chain and account number (key 0 for `deployLeanAccount` and `migrateEoaLean`).
 
-A leanSPHINCS account can move to a new key: `rotate()` installs the next key of the same words (key epoch 1, 2, ...) in one transaction that both keys sign, so the new key proves it signs before the account stores it (`switchToLeanSphincs`). It fits the public mempool (92,600 gas of validation with the expiry frame), and afterwards the old key no longer approves. The chain stores only the hash of the key, so the journal records its epoch; a device without that record tries the first `LEAN_EPOCH_SEARCH` (8) epochs, one key build each, and follows a rotation made elsewhere (leanSPHINCS keeps no one-time state to protect). For the same reason `rotate()` stops at key 7 by default; to go further, pass a larger `maxEpochs` on every device. Sends stop 16 signatures before the key's limit (`LEAN_ROTATION_RESERVE`): those are kept for rotations. Rotating helps when a copy of the key may have leaked or the key nears its limit; it does not help if the 24 words leaked.
+A leanSPHINCS account can move to a new key: `rotate()` installs the next key of the same words (key epoch 1, 2, ...) in one transaction that both keys sign, so the new key proves it signs before the account stores it (`switchToLeanSphincs`). It fits the public mempool (92,600 gas of validation with the expiry frame), and afterwards the old key no longer approves. The chain does not store the key's epoch (on hegota-devnet-0 it stores only the hash of the key), so the journal records it; a device without that record tries the first `LEAN_EPOCH_SEARCH` (8) epochs, one key build each, and follows a rotation made elsewhere (leanSPHINCS keeps no one-time state to protect). For the same reason `rotate()` stops at key 7 by default; to go further, pass a larger `maxEpochs` on every device. Sends stop 16 signatures before the key's limit (`LEAN_ROTATION_RESERVE`): those are kept for rotations. Rotating helps when a copy of the key may have leaked or the key nears its limit; it does not help if the 24 words leaked.
 
 ```js
 const acct = hegota.leanAccount({ rpc, chainId, address, mnemonic: words, accountIndex: 0, journal: j });
@@ -224,9 +254,9 @@ one file with a path to its own copy.
 | `frameSig` | Daisugi: EIP-8141 + EIP-8250 transactions, account address, restoring transaction |
 | `frameProof` | hegota-devnet-0: EIP-8141 proof frames and the LMS claim |
 | `leanSphincs160` | leanSPHINCS:160-v1, the set the open EIPs PR 12932 proposes for `LEANSPHINCS_VERIFIER`: `keygen`, `sign`, `verify`, `signClaimMessage`, `verifier`, `deriveSeed`; 40-byte keys and messages, 6,772-byte signatures, 130,687 signing requests per standard key (repeats included); the claim key is the public key itself, so there is no `claimKey`; its own seed label `QRAC/v1/leansphincs160-seed` |
-| `hegota1` | Transactions of the V2 contracts (`contracts/hegota/v2`), for EIP-8141 as of 18 Dec 2026 with the open PR 12932, planned for hegota-devnet-1. Builders and signers only, no network: `lmsSendTx` and `signLmsClaim` (an account signs the 32-byte hash under `QRAC.FrameClaim.v1` or the 40-byte one under `QRAC.FrameClaim.v2`, its choice at creation, `claimBytes` 32 or 40, 40 recommended), `fitClaimGas`, `leanSendTx`, `leanRotationTx` and `signLeanClaim` (leanSPHINCS:160-v1, 40-byte key), `lmsMigrationTx`, `leanMigrationTx` and `signSecp256k1` (EIP-7851), `accountCreationData` and `initializeData`. Byte for byte against the Python reference (`tools/qrac/hegota1.py`). The signers record nothing: reserve an LMS one-time key in the journal before `signLmsClaim`, and count leanSPHINCS signatures. The migration builders do not check the wallet, helper and verifier on chain as `migrateEoa` does. The account flows on devnet-1 (journal, delivery, the page) come when its clients do. |
-| `frameClaim` | EIP-8141 as of 18 Dec 2026, the text planned for hegota-devnet-1: length-prefixed claims, the SHAKE256 signature hash, `HASCLAIM` on a claim in memory (encoding, hashes and gas; no accounts on it yet) |
-| `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `settlePlain`, `settlePlainAll` and `plainFundingPlan`, `proofAccount` and `migrateEoa` (LMS); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
+| `hegota1` | Transactions of the V2 contracts (`contracts/hegota/v2`), for EIP-8141 as of 18 Dec 2026 with the open PR 12932, planned for hegota-devnet-1, and `FRAME_CLAIM_PROFILE` (`frameClaimProfile({ txHash })`), the profile that runs the `hegota` flows on it. Builders and signers: `lmsSendTx` and `signLmsClaim` (an account signs the 32-byte hash under `QRAC.FrameClaim.v1` or the 40-byte one under `QRAC.FrameClaim.v2`, its choice at creation, `claimBytes` 32 or 40, 40 recommended), `fitClaimGas`, `leanSendTx`, `leanRotationTx` and `signLeanClaim` (leanSPHINCS:160-v1, 40-byte key), `lmsMigrationTx`, `leanMigrationTx` and `signSecp256k1` (EIP-7851), `accountCreationData` and `initializeData`. Byte for byte against the Python reference (`tools/qrac/hegota1.py`). The signers record nothing: reserve an LMS one-time key in the journal before `signLmsClaim`, and count leanSPHINCS signatures. The migration builders do not check the wallet, helper and verifier on chain as `migrateEoa` does: the flows of `hegota` with this profile do. |
+| `frameClaim` | EIP-8141 as of 18 Dec 2026, the text planned for hegota-devnet-1: length-prefixed claims, the SHAKE256 signature hash, `HASCLAIM` on a claim in memory (encoding, hashes and gas); the codec of `FRAME_CLAIM_PROFILE` |
+| `hegota` | `leanAccount` (send and `rotate`), `deployLeanAccount` and `migrateEoaLean` (leanSPHINCS: they fit the public mempool), `sendPlain`, `settlePlain`, `settlePlainAll` and `plainFundingPlan`, `proofAccount` and `migrateEoa` (LMS), each with a `profile` (default `FRAME_PROOF_PROFILE`, hegota-devnet-0); the codecs (`leanSendTx`, `leanMigrationTx`, `leanRotationTx`, `signLeanClaim`, `migrationTx`, `signSecp256k1`, `signClaim`) |
 | `leanSphincs` | leanSPHINCS, the 144-bit set of hegota-devnet-0: `keygen`, `sign`, `verify`, `claimKey`, `signClaimMessage`, `verifier` (EIP-8141's input), `deriveSeed` (from the BIP-39 seed) |
 | `keccak` | Keccak-f[1600]: `keccak256` and `shake256` on bytes |
 | `relay` | `relayAccount`: the Sepolia flows (mint, attach, refresh, prepare, sign, submit, execute, send, cancel, rotate, restore) |
@@ -245,13 +275,13 @@ one file with a path to its own copy.
 - A journal store shared by several processes must save with compare-and-swap (`save(journal, expectedRevision)`
   throwing `JournalConflict`), as the bundled stores do; otherwise use it from one process only.
 - A store that cannot be read is an error, never an empty journal: an empty journal would hand out used keys.
-- The signed domains (`QRAC.Authorization.v1`, `QRAC.FrameTx.v1`, `QRAC.FrameClaim.v1`), the derivation tags
+- The signed domains (`QRAC.Authorization.v1`, `QRAC.FrameTx.v1`, `QRAC.FrameClaim.v1`, `QRAC.FrameClaim.v2`), the derivation tags
   (`QRAC/v1/...`) and the seed file labels are frozen: changing them changes every account.
 
 ## Tests
 
 The shared modules are byte-identical copies of the wallet's (`apps/web/js`), checked by `tools/tests/test_sdk.py`.
-Offline checks under Node.js 22.7 or later (no browser, no network, no install), from the repository root: `node packages/sdk/test/offline.mjs` (the `frameClaim` codec against EIP-8141's vectors, `leanSphincs160` against ethereum/lean-sphincs's known answers, the `hegota1` transactions against the Python reference, lost answers, funding transfers and a revert after a re-send, all against stand-in nodes).
+Offline checks under Node.js 22.7 or later (no browser, no network, no install), from the repository root: `node packages/sdk/test/offline.mjs` (the `frameClaim` codec against EIP-8141's vectors, `leanSphincs160` against ethereum/lean-sphincs's known answers, the `hegota1` transactions against the Python reference, lost answers, funding transfers and a revert after a re-send, a `FRAME_CLAIM_PROFILE` account that follows a node naming its transaction by another hash, and an LMS migration with that profile, all against stand-in nodes).
 
 The SDK's own tests run in a browser against the same vectors as the Python references:
 
@@ -289,6 +319,18 @@ expected reason; an error with no verdict from the node fails the check as incon
 
 ```
 .venv\Scripts\python tools/sdk_test_server.py 8097 --hegota http://127.0.0.1:8547
+```
+
+With `--hegota1 URL` and the local hegota-devnet-1 node of `tools/hegota1_node.py` (reth image
+`ethpandaops/reth:hegota-devnet-1` with `--dev`, chain id 1338 only), four more checks run the flows with
+`FRAME_CLAIM_PROFILE` against that client: LMS accounts with 40- and 32-byte claims (refused before a key is used, and
+by the node's mempool policy with `overLimit`); leanSPHINCS:160-v1 end to end (a deployment, a send to a new address, a
+migration with ECDSA off, a send from it, the node's own hash followed); a key rotation; and a lost answer found under
+the node's hash and reported, not signed again.
+
+```
+.venv\Scripts\python tools/hegota1_node.py start
+.venv\Scripts\python tools/sdk_test_server.py 8099 --hegota1 http://127.0.0.1:8548
 ```
 
 ## Next

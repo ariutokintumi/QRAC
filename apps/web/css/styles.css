@@ -121,6 +121,7 @@ button {
 button.secondary { background: transparent; color: var(--accent); }
 button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.secondary[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); } /* the chosen one of a pair */
 
 details.advanced { margin: 16px 0 4px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
 details.advanced summary { cursor: pointer; font-weight: 600; }

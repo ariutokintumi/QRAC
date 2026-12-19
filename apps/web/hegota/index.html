@@ -53,7 +53,9 @@
   <section class="panel">
     <h2>Network</h2>
     <dl class="kv" id="hNet"><dt>Relay</dt><dd class="muted">checking…</dd></dl>
-    <p class="small muted hidden" id="hNotLive">This site's relay to hegota-devnet-0 does not answer now, so nothing here can
+    <div class="row"><select id="hNetPick" class="hidden" aria-label="Network"></select></div>
+    <p class="act hidden" data-notice role="status"></p>
+    <p class="small muted hidden" id="hNotLive">This site's relay to the hegota devnet does not answer now, so nothing here can
       send. Try again later: devnets stop and restart.</p>
   </section>
 
@@ -102,12 +104,22 @@
       <button id="btnHForget" class="secondary hidden">Forget this record</button>
       <button id="btnHRotate" class="secondary hidden">Rotate to a new key</button>
     </div>
+    <div id="hClaimRow" class="hidden">
+      <div class="row" id="hClaimBytes" role="group" aria-label="LMS claim size of new accounts">
+        <span class="small">LMS claims of new accounts:</span>
+        <button type="button" class="secondary" data-bytes="40" aria-pressed="true">40 bytes (recommended)</button>
+        <button type="button" class="secondary" data-bytes="32" aria-pressed="false">32 bytes</button>
+      </div>
+      <p class="small muted">On this network an account keeps the size of its LMS claims for good: 40 bytes signs the
+        whole 40-byte signature hash, 32 bytes its first 32. These accounts sign with leanSPHINCS; the size counts if one
+        later switches to LMS keys. It applies to new accounts here and in section 4.</p>
+    </div>
     <div class="progress hidden" id="hProgress"><div></div></div>
     <p class="act hidden" data-notice role="status"></p>
     <dl class="kv" id="hAcct"></dl>
-    <p class="small muted">Building the key takes a few seconds. The account is a QRACProofAccount that stores
-      keccak256 of your leanSPHINCS public key; it approves a transaction only when the protocol has checked your
-      signature over it.</p>
+    <p class="small muted">Building the key takes a few seconds. The account is a QRACProofAccount that stores your
+      leanSPHINCS public key (keccak256 of it on hegota-devnet-0); it approves a transaction only when the protocol has
+      checked your signature over it.</p>
     <p class="small muted">"Rotate to a new key" moves the account to the next key of the same 24 words, in one
       transaction signed by the current key and the new one (the new key proves it signs before it is installed). The
       old key stops working, and your seed file stays the same. Use it before a key reaches its signature limit, or

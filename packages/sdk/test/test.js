@@ -3,7 +3,7 @@ import * as sdk from '../src/index.js';
 import { hexlify, getBytes, JsonRpcProvider, parseEther, getAddress, randomBytes, concat, toUtf8Bytes, toBeHex, SigningKey, computeAddress, keccak256 as ethersKeccak, Wallet } from 'ethers';
 
 const { sha256, lms, bip39, deriveTree, keys, journal: J, seed: S, authorization: A, networks: N, frameSig: F,
-  frameProof: P, relay: R, eip1193: X, daisugi: DS, rpc: RPC, hegota: HG, leanSphincs: LS, keccak: KC } = sdk;
+  frameProof: P, relay: R, eip1193: X, daisugi: DS, rpc: RPC, hegota: HG, leanSphincs: LS, keccak: KC, hegota1: H1, frameClaim: FC } = sdk;
 
 const rows = document.getElementById('rows');
 const summary = document.getElementById('summary');
@@ -52,6 +52,8 @@ async function refusesWith(fn, reason) {
 const RE_OTHER_TRANSFER = /^nonce \d+ already has a signed transaction \(/; // SDK: those bytes go only for the same transfer
 const RE_NOT_THE_WORDS = /^this leanSPHINCS key is not (the )?one the 24 words give/; // SDK
 const RE_ECDSA_OFF = /^sender not an eoa/; // node: ECDSA off after the EIP-7851 migration
+const RE_ECDSA_OFF_RETH = /^sender is not an eoa/i; // node (reth of hegota-devnet-1): the same
+const RE_OLD_KEY_RETH = /^EIP-8141 public mempool policy: validation prefix/; // node (reth): the old key's claim fails validation
 const RE_OLD_KEY = /^invalid frame execution: validation prefix frame failed/; // node: the old key's claim fails validation
 const RE_KEY_GONE = /^the account's leanSPHINCS key is not this key/; // SDK, reading the key the account holds now
 const RE_ROTATION_NEEDS_WORDS = /^a rotation needs the 24 words/; // SDK
@@ -1038,8 +1040,152 @@ async function hegotaLiveChecks() {
     `included send seen through a node behind: ${stA2}; unused nonce: ${stC}`);
 }
 
+// ---- hegota-devnet-1 against a real client on this machine (tools/hegota1_node.py, a local reth; sdk_test_server.py
+// --hegota1 URL): the flows of hegota.js with the frame-claim profile and the V2 contracts ----
+async function hegota1LiveChecks() {
+  const rpc = RPC.httpRpc(`${location.origin}/rpc/hegota1`);
+  let live = false;
+  try { live = BigInt(await rpc('eth_chainId')) === 1338n; } catch { live = false; } // no relay without --hegota1
+  if (!live) {
+    report('hegota-devnet-1 on a local node', null, 'start tools/hegota1_node.py and tools/sdk_test_server.py --hegota1 http://127.0.0.1:8548 to run these');
+    return;
+  }
+  const chainId = 1338;
+  const profile = H1.FRAME_CLAIM_PROFILE; // the witness hash of EIPs master: reth names these transactions by keccak256(raw)
+  const words = bip39.generateMnemonic();
+  const buildTree = async (I, seed) => (await treeInWorker(keys.LMS_TYPE, keys.OTS_TYPE, I, seed)).T;
+  const lmsKeyOf = async (account) => {
+    const { I, seed } = await keys.treeSecrets(words, { chainId, account, epoch: 0 });
+    return hx(lms.publicKey(keys.LMS_TYPE, keys.OTS_TYPE, I, await buildTree(I, seed)));
+  };
+  const setup = async (body) => {
+    const res = await fetch('/api/hegota1/setup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const env = await res.json();
+    if (!res.ok) throw new Error(`setup: ${env.error}`);
+    return env;
+  };
+  const journal = J.createJournal({ lockName: 'qrac-sdk-hegota1' });
+  const to = getAddress(hx(randomBytes(20)));
+
+  // LMS accounts with each claim size: found and checked; a send is refused before a key is used (over MAX_VERIFY_GAS);
+  // with overLimit the key is spent and the node includes it or refuses it, and the outcome is recorded
+  const lms0 = { ...await setup({ publicKey: await lmsKeyOf(0), eoa: getAddress(hx(randomBytes(20))), claimBytes: 40 }), m: 40, n: 0 };
+  const lms1 = { ...await setup({ publicKey: await lmsKeyOf(1), eoa: getAddress(hx(randomBytes(20))), claimBytes: 32 }), m: 32, n: 1 };
+  let ok = true;
+  const lmsOut = [];
+  for (const e of [lms0, lms1]) {
+    const A = HG.proofAccount({ profile, rpc, chainId, address: e.account, mnemonic: words, accountIndex: e.n, journal, buildTree });
+    ok &&= !!(await A.open()).locked;
+    await A.adopt();
+    const st = await A.state();
+    ok &&= st.claimBytes === e.m && st.relativeNonce === 1 && st.window.join() === '4,5,6,7' && st.scheme === 1;
+    let why = '';
+    try { await A.prepare({ to, value: 1n }); } catch (x) { why = x.message; }
+    ok &&= /MAX_VERIFY_GAS/.test(why) && !(await journal.read()).log.some((x) => x.accountId === `1338:${e.n}`);
+    const B = HG.proofAccount({ profile, rpc, chainId, address: e.account, mnemonic: words, accountIndex: e.n, journal, buildTree, overLimit: true, pollMs: 1000 });
+    let r = null;
+    let msg = '';
+    try { r = await B.send({ to, value: 1n }); } catch (x) { msg = x.message; }
+    const x0 = (await journal.read()).log.find((x) => x.accountId === `1338:${e.n}`);
+    lmsOut.push(`${e.m} bytes: ${r ? `included, frames ${r.statuses?.join('')}` : `${x0?.status}: ${(x0?.note || msg).slice(0, 60)}`}`);
+    e.result = r;
+    e.entry = x0;
+    ok &&= x0?.leaf === 4 && (r ? r.ok === true : x0.status === 'refused');
+  }
+  report('hegota-devnet-1 (local reth): LMS accounts with 40- and 32-byte claims found and checked; a send is refused before a key is used, and with overLimit the outcome is recorded',
+    ok, lmsOut.join('; '));
+
+  // leanSPHINCS:160-v1 end to end: an account (claims of 40 for a later LMS switch) deployed by a funding key, a send to a
+  // new address through the public mempool (state gas), an EOA migration with 32-byte claims and ECDSA off, a send from it
+  const lk2 = await HG.leanKeyFromMnemonic(words, chainId, 2, 0, profile);
+  const lk3 = await HG.leanKeyFromMnemonic(words, chainId, 3, 0, profile);
+  const eoa2Key = new SigningKey(hx(randomBytes(32)));
+  const eoa2 = computeAddress(eoa2Key.publicKey);
+  const env2 = await setup({ eoa: eoa2 });
+  const funder = new Wallet(eoa2Key.privateKey);
+  const g1 = await refusesWith(() => HG.deployLeanAccount({ profile, rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
+    leanKey: lk3, mnemonic: words, accountIndex: 2, pollMs: 1000 }), RE_NOT_THE_WORDS);
+  const g0 = await refusesWith(() => HG.deployLeanAccount({ rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
+    mnemonic: words, accountIndex: 2, pollMs: 1000 }), /^the opcode helper is not the one this SDK knows/); // devnet-0's profile: V1 code hashes
+  const dep = await HG.deployLeanAccount({ profile, rpc, chainId, wallet: funder, verifier: env2.verifier, frameOps: env2.frameOps,
+    mnemonic: words, accountIndex: 2, pollMs: 1000, claimBytes: 40 });
+  await HG.sendPlain({ rpc, chainId, wallet: funder, to: dep.address, value: 10n ** 17n, pollMs: 1000 });
+  const LA = HG.leanAccount({ profile, rpc, chainId, address: dep.address, leanKey: lk2, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  await LA.open();
+  const to2 = getAddress(hx(randomBytes(20)));
+  const sentA = await LA.send({ to: to2, value: 12345n });
+  const eA = (({ pending, history }) => [...pending, ...(history || [])])((await journal.read()).lean['1338:2']).find((x) => x.txHash === sentA.hash);
+  const parts = { guards: g1.ok && g0.ok, deploy: dep.publicKey === hx(lk2.publicKey) && dep.claimBytes === 40,
+    send: sentA.ok === true && BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12345n };
+  // the node names it by keccak256 of its raw bytes, not the profile's witness hash: kept and read as well
+  const nodeHash = sentA.receipt.transactionHash.toLowerCase();
+  parts.nodeHash = nodeHash !== sentA.hash && !!eA?.altHashes?.includes(nodeHash);
+  const migL = await HG.migrateEoaLean({ profile, rpc, chainId, eoa: eoa2, signDigest: eoa2Key, wallet: env2.wallet, leanKey: lk3, mnemonic: words,
+    accountIndex: 3, journal, pollMs: 1000, claimBytes: 32 });
+  parts.migration = migL.ok === true && migL.ecdsaOff && migL.scheme === 2 && migL.keyMatches && migL.claimBytes === 32
+    && (await rpc('eth_getCode', [eoa2, 'latest'])).toLowerCase() === ('0xef0101' + env2.wallet.slice(2)).toLowerCase();
+  const LB = HG.leanAccount({ profile, rpc, chainId, address: eoa2, leanKey: lk3, accountIndex: 3, journal, pollMs: 1000 });
+  await LB.open();
+  const sentB = await LB.send({ to: to2, value: 1n });
+  parts.sendB = sentB.ok === true && BigInt(await rpc('eth_getBalance', [to2, 'latest'])) === 12346n;
+  const head = await rpc('eth_getBlockByNumber', ['latest', false]);
+  const legacy = await new Wallet(eoa2Key.privateKey).signTransaction({ type: 2, chainId, nonce: Number(BigInt(await rpc('eth_getTransactionCount', [eoa2, 'latest']))),
+    to: to2, value: 1n, gasLimit: 21000n, maxFeePerGas: 2n * BigInt(head.baseFeePerGas) + 10n ** 9n, maxPriorityFeePerGas: 10n ** 9n });
+  const ecdsa = await nodeRefuses(() => rpc('eth_sendRawTransaction', [legacy]), RE_ECDSA_OFF_RETH);
+  parts.ecdsaOff = ecdsa.ok;
+  const failedParts = Object.entries(parts).filter(([, v]) => !v).map(([k]) => k);
+  report('hegota-devnet-1 (local reth): leanSPHINCS:160-v1 end to end: an account deployed by a funding key, a send to a new address, an EOA migration with ECDSA off, a send from it; the node\'s hash is followed',
+    !failedParts.length, `${failedParts.length ? `failed: ${failedParts.join(', ')}; ` : ''}deploy ${Number(dep.gasUsed).toLocaleString()} gas, send ${Number(sentA.receipt.gasUsed ?? 0).toLocaleString()}, migration ${Number(migL.receipt?.gasUsed ?? 0).toLocaleString()}; old key: ${ecdsa.msg.slice(0, 40)}`);
+
+  // key rotation: account 2 moves to key 1 of the words; key 0 is then refused, key 1 sends, and a journal that never saw
+  // the rotation finds key 1 by itself
+  const rotA = await LA.rotate();
+  const k21 = await HG.leanKeyFromMnemonic(words, chainId, 2, 1, profile);
+  const stA = await LA.state();
+  let rk = rotA.ok === true && rotA.epoch === 1 && rotA.publicKey === hx(k21.publicKey) && stA.epoch === 1 && stA.keyKnown === true
+    && stA.signaturesLeft === profile.lean.limit - HG.LEAN_ROTATION_RESERVE - 1
+    && (await rpc('eth_call', [{ to: dep.address, data: H1.ACCOUNT_V2.encodeFunctionData('leanPublicKey') }, 'latest'])).includes(hx(k21.publicKey).slice(2));
+  const nA = BigInt(await rpc('eth_getTransactionCount', [dep.address, 'latest']));
+  const headA = await rpc('eth_getBlockByNumber', ['latest', false]);
+  const old0 = H1.leanSendTx({ chainId, account: dep.address, nonce: nA, publicKey: lk2.publicKey, maxPriorityFeePerGas: HG.PRIORITY_FEE,
+    actions: [FC.frame(FC.MODE.SENDER, 0, to2, P.SEND_GAS, P.NEW_ACCOUNT_STATE_GAS, 1n, '0x')] });
+  const oldTx = H1.signLeanClaim({ ...old0, maxFee: FC.maxGas(old0) * (2n * BigInt(headA.baseFeePerGas) + HG.PRIORITY_FEE) }, lk2, 0);
+  const oldKey = await nodeRefuses(() => rpc('eth_sendRawTransaction', [FC.raw(oldTx)]), RE_OLD_KEY_RETH);
+  rk &&= oldKey.ok;
+  const sentR = await LA.send({ to: to2, value: 2n });
+  const fresh = HG.leanAccount({ profile, rpc, chainId, address: dep.address, mnemonic: words, accountIndex: 2,
+    journal: J.createJournal({ lockName: 'qrac-sdk-hegota1-fresh' }), pollMs: 1000 });
+  rk &&= sentR.ok === true && (await fresh.open()).epoch === 1;
+  report('hegota-devnet-1 (local reth): leanSPHINCS:160-v1 key rotation: the old key is refused, the new one sends, another journal finds it', rk,
+    `rotation ${Number(rotA.receipt?.gasUsed ?? 0).toLocaleString()} gas; old key: ${oldKey.msg.slice(0, 60)}`);
+
+  // a lost answer: the node got the send, the reply did not come back. The profile recorded its other hashes when it
+  // signed, so the receipt the node files under keccak256(raw) is found, and the same transfer is reported, not signed again
+  let lostOnce = true;
+  const flaky = async (method, params) => {
+    const out = await rpc(method, params);
+    if (method === 'eth_sendRawTransaction' && lostOnce) { lostOnce = false; throw new Error('network down (test)'); } // no node verdict
+    return out;
+  };
+  const to3 = getAddress(hx(randomBytes(20)));
+  const LF = HG.leanAccount({ profile, rpc: flaky, chainId, address: dep.address, mnemonic: words, accountIndex: 2, journal, pollMs: 1000 });
+  const lostMsg = await refusesWith(() => LF.send({ to: to3, value: 5n }), /network down \(test\)/);
+  const lostHash = (await journal.read()).lean['1338:2'].pending.slice(-1)[0]?.txHash;
+  let rep = null;
+  for (let t = 0; t < 20 && !(rep && rep.reported); t++) {
+    await sleepMs(1000);
+    rep = await LF.prepare({ to: to3, value: 5n });
+    if (rep.resend) rep = null; // still in the pool
+  }
+  const repR = rep?.reported ? await LF.signAndSend(rep) : null;
+  const lr = lostMsg.ok && rep?.reported === lostHash && repR?.already === true && repR.ok === true
+    && BigInt(await rpc('eth_getBalance', [to3, 'latest'])) === 5n;
+  report('hegota-devnet-1 (local reth): a lost answer is found under the node\'s hash and reported, not signed again', lr,
+    `reported ${String(rep?.reported).slice(0, 12)}…, found as ${String(repR?.receipt?.transactionHash).slice(0, 12)}…`);
+}
+
 (async () => {
-  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, leanSphincsChecks, hegotaChecks, relayChecks, providerChecks, daisugiChecks, hegotaLiveChecks]) {
+  for (const group of [cryptoChecks, codecChecks, journalChecks, seedAndNetworkChecks, leanSphincsChecks, hegotaChecks, relayChecks, providerChecks, daisugiChecks, hegotaLiveChecks, hegota1LiveChecks]) {
     try {
       await group();
     } catch (e) {

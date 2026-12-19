@@ -219,6 +219,11 @@ export function validateJournal(data) {
     // short plain words only (the legacy frame page wrote 'not mined' and nonce 'n/a')
     if (typeof e.status !== 'string' || !/^[a-z][a-z -]{0,23}$/.test(e.status)) bad(`log entry ${e.id}: status`);
     if (e.txHash != null && !isHex(e.txHash, 32)) bad(`log entry ${e.id}: transaction hash`);
+    // the other hashes a node may give the same bytes (hegota.js network profiles), and an LMS claim size (V2 accounts)
+    if (e.altHashes != null && (!Array.isArray(e.altHashes) || e.altHashes.length > 4 || !e.altHashes.every((h) => isHex(h, 32)))) {
+      bad(`log entry ${e.id}: other transaction hashes`);
+    }
+    if (e.claimBytes != null && e.claimBytes !== 32 && e.claimBytes !== 40) bad(`log entry ${e.id}: claim size`);
     if (e.nonce != null && !/^[\w./:-]{1,40}$/.test(String(e.nonce))) bad(`log entry ${e.id}: nonce`);
     if (e.createdAt != null && Number.isNaN(Date.parse(e.createdAt))) bad(`log entry ${e.id}: date`);
     for (const k of ['summary', 'note', 'message', 'signature', 'payload', 'raw']) {

@@ -137,6 +137,17 @@ class SdkTest(unittest.TestCase):
                     req("eth_chainId", "eth_sign"), b"[]", b"not json", b'{"method": 1}', b'"eth_chainId"'):
             self.assertFalse(relayable(bad), bad)
 
+    def test_local_devnet1_genesis(self):
+        """tools/hegota1_node.py's chain: Bogota from genesis, the EIP-8483 predeploys and the devnet-0 system contracts,
+        and no funds: the node adds only its own throwaway key."""
+        g = json.loads(read(ROOT, "tools", "data", "hegota1-local-genesis.json"))
+        self.assertEqual((g["config"]["chainId"], g["config"]["bogotaTime"]), (1338, 0))
+        alloc = {k.lower(): v for k, v in g["alloc"].items()}
+        for a in ("0x8874c93c00294137fc7f76089058d1cdf40a8483", "0xb02e5e352e1abbd14ebb6968110cac90270b8483",
+                  "0x0435cdb9d078c10dd7bf49838f916c1a260c8483", "0x81413f0cf12e9b6a49b1d0439e081c577d57ffff"):
+            self.assertGreater(len(alloc[a]["code"]), 2, a)
+        self.assertTrue(all(v.get("code") and int(v.get("balance", "0x0"), 16) == 0 for v in alloc.values()))
+
     def test_package_entry_points_exist_and_version(self):
         pkg = json.loads(read(SDK, "package.json"))
         self.assertEqual(pkg["name"], "@qrac/sdk")

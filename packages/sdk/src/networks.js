@@ -5,8 +5,10 @@
 //   relay           Sepolia: an ordinary wallet delivers the LMS-signed action and pays gas (QRACAccount.execute).
 //   frame-sig-8250  Daisugi: EIP-8141 frame transaction, signature inside the VERIFY frame, EIP-8250 keyed nonces.
 //   frame-proof     hegota-devnet-0: EIP-8141 PROOF frames, no EIP-8250 (frametx-proof.js, hegota.js).
+//   frame-claim     hegota-devnet-1 (planned): EIP-8141 claims with lengths and a 40-byte signature hash, the V2
+//                   contracts (frametx-claim.js, hegota1.js FRAME_CLAIM_PROFILE with the flows of hegota.js).
 
-export const PROFILE = { RELAY: 'relay', FRAME_SIG_8250: 'frame-sig-8250', FRAME_PROOF: 'frame-proof' };
+export const PROFILE = { RELAY: 'relay', FRAME_SIG_8250: 'frame-sig-8250', FRAME_PROOF: 'frame-proof', FRAME_CLAIM: 'frame-claim' };
 
 export const NETWORKS = Object.freeze({
   11155111: Object.freeze({

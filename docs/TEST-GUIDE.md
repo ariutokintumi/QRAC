@@ -95,7 +95,7 @@ With Node.js 22.7 or later (tested with 26.15.1), from the repository root:
 node packages/sdk/test/offline.mjs
 ```
 
-Expected: "All 6 checks passed". It loads the site's copy of the SDK (`apps/web/sdk/`, which imports the vendored ethers build, so nothing has to be installed) and runs against stand-in nodes in memory: the frame codec for EIP-8141 as of 18 Dec 2026 against the EIP's vectors and cross-vectors from the Python reference (gas and `HASCLAIM` too); leanSPHINCS:160-v1 against ethereum/lean-sphincs's known answers and QRAC's own seed label; the transactions of the V2 contracts for hegota-devnet-1 (LMS sends in both claim forms, a leanSPHINCS send and rotation, both migrations) against the Python reference byte for byte; a revert seen while waiting after a re-send; funding transfers whose outcome is not known (a used nonce is evidence only next to the transfer that has a receipt, only transfers to the same address need consent, and a node behind a transfer's nonce drops nothing: the transfer counts once the node catches up); and leanSPHINCS sends whose answer was lost (held at any age, consent that names every send shown and is recorded only once the new send is included with every frame successful, not after a refusal, a failed frame or a receipt without frame statuses, a late receipt reported, a reminder kept through a failed journal write, the history cap). These are the SDK's side. The page's side (the funding loop that keeps the records and asks, the rotation re-confirmation, the User mode views) and the checks against a real client need a browser (see above); the sponsor's checks are in the Python tests.
+Expected: "All 8 checks passed". It loads the site's copy of the SDK (`apps/web/sdk/`, which imports the vendored ethers build, so nothing has to be installed) and runs against stand-in nodes in memory: the frame codec for EIP-8141 as of 18 Dec 2026 against the EIP's vectors and cross-vectors from the Python reference (gas and `HASCLAIM` too); leanSPHINCS:160-v1 against ethereum/lean-sphincs's known answers and QRAC's own seed label; the transactions of the V2 contracts for hegota-devnet-1 (LMS sends in both claim forms, a leanSPHINCS send and rotation, both migrations) against the Python reference byte for byte; a revert seen while waiting after a re-send; funding transfers whose outcome is not known (a used nonce is evidence only next to the transfer that has a receipt, only transfers to the same address need consent, and a node behind a transfer's nonce drops nothing: the transfer counts once the node catches up); leanSPHINCS sends whose answer was lost (held at any age, consent that names every send shown and is recorded only once the new send is included with every frame successful, not after a refusal, a failed frame or a receipt without frame statuses, a late receipt reported, a reminder kept through a failed journal write, the history cap); and the hegota-devnet-1 profile through the same flows (a leanSPHINCS:160-v1 account whose node names each transaction by another hash than the profile's: the receipt is found under it, a lost answer is reported, not signed again, and a record of another address is never settled; an LMS EIP-7851 migration that reserves key 1023 once, signs the claim size asked and, after a lost answer, checks the size it was signed with). These are the SDK's side. The page's side (the funding loop that keeps the records and asks, the rotation re-confirmation, the User mode views) and the checks against a real client need a browser (see above); the sponsor's checks are in the Python tests.
 
 The SDK (`packages/sdk`) also has browser tests, against the same vectors:
 
@@ -180,6 +180,41 @@ every frame's status. The migration needs the first send included (it proves the
 EOA again and repeat with `--force` on `deploy-lean` and `deploy-wallet` (the tool never replaces contracts that have
 no code without it, since an RPC behind the chain looks the same; the old states are kept as copies), and a new
 `--name` for `migrate` (it refuses a state whose wallet is gone).
+
+### hegota-devnet-1 on a local node (before the network is live)
+
+`tools/hegota1_node.py` starts the reth image for hegota-devnet-1 (`ethpandaops/reth:hegota-devnet-1`, the build of
+18 Dec 2026 by digest) in `--dev` mode: chain id 1338, a block a second, Bogota from genesis, from
+`tools/data/hegota1-local-genesis.json` (the devnet-0 system contracts and the three EIP-8483 predeploys, without which
+that image builds no blocks). The chain's only funds belong to a throwaway key it makes in
+`.devnet/hegota1/local-reth.json`; the chain lives inside the container and is gone when it stops.
+
+```bash
+.venv\Scripts\python tools/hegota1_node.py start
+.venv\Scripts\python tools/sdk_test_server.py 8099 --hegota1 http://127.0.0.1:8548
+```
+
+Open `http://127.0.0.1:8099/packages/sdk/test/`: 22 checks plus four that run the SDK flows with the devnet-1 profile
+(the server deploys the V2 helper, claim verifier and delegate wallet when the node lacks them). LMS accounts with 40-
+and 32-byte claims are found and read their claim size; a send is refused before a key is used, and with `overLimit`
+the node refuses it ("EIP-8141 public mempool policy: verification gas budget exceeded"), recorded with the key spent.
+leanSPHINCS:160-v1 lands end to end: a deployment of the account (10,470,981 gas; the wallet's takes 15.1 million, 90%
+of the 16,777,216 one transaction may use), a send to a new address (its frame carries 183,600 of state gas), an EIP-7851 migration with
+32-byte claims, a send from the migrated address, its old ECDSA key refused ("sender is not an EOA"); then a rotation
+(the old key refused by the mempool's validation, the new key sends, another journal finds it) and a lost answer found
+under the node's hash (reth names a frame transaction by keccak256 of its raw bytes) and reported, not signed again.
+`--hegota` and `--hegota1` together run both (32 checks).
+
+The site's page runs against both nodes at once, with a network picker:
+
+```bash
+.venv\Scripts\python tools/hegota_site.py 8100 --node http://127.0.0.1:8547 --node1 http://127.0.0.1:8548
+```
+
+Open `http://127.0.0.1:8100/hegota/`: the network picker lists both and starts on devnet-1 (the page uses the network the person picked, else an entry marked `"default": true`, else the newest profile, `frame-claim`).
+Section 2 shows two buttons for the LMS claim size of new accounts (40 bytes, recommended, or 32), on devnet-1 only;
+the account's view shows the size it keeps. The steps of devnet-0 above work the same on devnet-1, with leanSPHINCS:160-v1
+keys (130,687 signatures per key; the key builds in about four seconds).
 
 ## Evidence
 

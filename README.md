@@ -75,7 +75,7 @@ What QRAC.me does not claim: privacy, MEV protection, compatibility with apps th
 | Account action on Sepolia (one transfer) | about 507k gas |
 | Creating an account on Sepolia | 10.5M gas standalone, 738k gas minted (14x cheaper) |
 | Key tree in the browser | 1,024 keys in 1 to 3.5 s, one signature in a few ms |
-| Tests | 267 Python tests, 22 browser checks, 33 SDK browser checks that run today (3 more kept for the retired Daisugi devnet), and 6 offline SDK checks under Node.js |
+| Tests | 268 Python tests, 22 browser checks, 37 SDK browser checks that run today (3 more kept for the retired Daisugi devnet), and 8 offline SDK checks under Node.js |
 
 ## Try it
 

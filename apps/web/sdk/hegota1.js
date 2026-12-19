@@ -1,7 +1,8 @@
 // QRAC.me transactions for the V2 contracts (contracts/hegota/v2) on EIP-8141 as of EIPs master d2bd6d42 with the
-// open PR 12932, the text planned for hegota-devnet-1. Builders and signers only (no network): port of
-// tools/qrac/hegota1.py, byte for byte against its vectors (test/hegota1-vectors.json). The hegota-devnet-0 flows
-// (hegota.js) do not change; the account flows on devnet-1 come when its clients do.
+// open PR 12932, the text planned for hegota-devnet-1. Builders and signers (port of tools/qrac/hegota1.py, byte for
+// byte against its vectors, test/hegota1-vectors.json), and FRAME_CLAIM_PROFILE: the network profile that runs the
+// account flows of hegota.js (proofAccount, migrateEoa, leanAccount, deployLeanAccount, migrateEoaLean) on this text,
+// with the same key-safety rules. Pass it as `profile`; hegota-devnet-0 keeps hegota.js's default profile.
 //
 //   LMS account      claim 0x20 || m || keccak256(publicKey || u32 q) || m zero bytes, proof publicKey (56) || signature.
 //                    m is the account's claim size, fixed at creation: 32 (the key signs
@@ -14,6 +15,7 @@
 
 import { AbiCoder, Interface, Signature, concat, getAddress, getBytes, hexlify, keccak256, recoverAddress, toUtf8Bytes,
   zeroPadValue } from './eth.js';
+import { PROFILE } from './networks.js';
 import * as C from './frametx-claim.js';
 import * as P from './frametx-proof.js';
 import * as lms from './lms.js';
@@ -272,3 +274,57 @@ export async function signSecp256k1(t, signDigest, index = 0) {
   if (proof[0] > 1 || lower(zeroPadValue(signer, 32)) !== lower(hexlify(d.subarray(2, 34)))) throw new Error('the ECDSA key is not the one this frame claims');
   return C.withProof(t, index, hexlify(proof));
 }
+
+// ---- the network profile for hegota.js --------------------------------------------------------------------------------
+
+export const TX_HASH_MODES = Object.freeze(['witness', 'sighash', 'raw']);
+
+/**
+ * The frame-claim profile of hegota.js's flows (see "network profiles" there): this file's builders and signers,
+ * frametx-claim.js and the V2 contracts. `txHash` is the identifying hash it computes and records: 'witness' (EIPs
+ * master d2bd6d42), 'sighash' (EIPs PR 12974) or 'raw' (keccak256 of the raw bytes, what reth's hegota-devnet-1 image of
+ * 18 Dec 2026 returns). Receipts are read under all three, and under the hash eth_sendRawTransaction returns.
+ */
+export function frameClaimProfile({ txHash = 'witness' } = {}) {
+  if (!TX_HASH_MODES.includes(txHash)) throw new Error("txHash is 'witness', 'sighash' or 'raw'");
+  const codec = Object.freeze({ ...C, txHash: (t) => C.txHash(t, txHash), SEND_GAS: P.SEND_GAS, NEW_ACCOUNT_STATE_GAS: P.NEW_ACCOUNT_STATE_GAS });
+  const order = [txHash, ...TX_HASH_MODES.filter((m) => m !== txHash)];
+  const probe = getBytes(concat([keccak256(toUtf8Bytes('QRAC leanSPHINCS key check (local only, never sent)')), new Uint8Array(8)]));
+  return Object.freeze({
+    name: PROFILE.FRAME_CLAIM,
+    txHashMode: txHash,
+    codec,
+    txHashes: (signed) => order.map((m) => C.txHash(signed, m)),
+    account: ACCOUNT_V2,
+    frameOpsRuntimeKeccak: FRAME_OPS_V2_RUNTIME_KECCAK,
+    claimVerifierRuntimeKeccak: CLAIM_VERIFIER_V2_RUNTIME_KECCAK,
+    signSecp256k1: (t, signDigest, index) => signSecp256k1(t, signDigest, index),
+    lms: Object.freeze({
+      claimBytes: async (call, address) => Number(await call(address, 'lmsClaimBytes')),
+      defaultClaimBytes: DEFAULT_LMS_CLAIM_BYTES,
+      sendTx: (o) => lmsSendTx(o),
+      fit: (build, key, q, m) => fitClaimGas(build, key, q, m),
+      sign: (t, tree, leaf, index) => signLmsClaim(t, tree, leaf, index),
+      migrationTx: (o) => lmsMigrationTx(o),
+    }),
+    lean: Object.freeze({
+      set: '160',
+      keyLength: LEAN_KEY_LENGTH,
+      limit: L160.PROFILES.standard.limit,
+      standardB: L160.PROFILES.standard.b,
+      deriveSeed: L160.deriveSeed,
+      keygen: (seed) => L160.keygen(seed, L160.PROFILES.standard.b),
+      stored: (publicKey) => hexlify(getBytes(publicKey)), // the account keeps the 40-byte key itself
+      sendTx: (o) => leanSendTx(o),
+      rotationTx: (o) => leanRotationTx(o),
+      migrationTx: (o) => leanMigrationTx(o),
+      sign: (t, key, index) => signLeanClaim(t, key, index),
+      // one signing request of the key that no journal counts (a deployment has none): LEAN_ROTATION_RESERVE covers it
+      selfCheck: (key) => L160.verify(getBytes(key.publicKey), probe, L160.signClaimMessage(key, probe)),
+      creationData: (verifier, frameOps, publicKey, claimBytes) => accountCreationData(verifier, frameOps, publicKey, claimBytes),
+    }),
+  });
+}
+
+/** hegota-devnet-1 as EIPs master states it (witness hash); frameClaimProfile({ txHash }) for a network that differs. */
+export const FRAME_CLAIM_PROFILE = frameClaimProfile();

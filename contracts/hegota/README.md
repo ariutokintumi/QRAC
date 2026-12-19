@@ -45,7 +45,11 @@ The contracts above are not changed.
   fallback, or `receive()` before set-up, reverts, so a migration whose last frame misses `initialize` is undone
   instead of leaving the account with ECDSA off and no key.
 
-Tests: `tools/tests/test_hegota_v2.py` (20, on a local EVM with stand-ins for the new instructions).
+Tests: `tools/tests/test_hegota_v2.py` (20, on a local EVM with stand-ins for the new instructions). On a local node of
+the reth image for hegota-devnet-1 (`tools/hegota1_node.py`, 19 Dec 2026) the account deploys in 10,470,981 gas and
+the wallet in about 15.1 million (90% of the 16,777,216 one transaction may use); leanSPHINCS sends, a rotation and an
+EIP-7851 migration land with every frame successful through the SDK's flows (`FRAME_CLAIM_PROFILE`), and reth's mempool
+refuses an LMS send for its validation gas, as geth does on devnet-0.
 
 ## Status and open points
 
