@@ -21,8 +21,8 @@ function report(name, ok, detail = '') {
 const hx = (b) => hexlify(b);
 const by = (h) => getBytes(h);
 
-/** Load the User mode fixture in a hidden frame and wait for its result (at most 60 seconds: a background tab is slow). */
-function userModeFixture() {
+/** Load a User mode fixture in a hidden frame and wait for its result (at most 60 seconds: a background tab is slow). */
+function userModeFixture(src = 'test/user-mode.html') {
   return new Promise((resolve) => {
     const f = document.createElement('iframe');
     f.hidden = true;
@@ -35,7 +35,7 @@ function userModeFixture() {
       if (r) done(r);
       else if (Date.now() > end) done({ ok: false, detail: 'the fixture gave no result in 60 s' });
     }, 100);
-    f.src = 'test/user-mode.html';
+    f.src = src;
     document.body.appendChild(f);
   });
 }
@@ -269,6 +269,10 @@ async function run() {
   // User mode of the hegota page over a stand-in API (test/user-mode.html, no network): answers in reverse order
   const ua = await userModeFixture();
   report('User mode: a late answer never shows another account, switching clears the previous wallet, Send goes from the account on screen, the stored mode is untouched', ua.ok, ua.detail);
+  // the same for the Sepolia page (test/user-mode-sepolia.html): a delayed answer after another account loaded, and
+  // actions that start only on the account shown (QRAC-20261219-01)
+  const us = await userModeFixture('test/user-mode-sepolia.html');
+  report('User mode, Sepolia: a delayed answer never repaints another account, and Send, Add funds and Restore start only on the account shown', us.ok, us.detail);
 
   summary.textContent = failed === 0 ? `All ${passed} checks passed` : `${failed} of ${passed + failed} checks FAILED`;
   summary.className = 'pill ' + (failed === 0 ? 'ok' : 'bad');

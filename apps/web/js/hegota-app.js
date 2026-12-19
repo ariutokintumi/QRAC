@@ -589,7 +589,7 @@ async function checkLeftovers(to, shown = null) {
     plainDrop(left.hash);
     if (o.receipt) log(`an earlier transfer of the funding key was included: ${formatEther(BigInt(left.value))} ETH to ${left.to} (tx ${left.hash})`);
     else if (o.code === 'nonce-used') log(`the earlier transfer ${left.hash} can never be included: another kept transfer of its nonce ${left.nonce} has a receipt. Dropped`);
-    else log(`the earlier transfer ${left.hash} will not be included (${explain(o.error)}): dropped`);
+    else if (o.code === 'reverted') log(`the earlier transfer ${left.hash} was included and reverted: it did nothing. Dropped`);
   }
   for (const o of results) if (o.code === 'refused') log(`the node refuses the earlier transfer ${o.sent.hash} (${explain(o.error)}): a new one takes its nonce ${o.sent.nonce}, so only one of them can be included`);
   return plan;
@@ -613,13 +613,14 @@ async function plainSend(to, amount) {
     throw new Error(`an earlier transfer of the funding key (${c.pending[0].sent.hash}) has no outcome yet (${explain(c.pending[0].error)}). `
       + 'Nothing new was sent: try again in a minute');
   }
-  for (const u of c.unknownOther) log(`kept: the earlier transfer ${u.hash} to ${u.to} has no known outcome; it is checked again next time`);
+  const whyText = (u) => (c.why?.[u.hash] === 'nonce-gap' ? 'the node is behind its nonce (a node behind, or a restart)' : 'its nonce was used, but no node shows its receipt');
+  for (const u of c.unknownOther) log(`kept: the earlier transfer ${u.hash} to ${u.to} has no known outcome (${whyText(u)}); it is checked again next time`);
   if (c.unknownSame.length) {
     const shown = c.unknownSame.map((u) => u.hash);
     const amountOf = (u) => { try { return `${formatEther(BigInt(u.value))} devnet ETH`; } catch { return 'an unknown amount'; } };
-    const list = c.unknownSame.map((u) => `- ${amountOf(u)} (${u.hash})`).join('\n');
+    const list = c.unknownSame.map((u) => `- ${amountOf(u)} (${u.hash}): ${whyText(u)}`).join('\n');
     const ask = `${shown.length === 1 ? 'An earlier transfer' : `${shown.length} earlier transfers`} of the funding key to ${to} may have gone `
-      + `through: ${shown.length === 1 ? 'its nonce was used, but no node shows its receipt' : 'their nonces were used, but no node shows their receipts'}.`
+      + 'through, and the outcome is not known:'
       + `\n${list}\n\nSend this new transfer of ${formatEther(amount)} devnet ETH anyway? `
       + `${shown.length === 1 ? 'Both' : 'All of them and the new one'} may arrive. Cancel to wait and check again later.`;
     if (!window.confirm(ask)) {

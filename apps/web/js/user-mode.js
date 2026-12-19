@@ -4,7 +4,7 @@
 import * as E from './eth.js';
 
 const PAGE = document.body.dataset.page; // 'sepolia' | 'hegota' | 'daisugi' | 'frame' (all but sepolia one folder down)
-const UP = PAGE === 'sepolia' ? '' : '../';
+const UP = document.body.dataset.up ?? (PAGE === 'sepolia' ? '' : '../'); // a page may name its own prefix (the test fixtures)
 const API_NAME = { sepolia: 'QRACAPI', hegota: 'QRACHAPI', daisugi: 'QRACDAPI', frame: 'QRACFAPI' }[PAGE] || 'QRACAPI';
 const MODE_KEY = 'qrac.v1.uimode';
 const DEFAULT_TO = '0x8943545177806ED17B9F23F0a21ee5948eCaa776';
@@ -136,8 +136,26 @@ function viewKey(note = '') {
 
 // ------------------------------------------------------------------------------------------- Sepolia (today)
 
-async function renderSepolia() {
-  const st = await API.state();
+// Sepolia views are drawn from one API.state() answer; a later render or account switch makes an earlier answer stale,
+// and a stale answer or error never paints (QRAC-20261219-01). Actions check the account again when they start.
+let sepoliaRenders = 0;
+async function renderSepolia(redraws = 0) {
+  const mine = ++sepoliaRenders;
+  let st;
+  try {
+    st = await API.state();
+  } catch (e) {
+    if (mine !== sepoliaRenders) return;
+    throw e;
+  }
+  if (mine !== sepoliaRenders) return;
+  // the selection moved while it was read: read again for the account in use (a few times at most, then say so)
+  if (st.account && st.currentId !== undefined && (st.account.id ?? null) !== (st.currentId ?? null)) {
+    if (redraws < 3) return renderSepolia(redraws + 1);
+    view().innerHTML = '<h1>Checking your account</h1><p>The account in use kept changing while it loaded. Nothing is shown or sent until it settles.</p><button class="ua-btn" id="uaRetry">Try again</button>';
+    document.getElementById('uaRetry').onclick = (ev) => withBusy(ev.currentTarget, () => render());
+    return;
+  }
   if (!st.hasSeed) return viewKey();
   if (!st.connected) {
     // reconnect silently if the wallet already authorized this site
@@ -145,8 +163,10 @@ async function renderSepolia() {
       renderSepolia.tried = true;
       try {
         const accts = await window.ethereum.request({ method: 'eth_accounts' });
-        if (accts && accts.length) { await API.connectWallet(); return renderSepolia(); }
+        if (mine !== sepoliaRenders) return;
+        if (accts && accts.length) { await API.connectWallet(); return renderSepolia(); } // a new render is never stale
       } catch { /* ask below */ }
+      if (mine !== sepoliaRenders) return;
     }
     return viewConnect(st);
   }
@@ -160,9 +180,16 @@ async function renderSepolia() {
   if (!minted.length) return viewCreateSepolia(st);
   if (!st.account?.address || (!renderSepolia.picked && st.account.id !== minted[0].id)) {
     renderSepolia.picked = true;
-    await API.selectAccount(minted[0].id);
+    try {
+      await API.selectAccount(minted[0].id);
+    } catch (e) {
+      if (mine !== sepoliaRenders) return;
+      throw e;
+    }
+    if (mine !== sepoliaRenders) return;
     return renderSepolia();
   }
+  renderSepolia.picked = true; // the newest account is picked on the first view only: a later choice is never undone
   return viewWalletSepolia(st, minted);
 }
 
@@ -315,13 +342,16 @@ function viewLockedSepolia(st, minted) {
     const note = document.getElementById('uaRestoreNote');
     if (restoring) { // check only: never signs anything new
       try {
+        API.expectAccount(a.id);
         const r = await API.checkRestore();
         if (r.state === 'waiting') note.innerHTML = '<p class="ua-note">Still waiting for it to be included. Check again in a minute.</p>';
         else await render();
       } catch (e) { note.innerHTML = errorBox(e); }
       return;
     }
+    try { API.expectAccount(a.id); } catch (e) { note.innerHTML = errorBox(e); return; }
     if (!confirm(API.restoreConfirmText)) return;
+    try { API.expectAccount(a.id); } catch (e) { note.innerHTML = errorBox(e); return; } // the question may have been open a while
     const items = [{ t: 'Reading which one-time keys the chain shows as used', s: 'run' }, { t: 'Signing the restoring action' },
       { t: 'Delivering it', sub: 'confirm in your wallet' }, { t: 'Confirmed on Sepolia' }];
     const draw = () => { note.innerHTML = progress(items); };
@@ -362,7 +392,10 @@ function panelSepolia(p, st, note = '') {
     el.innerHTML = `<div class="ua-panel"><label for="uaFundAmt">Amount from your wallet (ETH)</label><input id="uaFundAmt" value="0.02">
       <button class="ua-btn" id="uaFund">Add funds</button>${note}</div>`;
     document.getElementById('uaFund').onclick = (ev) => withBusy(ev.currentTarget, async () => {
-      try { await API.fundCurrent(document.getElementById('uaFundAmt').value.trim()); panel = null; await render(); } catch (e) { panelSepolia('fund', st, errorBox(e)); }
+      try {
+        API.expectAccount(a.id);
+        await API.fundCurrent(document.getElementById('uaFundAmt').value.trim()); panel = null; await render();
+      } catch (e) { panelSepolia('fund', st, errorBox(e)); }
     });
   } else if (p === 'send') {
     el.innerHTML = `<div class="ua-panel"><label for="uaTo">To</label><input id="uaTo" placeholder="0x…">
@@ -383,6 +416,7 @@ function panelSepolia(p, st, note = '') {
       const draw = () => { prog.innerHTML = progress(items); };
       const order = { review: 0, sign: 1, submit: 2, done: 3 };
       try {
+        API.expectAccount(a.id);
         const done = await API.sendEth(to, amt, (step, info) => {
           const i = order[step];
           items.forEach((it, k) => { if (k < i) it.s = 'ok'; });

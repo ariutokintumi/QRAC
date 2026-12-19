@@ -167,6 +167,13 @@ export function frameStatuses(receipt) {
   return null;
 }
 
+/** true only when every frame of the receipt reports success; false if one failed; null when the receipt carries no
+ *  statuses (missing, or an empty list): an unknown action result is never taken as success (QRAC-20261218-01). */
+export function framesOk(statuses) {
+  if (!Array.isArray(statuses) || !statuses.length) return null;
+  return statuses.every((s) => s === 1) ? true : (statuses.some((s) => s === 0) ? false : null);
+}
+
 // ---- shared plumbing ----------------------------------------------------------------------------------------------------
 
 function client(rpc, chainId) {
@@ -282,7 +289,7 @@ async function deliver({ R, journal, entryId, note, raw, hash, log, pollMs, slee
     const r = await R('eth_getTransactionReceipt', [hash]).catch(() => null);
     if (r) {
       const statuses = frameStatuses(r);
-      const ok = statuses ? statuses.every((s) => s === 1) : null; // null: this client names the statuses otherwise
+      const ok = framesOk(statuses); // null: no statuses to read (missing or empty): the action is not known to have happened
       await note({ status: ok === false ? 'failed' : 'included', block: Number(r.blockNumber), frames: statuses, raw: null,
         note: ok === false ? 'included, but a frame failed: the nonce and the key are consumed, the action did not happen'
           : ok === null ? 'included; frame statuses not found in the receipt: check the action on chain' : '' });
@@ -1170,12 +1177,23 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
         throw new Error('that transaction has no receipt on this node now: prepare again');
       }
       const statuses = frameStatuses(r);
-      await mark(plan.reported, false);
-      // an agreed send whose own answer was lost, now seen included: the consent it carried is recorded as well
-      const agreed = (((await J.read())?.pending || []).concat((await J.read())?.history || [])).find((x) => x.txHash === plan.reported)?.consentFor;
-      if (agreed?.length && !(statuses && !statuses.every((v) => v === 1))) await consentedWrite(agreed, plan.reported).catch(() => {});
-      log(`the earlier transaction of this transfer, ${plan.reported}, was included in block ${Number(r.blockNumber)}: nothing new was signed`);
-      return { ok: statuses ? statuses.every((v) => v === 1) : null, receipt: r, statuses, hash: plan.reported, already: true };
+      const ok = framesOk(statuses);
+      // one journal operation clears the reminder and, for an agreed send whose own answer was lost and that is now seen
+      // included with every frame successful, records the consent it carried (QRAC-20261219-02, 18-01). If it fails, the
+      // reminder stays: the next prepare() reports this transaction again instead of signing a new one.
+      await J.note((lean) => {
+        const cur = lean[id];
+        const all = [...(cur?.pending || []), ...(cur?.history || [])];
+        const x = all.find((y) => y.txHash === plan.reported);
+        if (!x) return;
+        delete x.unreported;
+        if (ok === true && x.consentFor?.length) {
+          const covered = new Set(x.consentFor);
+          for (const y of all) if (covered.has(y.txHash) && !y.sendAgainAt) Object.assign(y, { sendAgainAt: new Date().toISOString(), sendAgainFor: plan.reported });
+        }
+      });
+      try { log(`the earlier transaction of this transfer, ${plan.reported}, was included in block ${Number(r.blockNumber)}: nothing new was signed`); } catch { /* the outcome is returned anyway */ }
+      return { ok, receipt: r, statuses, hash: plan.reported, already: true };
     }
     if (plan.resend) {
       const p = ((await J.read())?.pending || []).find((x) => x.txHash === plan.resend);
@@ -1215,10 +1233,11 @@ export function leanAccount({ rpc, chainId, address, mnemonic, accountIndex = 0,
     return plan.rotation ? { ...r, ...(await rotated(r, plan.rotation.epoch)) } : r;
   }
 
-  /** The agreed new send (`plan.sendAgain`, the earlier sends the person was shown) is included: those sends hold no more.
-   *  A failed write only means the person is asked again: it never turns a delivered send into an error. */
+  /** The agreed new send (`plan.sendAgain`, the earlier sends the person was shown) is included with every frame
+   *  successful: those sends hold no more. A receipt without frame statuses records nothing (the earlier sends stay held,
+   *  QRAC-20261218-01). A failed write only means the person is asked again: it never turns a delivered send into an error. */
   async function consented(plan, r, hash) {
-    if (!plan.sendAgain?.length || r.ok === false) return;
+    if (!plan.sendAgain?.length || r.ok !== true) return;
     await consentedWrite(plan.sendAgain, hash).catch(() => {});
   }
   async function consentedWrite(list, hash) {
@@ -1330,7 +1349,9 @@ const NONCE_USED_TEXT = (sent) => `nonce ${sent.nonce} of ${sent.from} was used 
  *                 nonce does not say which transaction used it, so these bytes may be the ones included (a node far
  *                 behind). A new transaction is safe only with positive evidence that another one took the nonce (see
  *                 settlePlainAll) or the person's consent
- *   'nonce-gap'   the chain stays behind that nonce over several reads (a chain that restarted): the same
+ *   'nonce-gap'   the node stays behind that nonce over several reads: a node far behind (these bytes may be included
+ *                 on the chain it has not reached yet) or a chain that restarted. Nothing is decided: the bytes are
+ *                 kept and their outcome is unknown until a later read shows it (QRAC-20261215-01)
  *   'reverted'    they were included and reverted: they did nothing, so a new transaction is safe
  *   'refused'     a node refused the re-send while their nonce is still free: they may still be in a pool, so a new
  *                 transaction is safe only at that same nonce (sendPlain's `nonce`), where at most one is included
@@ -1358,7 +1379,7 @@ export async function settlePlain({ rpc, chainId, sent, pollMs = 3000, tries = 8
     throw Object.assign(new Error(NONCE_USED_TEXT(sent)), { code: 'nonce-used' });
   }
   if (n < BigInt(sent.nonce)) {
-    // a restart, or one read from a node that is behind: confirm over several reads before calling these bytes dead
+    // a node behind, or a restart: read several times; if it stays behind, nothing is decided about these bytes
     let behind = true;
     for (let i = 0; i < 5 && behind; i++) {
       await new Promise((ok) => setTimeout(ok, pollMs));
@@ -1367,7 +1388,8 @@ export async function settlePlain({ rpc, chainId, sent, pollMs = 3000, tries = 8
       if ((await C.nonce(getAddress(sent.from))) >= BigInt(sent.nonce)) behind = false;
     }
     if (behind) {
-      throw Object.assign(new Error(`the chain is at nonce ${n} for ${sent.from}, behind ${sent.nonce}: these bytes are from before a restart`), { code: 'nonce-gap' });
+      throw Object.assign(new Error(`this node is at nonce ${n} for ${sent.from}, behind ${sent.nonce}: a node far behind, or a chain `
+        + 'that restarted. The outcome of these bytes is not known yet: they are kept and checked again'), { code: 'nonce-gap' });
     }
   }
   try {
@@ -1395,8 +1417,8 @@ export async function settlePlain({ rpc, chainId, sent, pollMs = 3000, tries = 8
  * { sent, receipt } (included), or { sent, code, error }. A 'nonce-used' result stays 'nonce-used' (these bytes can
  * never be included) only when another of `sents` with the same sender and nonce has a receipt here (a revert counts):
  * positive evidence of which transaction took the nonce. Otherwise it becomes 'unknown': it may have been included, and
- * a new transaction may pay twice. A 'refused' result at a nonce taken that way becomes 'nonce-used' too. Errors
- * without a code are no answer from the node: nothing is decided about those bytes.
+ * a new transaction may pay twice. A 'refused' or 'nonce-gap' result at a nonce taken that way becomes 'nonce-used' too.
+ * Errors without a code are no answer from the node: nothing is decided about those bytes.
  */
 export async function settlePlainAll({ rpc, chainId, sents, pollMs = 3000, tries = 80 }) {
   const out = [];
@@ -1417,8 +1439,8 @@ export async function settlePlainAll({ rpc, chainId, sents, pollMs = 3000, tries
   const byAnother = (o) => { const at = slot(o.sent); return !!at && [...(taken.get(at) || [])].some((h) => h !== lower(o.sent?.hash)); };
   for (const o of out) {
     if (o.code === 'nonce-used' && !byAnother(o)) o.code = 'unknown';
-    // bytes refused at a nonce another kept transaction of this pass took: they can never be included
-    else if (o.code === 'refused' && byAnother(o)) o.code = 'nonce-used';
+    // bytes refused, or behind the node, at a nonce another kept transaction of this pass took: never to be included
+    else if ((o.code === 'refused' || o.code === 'nonce-gap') && byAnother(o)) o.code = 'nonce-used';
   }
   return out;
 }
@@ -1429,12 +1451,14 @@ export async function settlePlainAll({ rpc, chainId, sents, pollMs = 3000, tries
  * evidence). `reuse`: the lowest nonce of bytes a node refuses while it is free (a new transfer takes it). `pending`: no
  * answer, nothing decided. `unknownSame`: transfers to `to` that may have paid: a new one needs the person's consent,
  * naming exactly these. `unknownOther`: transfers to other recipients whose outcome is not known: kept, and not a reason
- * to stop this one. Consent never drops a record. With `shown` (the hashes the person was shown), `changed` says that
- * an unknown transfer to `to` appeared that they were not shown: ask again.
+ * to stop this one. `why`: for each unknown hash, 'nonce-used' (its nonce was used, no receipt shows) or 'nonce-gap'
+ * (the node is behind its nonce: a node far behind, or a restart; QRAC-20261215-01). Consent never drops a record.
+ * With `shown` (the hashes the person was shown), `changed` says that an unknown transfer to `to` appeared that they
+ * were not shown: ask again.
  */
 export function plainFundingPlan({ results, to, shown = null }) {
   const same = (x) => { try { return !!x?.to && getAddress(x.to) === getAddress(String(to)); } catch { return false; } };
-  const plan = { done: null, reuse: null, drop: [], pending: [], unknownSame: [], unknownOther: [], changed: false };
+  const plan = { done: null, reuse: null, drop: [], pending: [], unknownSame: [], unknownOther: [], why: {}, changed: false };
   for (const o of results || []) {
     const s = o.sent;
     if (o.receipt) {
@@ -1442,10 +1466,12 @@ export function plainFundingPlan({ results, to, shown = null }) {
       if (!plan.done && same(s)) plan.done = s;
     } else if (o.code === 'refused') {
       if (plan.reuse == null || BigInt(s.nonce) < BigInt(plan.reuse)) plan.reuse = s.nonce;
-    } else if (o.code === 'nonce-used' || o.code === 'nonce-gap' || o.code === 'reverted') {
+    } else if (o.code === 'nonce-used' || o.code === 'reverted') {
       plan.drop.push(s.hash);
-    } else if (o.code === 'unknown') {
+    } else if (o.code === 'unknown' || o.code === 'nonce-gap') {
+      // a node behind can hide a transfer that was included: kept like any other unknown outcome, never dropped
       (same(s) ? plan.unknownSame : plan.unknownOther).push(s);
+      plan.why[s.hash] = o.code === 'nonce-gap' ? 'nonce-gap' : 'nonce-used';
     } else {
       plan.pending.push(o);
     }

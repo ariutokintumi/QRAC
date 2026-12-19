@@ -46,7 +46,7 @@ From the repository root (Windows paths shown; use `/` elsewhere):
 node packages/sdk/test/offline.mjs                 # offline SDK checks, Node.js 22.7+ (no browser, network or install)
 .venv\Scripts\python tools/build_web_artifacts.py  # after changing a contract
 .venv\Scripts\python tools/gen_web_fixtures.py     # after changing a Python reference or an encoding
-py -m http.server 8080 --directory apps/web        # local site; open /test.html for the 21 browser checks
+py -m http.server 8080 --directory apps/web        # local site; open /test.html for the 22 browser checks
 .venv\Scripts\python tools/daisugi_sponsor.py dev  # local site with the Daisugi relay and sponsor on port 8093 (--network hegota: hegota-devnet-0's)
 .venv\Scripts\python tools/hegota_site.py         # local site for /hegota/ against a local hegota-devnet-0 node, port 8098
 .venv\Scripts\python tools/sync_site_sdk.py       # after changing packages/sdk/src: copy it to apps/web/sdk

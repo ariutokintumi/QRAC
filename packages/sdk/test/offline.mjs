@@ -8,9 +8,11 @@
 // stand-in in memory with synthetic fixtures. It covers, without a browser:
 //   - lost answers on the SDK side (QRAC-20261215-01, QRAC-20261218-01): a leanSPHINCS send whose outcome is not known
 //     is held until evidence or consent; consent names every send shown and is recorded only once the new send is
-//     included (not after a refused send or a failed frame); a send seen included long after is reported; the history
-//     cap keeps it; funding transfers: settlePlainAll and plainFundingPlan (two recipients, a changed set, a refused
-//     replacement, evidence of a used nonce);
+//     included with every frame successful, on the new-send path and the reported path (not after a refused send, a
+//     failed frame, or a receipt with missing or empty frame statuses: QRAC-20261218-01); a send seen included long
+//     after is reported, and a failed journal write around it keeps its reminder (QRAC-20261219-02); the history cap
+//     keeps it; funding transfers: settlePlainAll and plainFundingPlan (two recipients, a changed set, a refused
+//     replacement, evidence of a used nonce, a node behind the nonce that catches up later: QRAC-20261215-01);
 //   - a revert seen while waiting after a re-send is 'reverted' (QRAC-20261216-02);
 //   - the frame codec for EIP-8141 as of 18 Dec 2026 (frametx-claim.js, the text planned for hegota-devnet-1) against
 //     the EIP's 11 test vectors, PR 12932's mixed-signature vector (open), and cross-vectors from the Python reference;
@@ -166,8 +168,31 @@ await guard('funding', async () => {
   const again = HG.plainFundingPlan({ results: [...two, { sent: R, code: 'refused', error: new Error('refused') }], to: addr('33') });
   ok &&= again.unknownSame.map((x) => x.hash).join() === A.hash && again.unknownOther.map((x) => x.hash).join() === C.hash
     && again.drop.length === 0 && again.reuse === R.nonce;
-  report('funding: a used nonce is evidence only next to the transfer with a receipt; only transfers to the same address need consent, none is dropped by it or by a refused replacement, a changed set is caught',
-    ok, `alone ${alone}; with evidence ${evidence}; after a refused replacement ${again.unknownSame.length} kept`);
+  // a node behind the transfer's nonce (QRAC-20261215-01): the transfer is kept as unknown, never dropped, and once the
+  // node catches up its receipt makes it the transfer already done
+  const G = mk('ff', 12, addr('33'));
+  let caughtUp = false;
+  const lagging = async (method, params) => {
+    if (method === 'eth_chainId') return '0x539';
+    if (method === 'eth_getTransactionReceipt') return caughtUp && params[0] === G.hash ? { status: '0x1', blockNumber: '0x9' } : null;
+    if (method === 'eth_getTransactionCount') return caughtUp ? '0xd' : '0x9'; // 9 < 12: behind; 13 after it caught up
+    throw new Error(`unexpected ${method}`);
+  };
+  const behindRes = await HG.settlePlainAll({ rpc: lagging, chainId: 1337, sents: [G], pollMs: 1 });
+  const behindPlan = HG.plainFundingPlan({ results: behindRes, to: addr('33') });
+  caughtUp = true;
+  const afterPlan = HG.plainFundingPlan({ results: await HG.settlePlainAll({ rpc: lagging, chainId: 1337, sents: [G], pollMs: 1 }), to: addr('33') });
+  // bytes behind the node at a nonce another kept transfer of theirs took (its receipt shows): never to be included
+  const G2 = mk('f2', 12, addr('33'));
+  caughtUp = false;
+  const lagWithEvidence = async (method, params) => (method === 'eth_getTransactionReceipt' && params[0] === G2.hash
+    ? { status: '0x1', blockNumber: '0x8' } : lagging(method, params));
+  const upgraded = (await HG.settlePlainAll({ rpc: lagWithEvidence, chainId: 1337, sents: [G, G2], pollMs: 1 })).map((o) => (o.receipt ? 'included' : o.code)).join();
+  const lag = behindRes[0].code === 'nonce-gap' && behindPlan.drop.length === 0 && behindPlan.unknownSame[0]?.hash === G.hash
+    && behindPlan.why[G.hash] === 'nonce-gap' && afterPlan.done?.hash === G.hash && upgraded === 'nonce-used,included';
+  ok &&= lag;
+  report('funding: a used nonce is evidence only next to the transfer with a receipt; only transfers to the same address need consent, none is dropped by it or by a refused replacement, a changed set is caught; a node behind the nonce drops nothing and the transfer counts once it catches up',
+    ok, `alone ${alone}; with evidence ${evidence}; after a refused replacement ${again.unknownSame.length} kept; node behind: ${behindRes[0].code}, ${lag ? 'kept, then done' : 'not kept'}`);
 });
 
 // ---- leanSPHINCS sends with a lost answer (QRAC-20261215-01, 18-01): a stand-in account node and an in-memory journal
@@ -201,7 +226,9 @@ await guard('lean', async () => {
         if (nodeMode === 'refuse') throw Object.assign(new Error('rejected (test)'), { rpc: { message: 'rejected (test)' } }); // a node verdict
         receipts.set(h, nodeMode === 'fail'
           ? { status: '0x1', blockNumber: '0x21', frameReceipts: [{ status: '0x1' }, { status: '0x1' }, { status: '0x0' }] } // a frame failed
-          : { status: '0x1', blockNumber: '0x21' }); // included at once
+          : nodeMode === 'nostatus' ? { status: '0x1', blockNumber: '0x21' } // a client that reports no frame statuses
+            : nodeMode === 'empty' ? { status: '0x1', blockNumber: '0x21', frameReceipts: [] }
+              : { status: '0x1', blockNumber: '0x21', frameReceipts: [{ status: '0x1' }, { status: '0x1' }, { status: '0x1' }] }); // included at once
         nonce += 1n;
         return h;
       }
@@ -244,6 +271,14 @@ await guard('lean', async () => {
   const failed = failedPlan ? await A.signAndSend(failedPlan) : null;
   const afterFailed = failed?.ok === false && !(await find(H1)).sendAgainAt && (await tryPrep()).error?.code === 'outcome-unknown';
   ok &&= /refused/.test(refused) && afterRefused && afterFailed;
+  // included, but the receipt names no frame statuses (missing, or an empty list): the action is not known to have
+  // happened, so the consent is not recorded and the earlier sends stay held (QRAC-20261218-01)
+  for (const mode of ['nostatus', 'empty']) {
+    nodeMode = mode;
+    const p = (await tryPrep({ sendAgain: [H1, H2] })).plan;
+    const res = p ? await A.signAndSend(p) : null;
+    ok &&= res?.ok === null && !(await find(H1)).sendAgainAt && !(await find(H2)).sendAgainAt && (await tryPrep()).error?.code === 'outcome-unknown';
+  }
   const consentHeld = ok;
   // the agreed send is signed and included: only then is the consent recorded, with the send that covered it
   nodeMode = 'include';
@@ -256,6 +291,64 @@ await guard('lean', async () => {
   receipts.set(H3, { status: '0x1', blockNumber: '0x22' });
   const late = await tryPrep({ value: 5n });
   ok &&= late.plan?.reported === H3;
+  // QRAC-20261219-02: an agreed send whose answer was lost is seen included; the journal write that clears its reminder
+  // fails once. The caller gets an error, the reminder stays, and the next prepare() reports the same transaction again
+  // (nothing new is signed); the consent it carried is recorded only with that later, successful write.
+  const H5 = h32('a5');
+  const H6 = h32('a6');
+  await journal.update((j) => {
+    j.lean[id].pending.push(entry(H6, 7, { status: 'nonce-passed' }));
+    j.lean[id].pending.push(entry(H5, 8, { passedAt: undefined, status: 'signed', raw: '0x01', value: '7', summary: 'send 7 wei', consentFor: [H6] }));
+  });
+  receipts.set(H5, { status: '0x1', blockNumber: '0x24', frameReceipts: [{ status: '0x1' }, { status: '0x1' }, { status: '0x1' }] });
+  let failNote = false;
+  let failReadsAfterWrite = false; // reads fail from the next successful write on (the case the finding describes)
+  let readsDown = false;
+  const flaky = {
+    read: () => (readsDown ? Promise.reject(new Error('storage read failed (test)')) : journal.read()),
+    update: async (fn) => {
+      if (failNote) throw new Error('storage failed (test)');
+      const out = await journal.update(fn);
+      if (failReadsAfterWrite) readsDown = true;
+      return out;
+    },
+  };
+  const A2 = HG.leanAccount({ rpc: node, chainId, address, leanKey: key, journal: flaky, pollMs: 1 });
+  const before = sent.length;
+  const p5 = await A2.prepare({ to, value: 7n });
+  failNote = true;
+  const crashed = await A2.signAndSend(p5).then(() => 'returned', (e) => e.message);
+  failNote = false;
+  const still = (await find(H5)).unreported === true && !(await find(H6)).sendAgainAt;
+  const p5b = await A2.prepare({ to, value: 7n });
+  const r5 = await A2.signAndSend(p5b);
+  let kept = p5.reported === H5 && /storage failed/.test(crashed) && still && p5b.reported === H5 && r5.ok === true && r5.already
+    && !(await find(H5)).unreported && (await find(H6)).sendAgainFor === H5 && sent.length === before;
+  // reads that fail right after the write that clears the reminder: the outcome still reaches the caller
+  const H7 = h32('a7');
+  await journal.update((j) => { j.lean[id].pending.push(entry(H7, 10, { passedAt: undefined, status: 'signed', raw: '0x01', value: '9', summary: 'send 9 wei' })); });
+  receipts.set(H7, { status: '0x1', blockNumber: '0x25', frameReceipts: [{ status: '0x1' }, { status: '0x1' }, { status: '0x1' }] });
+  const p7 = await A2.prepare({ to, value: 9n });
+  failReadsAfterWrite = true;
+  const r7 = await A2.signAndSend(p7).then((x) => x, (e) => ({ error: e.message }));
+  failReadsAfterWrite = false;
+  readsDown = false;
+  kept &&= p7.reported === H7 && r7.ok === true && r7.hash === H7 && !(await find(H7)).unreported && sent.length === before;
+  // the reported path with a receipt that lists no frame statuses, or an empty list: the outcome is reported (the
+  // reminder goes), but the consent the send carried is not recorded: the earlier send stays held (QRAC-20261218-01)
+  for (const [n, frames] of [[11, undefined], [12, []]]) {
+    const Hl = h32(`b${n}`);
+    const Hh = h32(`c${n}`);
+    await journal.update((j) => {
+      j.lean[id].pending.push(entry(Hh, n, { status: 'nonce-passed' }));
+      j.lean[id].pending.push(entry(Hl, n + 20, { passedAt: undefined, status: 'signed', raw: '0x01', value: String(n), summary: `send ${n} wei`, consentFor: [Hh] }));
+    });
+    receipts.set(Hl, { status: '0x1', blockNumber: '0x26', ...(frames ? { frameReceipts: frames } : {}) });
+    const pl = await A2.prepare({ to, value: BigInt(n) });
+    const rl = await A2.signAndSend(pl);
+    kept &&= pl.reported === Hl && rl.ok === null && !(await find(Hl)).unreported && !(await find(Hh)).sendAgainAt;
+  }
+  ok &&= kept;
   // the history cap keeps an unresolved send that is the oldest of 51 entries
   const H4 = h32('a4');
   await journal.update((j) => {
@@ -267,8 +360,8 @@ await guard('lean', async () => {
   await A.settle();
   const hist = (await rec()).history;
   ok &&= hist.length === 50 && hist.some((x) => x.txHash === H4 && x.status === 'nonce-passed');
-  report('leanSPHINCS: a send with no known outcome is held at any age; consent names every send shown and is recorded only once the new send is included (not after a refusal or a failed frame); a late receipt is reported; the cap keeps it',
-    ok, `held ${held.error?.code}; consent kept back until inclusion: ${consentHeld}; late ${late.plan?.reported === H3 ? 'reported' : 'not reported'}; ${sent.length} sends signed`);
+  report('leanSPHINCS: a send with no known outcome is held at any age; consent names every send shown and is recorded only once the new send is included with every frame successful (not after a refusal, a failed frame or a receipt without statuses); a late receipt is reported, and a failed journal write keeps its reminder; the cap keeps it',
+    ok, `held ${held.error?.code}; consent kept back until a successful inclusion: ${consentHeld}; late ${late.plan?.reported === H3 ? 'reported' : 'not reported'}; reminder kept through a failed write: ${kept}; ${sent.length} sends signed`);
 });
 
 // ---- the V2 contracts' transactions (hegota-devnet-1) against the Python reference (tools/gen_hegota1_vectors.py)

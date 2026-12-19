@@ -132,17 +132,19 @@ transfer signs a new one, however long after the send was signed. If its nonce w
 `prepare()` throws with code `outcome-unknown`, `txHash` and every such send in `txHashes` instead of signing it again.
 It holds until its receipt shows, or another send of that nonce is known included or failed, or the person agrees to a
 new send that may arrive as well: show them exactly `txHashes` and pass them back as `sendAgain`. That consent covers
-only those sends and only that plan, and is recorded with them once the new send is included (a send cancelled,
-refused or lost leaves them held). Without a journal nothing is recorded, and a
+only those sends and only that plan, and is recorded with them once the new send is included with every frame
+successful (a send cancelled, refused, lost, with a failed frame, or whose receipt lists no frame statuses leaves them
+held). Without a journal nothing is recorded, and a
 retry signs again. `sendPlain` calls `onSigned(sent)` with the signed bytes before it sends them: keep them until it
 returns, and after a lost answer call `settlePlain({ sent })` instead of `sendPlain` again. It returns the receipt if
-those bytes were included, sends them again while their nonce is free. It throws `reverted` when they did nothing, and
-`nonce-gap` (a chain that restarted, confirmed over several reads): then a new transfer is safe. It throws `nonce-used`
+those bytes were included, sends them again while their nonce is free. It throws `reverted` when they did nothing (a
+new transfer is safe), and `nonce-gap` when the node stays behind their nonce over several reads: a node far behind or
+a chain that restarted, so their outcome is not known and they are kept. It throws `nonce-used`
 when the nonce moved past them with no receipt in sight, which alone does not say which transaction took it:
 `settlePlainAll({ sents })` settles every kept transfer and keeps `nonce-used` only when another of them with the same
 sender and nonce has a receipt, and says `unknown` otherwise; `plainFundingPlan({ results, to })` says what that means
-for a new transfer to `to`: only unknown transfers to the same recipient need the person's consent, and consent drops
-no record. A `refused`
+for a new transfer to `to`: only unknown transfers to the same recipient (`nonce-used` with no evidence, or `nonce-gap`;
+`why` says which) need the person's consent, and consent drops no record. A `refused`
 re-send may still be in a pool: a new transfer is safe only at that same nonce (`sendPlain({ nonce })`), where at most
 one of the two can be included. If a
 deployment's answer is lost, the error names its transaction and the account's address.

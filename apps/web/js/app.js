@@ -628,7 +628,7 @@ async function restoreFromChain(onStep = () => {}) {
   let a = requireAttached();
   if (a.lockKind === 'restoring') {
     await settleRestore(a);
-    a = currentAccount();
+    a = J.loadJournal().accounts[a.id]; // the same account, even if the selection moved meanwhile
     const pending = J.loadJournal().log.find((e) => e.id === a.restoreId && e.txHash);
     if (!a.locked) return { ok: true, settled: true, leaf: pending?.leaf, last: pending?.last }; // confirmed meanwhile
     if (a.lockKind === 'restoring' && pending && pending.status === 'submitted'
@@ -784,7 +784,7 @@ async function checkRestore() {
   let a = requireAttached();
   if (a.lockKind !== 'restoring') return { state: a.locked ? 'locked' : 'unlocked' };
   await settleRestore(a);
-  a = currentAccount();
+  a = J.loadJournal().accounts[a.id]; // the same account, even if the selection moved meanwhile
   if (a.lockKind !== 'restoring') return { state: a.locked ? 'locked' : 'unlocked' };
   const e = J.loadJournal().log.find((x) => x.id === a.restoreId);
   if (e?.txHash && ((await S.provider.getTransactionReceipt(e.txHash))?.status === 1 || (await S.provider.getTransaction(e.txHash)))) {
@@ -905,7 +905,12 @@ async function attach(address, { createdHere = false, askStandalone = false } = 
 $('btnAttach').onclick = () => guard('Attach', () => attach($('attachAddr').value.trim(), { askStandalone: true }));
 
 async function refresh() {
+  // bound to the account selected when it starts: if the selection moves while it reads, it stops without locking or
+  // painting anything for the account now in use (QRAC-20261219-01)
   let a = currentAccount();
+  const id = S.current;
+  const own = () => J.loadJournal().accounts[id];
+  const moved = () => S.current !== id;
   if (!S.provider || !a) {
     $('acctInfo').innerHTML = '<dt>Account</dt><dd class="muted">none selected</dd>';
     $('btnRestore').classList.add('hidden');
@@ -923,6 +928,7 @@ async function refresh() {
   } catch (e) {
     bind = { ok: false, why: `could not check this account right now (${explain(e)}): press Refresh`, unknown: true };
   }
+  if (moved()) return;
   if (!bind.ok) {
     const pill = bind.unknown ? '<span class="pill warn">not checked</span>' : '<span class="pill bad">not your account</span>';
     $('acctInfo').innerHTML = `<dt>Account</dt><dd>#${Number(a.accountIndex)} · ${pill} ${esc(bind.why)}</dd>`;
@@ -938,7 +944,7 @@ async function refresh() {
         acct.lockKind = 'unknown-activity';
       }
     });
-    a = currentAccount();
+    a = own();
   }
   await settleRestore(a).catch((e) => log(`Restore check: ${explain(e)}`));
   await settleSubmitted(a).catch((e) => log(`Pending actions check: ${explain(e)}`));
@@ -946,25 +952,27 @@ async function refresh() {
   const [bal, epoch, nonce, verifier, pk] = await Promise.all([
     S.provider.getBalance(a.address), c.epoch(), c.nonce(), c.verifier(), c.publicKey(),
   ]);
+  if (moved()) return;
   const ep = Number(epoch);
-  if (ep !== (currentAccount().currentEpoch || 0)) {
+  if (ep !== (own().currentEpoch || 0)) {
     // only a rotation this browser signed, and the one that landed, is adopted (A-01); any other means another device
-    if (ep > (currentAccount().currentEpoch || 0) && (await ownRotation(a, ep)) && currentAccount().trees[ep]) {
+    if (ep > (own().currentEpoch || 0) && (await ownRotation(a, ep)) && own().trees[ep]) {
       await J.withJournal((j) => { j.accounts[a.id].currentEpoch = ep; });
     } else {
       await lockAccount(a, `the account is at key epoch ${ep} on chain, a rotation this browser did not make. ${LOCK_TEXT}`);
     }
   }
-  if (ep === (currentAccount().currentEpoch || 0)) {
+  if (ep === (own().currentEpoch || 0)) {
     const { used } = await usedLeaves(a.address, ep);
     const next = J.loadJournal().accounts[a.id].trees[ep]?.nextLeaf ?? 0;
     const ahead = used.filter((l) => l >= next);
     if (ahead.length) await lockAccount(a, `the chain shows one-time key #${ahead[0]} used, past this browser's journal (another browser or device). ${LOCK_TEXT}`);
   }
-  a = currentAccount();
+  a = own();
   const t = a.trees[a.currentEpoch];
   const left = Math.max(0, CAPACITY - J.RENEWAL_RESERVE - (t?.nextLeaf || 0));
   const seedPk = (await getTree(S.chainId, a.accountIndex, ep, $('treeProgress'))).publicKey; // the seed's, not the journal's
+  if (moved()) return;
   const pkOk = seedPk.toLowerCase() === pk.toLowerCase();
   $('acctInfo').innerHTML = `
     <dt>Account address</dt><dd>${addrLink(a.address)} <span class="small muted">(${esc(bind.how)} of your key)</span></dd>
@@ -1395,6 +1403,8 @@ async function renderActivity() {
       let bound = null;
       if (S.provider && S.chainId && S.bip39Seed && a?.address) bound = await checkBinding(a).catch(() => null); // a node error is not a verdict
       return {
+        // the account selected when the reads above ended: if it is not `account`, this answer is stale (QRAC-20261219-01)
+        currentId: currentAccount()?.id ?? null,
         hasSeed: !!S.bip39Seed, connected: !!(S.provider && S.chainId), chainId: S.chainId, submitter: S.submitter,
         hasWallet: !!window.ethereum, factory: factoryAddress(), account: a, accounts, balance, bound,
         keysLeft: t ? Math.max(0, CAPACITY - J.RENEWAL_RESERVE - t.nextLeaf) : null,
@@ -1412,6 +1422,10 @@ async function renderActivity() {
       return used.length ? Math.max(...used) + 1 : 0;
     },
     selectAccount: async (id) => { S.current = id; renderAccountSelect(); await refresh(); },
+    /** Throw unless `id` is still the account in use: an action started from a view of one account never runs on another. */
+    expectAccount: (id) => {
+      if (!id || currentAccount()?.id !== id) throw new Error('the account in use changed: nothing was sent. Check the account shown and try again');
+    },
     genTree, mintCurrent, fundCurrent, refresh, explain,
     restore: (onStep) => restoreFromChain(onStep),
     checkRestore,
@@ -1427,6 +1441,10 @@ async function renderActivity() {
       const bal = await S.provider.getBalance(from.address);
       if (bal < value) throw new Error(`the account holds ${E.formatEther(bal)} ETH, less than ${E.formatEther(value)}: nothing was signed`);
       const review = await prepare(enc.KIND.EXECUTE, enc.executePayload([call]), call.label, [call]);
+      if (S.pending?.accountId !== from.id || S.current !== from.id) { // the selection moved while it was prepared
+        S.pending = null;
+        throw new Error('the account in use changed: nothing was sent. Check the account shown and try again');
+      }
       if (!review.simOk) throw new Error(`this transfer would fail (${review.simError}): nothing was signed`);
       onStep('sign');
       const entry = await signPending();
