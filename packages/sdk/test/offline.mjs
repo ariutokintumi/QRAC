@@ -14,7 +14,9 @@
 //   - a revert seen while waiting after a re-send is 'reverted' (QRAC-20261216-02);
 //   - the frame codec for EIP-8141 as of 18 Dec 2026 (frametx-claim.js, the text planned for hegota-devnet-1) against
 //     the EIP's 11 test vectors, PR 12932's mixed-signature vector (open), and cross-vectors from the Python reference;
-//   - leanSPHINCS:160-v1 (leansphincs160.js, the set of PR 12932) against ethereum/lean-sphincs's known answers.
+//   - leanSPHINCS:160-v1 (leansphincs160.js, the set of PR 12932) against ethereum/lean-sphincs's known answers;
+//   - the transactions of the V2 contracts for hegota-devnet-1 (hegota1.js) against the Python reference's vectors
+//     (test/hegota1-vectors.json): LMS sends in both claim forms, a leanSPHINCS send and rotation, both migrations.
 // Not here, and why:
 //   - the page's side of those findings: the funding loop that keeps the records and asks for consent, and the rotation
 //     re-confirmation (QRAC-20261215-02), live in js/hegota-app.js and need a browser;
@@ -31,6 +33,8 @@ const LS = await sdk('leansphincs.js');
 const P = await sdk('frametx-proof.js');
 const FC = await sdk('frametx-claim.js');
 const L160 = await sdk('leansphincs160.js');
+const H1 = await sdk('hegota1.js');
+const LMS = await sdk('lms.js');
 const J = await sdk('journal.js');
 const E = await sdk('eth.js');
 
@@ -265,6 +269,64 @@ await guard('lean', async () => {
   ok &&= hist.length === 50 && hist.some((x) => x.txHash === H4 && x.status === 'nonce-passed');
   report('leanSPHINCS: a send with no known outcome is held at any age; consent names every send shown and is recorded only once the new send is included (not after a refusal or a failed frame); a late receipt is reported; the cap keeps it',
     ok, `held ${held.error?.code}; consent kept back until inclusion: ${consentHeld}; late ${late.plan?.reported === H3 ? 'reported' : 'not reported'}; ${sent.length} sends signed`);
+});
+
+// ---- the V2 contracts' transactions (hegota-devnet-1) against the Python reference (tools/gen_hegota1_vectors.py)
+await guard('hegota1', async () => {
+  const v = json('packages/sdk/test/hegota1-vectors.json');
+  const I = E.getBytes(v.lmsI), seed = E.getBytes(v.lmsSeed);
+  const T = LMS.buildTree(LMS.LMS_SHA256_M32_H10, LMS.LMOTS_SHA256_N32_W4, I, seed);
+  const tree = { I, seed, T, publicKey: LMS.publicKey(LMS.LMS_SHA256_M32_H10, LMS.LMOTS_SHA256_N32_W4, I, T) };
+  const [lean, lean2] = v.leanSeeds.map((s) => L160.keygen(E.getBytes(s), v.leanB));
+  const eoaKey = new E.SigningKey(v.eoaKey);
+  const send = [FC.frame(FC.MODE.SENDER, 0, v.to, P.SEND_GAS, 0n, BigInt(v.sendValue), '0x')];
+  const fee = { maxFee: BigInt(v.maxFee), maxPriorityFeePerGas: BigInt(v.priority) };
+  const bad = [];
+  const same = (name, unsigned, signed, want) => {
+    if (FC.raw(unsigned) !== want.unsignedRaw || FC.sigHash40(unsigned) !== want.sigHash40 || FC.raw(signed) !== want.signedRaw
+      || FC.txHash(signed) !== want.txHash || FC.txHash(signed, 'sighash') !== want.txHashSigHash
+      || FC.fitsPublicMempool(signed) !== want.fitsPublicMempool) bad.push(name);
+  };
+  if (E.hexlify(tree.publicKey) !== v.lmsPublicKey || E.hexlify(lean.publicKey) !== v.leanPublicKeys[0]) bad.push('keys');
+  for (const m of [32, 40]) {
+    const w = v[`lmsSend${m}`];
+    const { tx, steps } = H1.fitClaimGas((limit) => H1.lmsSendTx({ chainId: v.chainId, account: v.account, nonce: w.nonce, q: w.q,
+      publicKey: tree.publicKey, verifier: v.verifier, actions: send, claimGasLimit: limit, ...fee, claimBytes: m, deadline: BigInt(v.deadline) }),
+    tree, w.q, m);
+    if (steps !== w.steps || tx.frames[0].execution !== BigInt(w.claimGasLimit)) bad.push(`lmsSend${m} gas`);
+    same(`lmsSend${m}`, tx, H1.signLmsClaim(tx, tree, w.q), w);
+  }
+  let tx = H1.leanSendTx({ chainId: v.chainId, account: v.account, nonce: v.leanSend.nonce, publicKey: lean.publicKey, actions: send, ...fee, deadline: BigInt(v.deadline) });
+  same('leanSend', tx, H1.signLeanClaim(tx, lean), v.leanSend);
+  tx = H1.leanRotationTx({ chainId: v.chainId, account: v.account, nonce: v.leanRotation.nonce, publicKey: lean.publicKey, newPublicKey: lean2.publicKey, ...fee });
+  same('leanRotation', tx, H1.signLeanClaim(H1.signLeanClaim(tx, lean, 0), lean2, 1), v.leanRotation);
+  const w = v.lmsMigration40;
+  ({ tx } = H1.fitClaimGas((limit) => H1.lmsMigrationTx({ chainId: v.chainId, eoa: v.eoa, nonce: w.nonce, wallet: v.wallet, publicKey: tree.publicKey,
+    verifier: v.verifier, claimGasLimit: limit, ...fee, claimBytes: 40 }), tree, H1.POSSESSION_KEY, 40));
+  same('lmsMigration40', tx, H1.signLmsClaim(await H1.signSecp256k1(tx, eoaKey, 0), tree, H1.POSSESSION_KEY, 1), w);
+  tx = H1.leanMigrationTx({ chainId: v.chainId, eoa: v.eoa, nonce: v.leanMigration32.nonce, wallet: v.wallet, publicKey: lean.publicKey, ...fee, claimBytes: 32 });
+  same('leanMigration32', tx, H1.signLeanClaim(await H1.signSecp256k1(tx, eoaKey, 0), lean, 1), v.leanMigration32);
+  if (H1.accountCreationArgs(v.verifier, v.frameOps, tree.publicKey, 32) !== v.creationArgs.lms32
+    || H1.accountCreationArgs(v.verifier, v.frameOps, lean.publicKey, 40) !== v.creationArgs.lean40
+    || H1.initializeData(tree.publicKey, 40) !== v.initializeData.lms40 || H1.initializeData(lean.publicKey, 32) !== v.initializeData.lean32) bad.push('arguments');
+  // the leanSPHINCS proof verifies the way the protocol will run it (PR 12932's verifier on the resolved claim)
+  const signed = H1.signLeanClaim(H1.leanSendTx({ chainId: v.chainId, account: v.account, nonce: 1, publicKey: lean.publicKey, actions: send, ...fee }), lean);
+  const d = E.getBytes(signed.frames[0].data);
+  if (!L160.verifier(E.getBytes(E.concat([FC.resolveClaim(d, FC.sigHash40(signed)), d.subarray(82)])))) bad.push('verifier');
+  let refused = 0;
+  const lmsTx = H1.lmsSendTx({ chainId: v.chainId, account: v.account, nonce: 1, q: 25, publicKey: tree.publicKey, verifier: v.verifier,
+    actions: send, claimGasLimit: 300_000n, ...fee });
+  const literal = { ...lmsTx, frames: [FC.proofFrame(v.verifier, P.claimKey(tree.publicKey, 25), E.concat([tree.publicKey, new Uint8Array(P.SIGNATURE_LENGTH)]),
+    300_000n, new Uint8Array(40).fill(1)), FC.proofFrame(FC.SECP256K1_VERIFIER, E.zeroPadValue(v.eoa, 32), new Uint8Array(65), 6_100n, new Uint8Array(32).fill(1))] };
+  for (const f of [() => H1.signLmsClaim(lmsTx, tree, 26, 0), () => H1.signLeanClaim(tx, lean2, 1), () => H1.initializeData(tree.publicKey, 36),
+    () => H1.signLmsClaim(literal, tree, 25, 0), () => H1.lmsSendTx({ ...lmsTx, q: 1023, publicKey: tree.publicKey, verifier: v.verifier, actions: [], claimGasLimit: 1n })]) {
+    try { f(); } catch { refused++; }
+  }
+  for (const f of [() => H1.signSecp256k1(tx, new E.SigningKey('0x' + '08'.repeat(32)), 0), () => H1.signSecp256k1(literal, eoaKey, 1)]) {
+    try { await f(); } catch { refused++; }
+  }
+  report('hegota-devnet-1 transactions (V2 contracts): LMS sends in both claim forms, a leanSPHINCS:160-v1 send and rotation and both migrations match the Python reference byte for byte',
+    !bad.length && refused === 7, bad.length ? `differ: ${bad.join(', ')}` : `${refused} of 7 wrong uses refused`);
 });
 
 const failed = results.filter((x) => !x).length;

@@ -29,8 +29,8 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 | `apps/web/hegota/` | The hegota-devnet-0 page (`js/hegota-app.js`, keys built in `js/hegota-lean-worker.js`): leanSPHINCS accounts deployed by a throwaway funding key, sends, and the EIP-7851 move of a throwaway address; it runs on the SDK copy in `apps/web/sdk/` and finds its network in `deployments.json` (profile `frame-proof`) |
 | `apps/web/sdk/` | A copy of `packages/sdk/src` the site serves (`tools/sync_site_sdk.py`; only `eth.js` differs: it loads the vendored ethers). Do not edit it: change the SDK and sync |
 | `apps/web/legacy/` | The November 2026 frame-transaction page (offline network) |
-| `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `frametx_sig.py`, `frametx_proof.py` and `frametx_claim.py` (frame transaction codecs; the last one is EIP-8141 as of 18 Dec 2026, planned for hegota-devnet-1), `leansphincs.py` and `leansphincs160.py` (the 144-bit set of hegota-devnet-0 and the 160-bit set the open EIPs PR 12932 proposes), `evm.py` (solc + local EVM) |
-| `tools/tests/` | 260 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs (the one for EIP-8141 as of 18 Dec 2026 against the EIP's own vectors), the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the draft contracts for hegota-devnet-1 (`contracts/hegota/v2/`), the SDK's copies and registry |
+| `tools/qrac/` | Python references: `lms.py`, `derive.py`, `authorization.py`, `frametx_sig.py`, `frametx_proof.py` and `frametx_claim.py` (frame transaction codecs; the last one is EIP-8141 as of 18 Dec 2026, planned for hegota-devnet-1), `leansphincs.py` and `leansphincs160.py` (the 144-bit set of hegota-devnet-0 and the 160-bit set the open EIPs PR 12932 proposes), `hegota1.py` (transactions of the V2 contracts for hegota-devnet-1, reference of the SDK's `hegota1.js`), `evm.py` (solc + local EVM) |
+| `tools/tests/` | 267 tests: RFC 8554 vectors, leanSPHINCS known answers, derivation, LMS on-chain, every account behaviour, the frame transaction codecs (the one for EIP-8141 as of 18 Dec 2026 against the EIP's own vectors), the Daisugi sponsor, the hegota-devnet-0 contracts (account and delegate wallet) and tool, the draft contracts for hegota-devnet-1 (`contracts/hegota/v2/`) and their transactions (`tools/qrac/hegota1.py`), the SDK's copies and registry |
 | `tools/daisugi.py`, `tools/daisugi_sponsor.py` | Daisugi command line (deploy, send, attacks, self-deploy) and the sponsor / local relay for the site |
 | `tools/hegota.py` | hegota-devnet-0 command line (init, status, deploy, deploy-lean, send, deploy-wallet, migrate with LMS or leanSPHINCS, inspect) |
 | `tools/vectors/` | RFC 8554 and BIP-39 test vectors, live Daisugi transactions |
@@ -42,7 +42,7 @@ on-chain by `LMSVerifier`. On today's chains (Sepolia) any ECDSA wallet relays t
 From the repository root (Windows paths shown; use `/` elsewhere):
 
 ```bash
-.venv\Scripts\python tools/run_tests.py            # all Python and EVM tests (about 2 minutes)
+.venv\Scripts\python tools/run_tests.py            # all Python and EVM tests (2 to 4 minutes)
 node packages/sdk/test/offline.mjs                 # offline SDK checks, Node.js 22.7+ (no browser, network or install)
 .venv\Scripts\python tools/build_web_artifacts.py  # after changing a contract
 .venv\Scripts\python tools/gen_web_fixtures.py     # after changing a Python reference or an encoding
@@ -50,6 +50,7 @@ py -m http.server 8080 --directory apps/web        # local site; open /test.html
 .venv\Scripts\python tools/daisugi_sponsor.py dev  # local site with the Daisugi relay and sponsor on port 8093 (--network hegota: hegota-devnet-0's)
 .venv\Scripts\python tools/hegota_site.py         # local site for /hegota/ against a local hegota-devnet-0 node, port 8098
 .venv\Scripts\python tools/sync_site_sdk.py       # after changing packages/sdk/src: copy it to apps/web/sdk
+.venv\Scripts\python tools/gen_hegota1_vectors.py  # after changing contracts/hegota/v2 or tools/qrac/hegota1.py: the SDK's vectors and bytecode
 .venv\Scripts\python tools/devnode.py              # local chain plus the site on port 8545
 ```
 
